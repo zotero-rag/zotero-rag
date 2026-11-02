@@ -639,15 +639,24 @@ mod tests {
             let mut second = vec![0.0; config.embedding_dims];
             second[..2].copy_from_slice(&[4.0, 3.0]);
 
-            let first = serde_json::json!({"embedding": {"values": first}});
-            let second = serde_json::json!({"embedding": {"values": second}});
+            let first = serde_json::json!({
+                "embedding": {"values": first},
+                "usageMetadata": {"promptTokenCount": 1}
+            });
+            let second = serde_json::json!({
+                "embedding": {"values": second},
+                "usageMetadata": {"promptTokenCount": 1}
+            });
 
             let http_client = RecordingSequentialMockHttpClient::new([
                 first.clone(),
                 second.clone(),
                 first,
                 second,
-                serde_json::json!({"embedding": {"values": [1.0, 0.0, -1.0]}}),
+                serde_json::json!({
+                    "embedding": {"values": [1.0, 0.0, -1.0]},
+                    "usageMetadata": {"promptTokenCount": 1}
+                }),
             ]);
 
             let client = GeminiClient {
