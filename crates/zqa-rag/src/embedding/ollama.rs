@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::fmt::Debug;
+use std::pin::Pin;
 use std::sync::Arc;
 
 use arrow_schema::{DataType, Field};
@@ -8,7 +9,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::capabilities::EmbeddingProvider;
 use crate::clients::ollama::OllamaClient;
-use crate::embedding::common::{EmbeddingApiResponse, compute_embeddings_async};
+use crate::embedding::common::{
+    Embed, EmbeddingApiResponse, QueryEmbedding, compute_embeddings_async, embed_query_async,
+};
 use crate::http_client::HttpClient;
 use crate::llm::errors::LLMError;
 
@@ -22,6 +25,8 @@ struct OllamaEmbeddingRequest {
 struct OllamaEmbeddingSuccessResponse {
     /// Embeddings result
     embeddings: Vec<Vec<f32>>,
+    /// Number of input tokens the model processed
+    prompt_eval_count: Option<u32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -55,6 +60,13 @@ impl EmbeddingApiResponse for OllamaEmbeddingResponse {
         match self {
             Self::Success(_) => None,
             Self::Error(e) => Some(e.error),
+        }
+    }
+
+    fn get_input_tokens(&self) -> Option<u32> {
+        match self {
+            Self::Error(_) => None,
+            Self::Success(res) => res.prompt_eval_count,
         }
     }
 }
@@ -100,6 +112,31 @@ impl<T: HttpClient + Debug + Default + Clone> OllamaClient<T> {
                 config.max_concurrent_requests,
                 config.max_retries,
             ))
+        })
+    }
+}
+
+impl<T: HttpClient + Debug + Default + Clone> Embed for OllamaClient<T> {
+    fn embed_query<'a>(
+        &'a self,
+        query: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<QueryEmbedding, LLMError>> + Send + 'a>> {
+        Box::pin(async move {
+            let config = &self.config;
+            let url = format!("{}/api/embed", config.base_url.trim_end_matches('/'));
+            let request = OllamaEmbeddingRequest {
+                model: config.embedding_model.clone(),
+                input: vec![query.to_owned()],
+            };
+
+            embed_query_async::<_, OllamaEmbeddingResponse>(
+                &url,
+                "",
+                &self.client,
+                &request,
+                config.max_retries,
+            )
+            .await
         })
     }
 }
@@ -191,6 +228,7 @@ mod tests {
     fn test_success_variant_get_embeddings_returns_some() {
         let resp = OllamaEmbeddingResponse::Success(OllamaEmbeddingSuccessResponse {
             embeddings: vec![vec![0.1, 0.2]],
+            prompt_eval_count: None,
         });
         assert!(resp.get_embeddings().is_some());
     }
@@ -205,8 +243,10 @@ mod tests {
 
     #[test]
     fn test_success_variant_get_error_message_returns_none() {
-        let resp =
-            OllamaEmbeddingResponse::Success(OllamaEmbeddingSuccessResponse { embeddings: vec![] });
+        let resp = OllamaEmbeddingResponse::Success(OllamaEmbeddingSuccessResponse {
+            embeddings: vec![],
+            prompt_eval_count: None,
+        });
         assert!(resp.get_error_message().is_none());
     }
 

@@ -2,6 +2,7 @@
 //! includes support for both embedding only.
 
 use std::borrow::Cow;
+use std::pin::Pin;
 use std::sync::Arc;
 
 use arrow_schema::{DataType, Field};
@@ -15,7 +16,8 @@ use crate::capabilities::{BatchAPIProvider, BatchJobState, EmbeddingProvider};
 use crate::constants::{DEFAULT_VOYAGE_EMBEDDING_DIM, DEFAULT_VOYAGE_EMBEDDING_MODEL};
 use crate::embedding::common::{
     BatchEmbeddingError, BatchEmbeddingRequest, BatchEmbeddingResult, BatchEmbeddingResults,
-    BatchSubmission, EmbeddingApiResponse, compute_embeddings_async,
+    BatchSubmission, Embed, EmbeddingApiResponse, QueryEmbedding, compute_embeddings_async,
+    embed_query_async,
 };
 use crate::http_client::{HttpClient, ReqwestClient};
 use crate::llm::errors::LLMError;
@@ -80,7 +82,7 @@ where
                 _,
             >(
                 source,
-                "https://api.voyageai.com/v1/embeddings",
+                VOYAGE_EMBEDDING_URL,
                 &config.api_key,
                 self.client.clone(),
                 |texts| VoyageAIRequest {
@@ -101,6 +103,40 @@ where
         })
     }
 }
+
+impl<T> Embed for VoyageAIClient<T>
+where
+    T: HttpClient + Default + Clone + std::fmt::Debug,
+{
+    fn embed_query<'a>(
+        &'a self,
+        query: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<QueryEmbedding, LLMError>> + Send + 'a>> {
+        Box::pin(async move {
+            let config = &self.config;
+            let request = VoyageAIRequest {
+                input: vec![query.to_owned()],
+                model: config.embedding_model.clone(),
+                input_type: Some("query".into()),
+                truncation: true,
+                output_dimension: config.embedding_dims as u32, // Matryoshka embeddings
+                output_dtype: "float".to_string(),
+            };
+
+            embed_query_async::<_, VoyageAIResponse>(
+                VOYAGE_EMBEDDING_URL,
+                &config.api_key,
+                &self.client,
+                &request,
+                config.max_retries,
+            )
+            .await
+        })
+    }
+}
+
+/// The Voyage AI embeddings endpoint.
+const VOYAGE_EMBEDDING_URL: &str = "https://api.voyageai.com/v1/embeddings";
 
 /// A request to Voyage AI's embedding endpoint.
 #[derive(Serialize, Debug, Deserialize)]
@@ -183,6 +219,13 @@ impl EmbeddingApiResponse for VoyageAIResponse {
         match self {
             VoyageAIResponse::Error(err) => Some(err.detail),
             VoyageAIResponse::Success(_) => None,
+        }
+    }
+
+    fn get_input_tokens(&self) -> Option<u32> {
+        match self {
+            VoyageAIResponse::Error(_) => None,
+            VoyageAIResponse::Success(res) => Some(res.usage.total_tokens),
         }
     }
 }

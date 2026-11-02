@@ -2,13 +2,14 @@
 //! includes support for embedding only.
 
 use std::borrow::Cow;
+use std::pin::Pin;
 use std::sync::Arc;
 
 use arrow_schema::{DataType, Field};
 use lancedb::embeddings::EmbeddingFunction;
 use serde::{Deserialize, Serialize};
 
-use super::common::EmbeddingApiResponse;
+use super::common::{Embed, EmbeddingApiResponse, QueryEmbedding, embed_query_async};
 use crate::capabilities::EmbeddingProvider;
 use crate::embedding::common::compute_embeddings_async;
 use crate::http_client::{HttpClient, ReqwestClient};
@@ -38,6 +39,37 @@ where
 }
 
 impl<T: HttpClient + Clone> CohereClient<T> {
+    /// The `output_dimension` to request for the configured model.
+    ///
+    /// # Returns
+    ///
+    /// The configured dimensions, or `None` for Embed v3 models, which have fixed widths and
+    /// reject `output_dimension`.
+    ///
+    /// # Errors
+    ///
+    /// * `LLMError::GenericLLMError` - If a fixed-width model is configured with other dimensions
+    fn output_dimension(&self) -> Result<Option<u32>, LLMError> {
+        let model = self.config.embedding_model.as_str();
+        let embedding_dims = self.config.embedding_dims as u32;
+
+        // Embed v3 models have fixed widths and do not support output_dimension.
+        let fixed_dims = match model {
+            "embed-english-v3.0" | "embed-multilingual-v3.0" => Some(1024),
+            "embed-english-light-v3.0" | "embed-multilingual-light-v3.0" => Some(384),
+            _ => None,
+        };
+        match fixed_dims {
+            Some(expected_dims) if embedding_dims != expected_dims => {
+                Err(LLMError::GenericLLMError(format!(
+                    "Cohere model {model} requires {expected_dims} embedding dimensions, got {embedding_dims}"
+                )))
+            }
+            Some(_) => Ok(None),
+            None => Ok(Some(embedding_dims)),
+        }
+    }
+
     fn compute_embeddings_internal(
         &self,
         source: Arc<dyn arrow_array::Array>,
@@ -51,25 +83,7 @@ impl<T: HttpClient + Clone> CohereClient<T> {
 
         let config = &self.config;
         let model = config.embedding_model.as_str();
-        let embedding_dims = config.embedding_dims as u32;
-
-        // Embed v3 models have fixed widths and do not support output_dimension.
-        let fixed_dims = match model {
-            "embed-english-v3.0" | "embed-multilingual-v3.0" => Some(1024),
-            "embed-english-light-v3.0" | "embed-multilingual-light-v3.0" => Some(384),
-            _ => None,
-        };
-        let output_dimension = match fixed_dims {
-            Some(expected_dims) => {
-                if embedding_dims != expected_dims {
-                    return Err(LLMError::GenericLLMError(format!(
-                        "Cohere model {model} requires {expected_dims} embedding dimensions, got {embedding_dims}"
-                    )));
-                }
-                None
-            }
-            None => Some(embedding_dims),
-        };
+        let output_dimension = self.output_dimension()?;
 
         tokio::task::block_in_place(|| {
             tokio::runtime::Handle::current().block_on(compute_embeddings_async::<
@@ -78,7 +92,7 @@ impl<T: HttpClient + Clone> CohereClient<T> {
                 _,
             >(
                 source,
-                "https://api.cohere.com/v2/embed",
+                COHERE_EMBEDDING_URL,
                 &config.api_key,
                 self.client.clone(),
                 |texts| CohereEmbedRequest {
@@ -100,6 +114,35 @@ impl<T: HttpClient + Clone> CohereClient<T> {
     }
 }
 
+impl<T: HttpClient + Clone + std::fmt::Debug> Embed for CohereClient<T> {
+    fn embed_query<'a>(
+        &'a self,
+        query: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<QueryEmbedding, LLMError>> + Send + 'a>> {
+        Box::pin(async move {
+            let request = CohereEmbedRequest {
+                texts: vec![query.to_owned()],
+                model: self.config.embedding_model.clone(),
+                input_type: "search_query".into(),
+                output_dimension: self.output_dimension()?,
+                embedding_types: Some(vec!["float".into()]),
+            };
+
+            embed_query_async::<_, CohereAIResponse>(
+                COHERE_EMBEDDING_URL,
+                &self.config.api_key,
+                &self.client,
+                &request,
+                self.config.max_retries,
+            )
+            .await
+        })
+    }
+}
+
+/// The Cohere embeddings endpoint.
+const COHERE_EMBEDDING_URL: &str = "https://api.cohere.com/v2/embed";
+
 /// A request to the Cohere embeddings API.
 #[derive(Serialize, Debug)]
 struct CohereEmbedRequest {
@@ -119,10 +162,24 @@ pub(crate) struct CohereAIEmbeddings {
     float: Vec<Vec<f32>>,
 }
 
+/// The units Cohere billed for a request.
+#[derive(Serialize, Deserialize, Debug)]
+pub(crate) struct CohereBilledUnits {
+    /// Input tokens billed. The API types this as a number, not an integer.
+    input_tokens: Option<f64>,
+}
+
+/// Request metadata returned by the Cohere API.
+#[derive(Serialize, Deserialize, Debug)]
+pub(crate) struct CohereMeta {
+    billed_units: Option<CohereBilledUnits>,
+}
+
 /// Represents a successful response from the Cohere embeddings API.
 #[derive(Serialize, Deserialize, Debug)]
 pub(crate) struct CohereAISuccess {
     embeddings: CohereAIEmbeddings,
+    meta: Option<CohereMeta>,
 }
 
 /// Represents an error response from the Cohere embeddings API.
@@ -158,6 +215,16 @@ impl EmbeddingApiResponse for CohereAIResponse {
             CohereAIResponse::Error(err) => Some(err.message),
             CohereAIResponse::Success(_) => None,
         }
+    }
+
+    fn get_input_tokens(&self) -> Option<u32> {
+        let CohereAIResponse::Success(res) = self else {
+            return None;
+        };
+        let tokens = res.meta.as_ref()?.billed_units.as_ref()?.input_tokens?;
+
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        Some(tokens.round() as u32)
     }
 }
 
@@ -217,6 +284,7 @@ mod tests {
     use super::CohereClient;
     use crate::config::CohereConfig;
     use crate::constants::DEFAULT_COHERE_EMBEDDING_DIM;
+    use crate::embedding::common::Embed;
     use crate::http_client::{
         ConcurrencyTrackingMockHttpClient, RecordingSequentialMockHttpClient, ReqwestClient,
     };
@@ -306,7 +374,15 @@ mod tests {
                 max_retries: crate::constants::DEFAULT_MAX_RETRIES,
             };
             let response = json!({"embeddings": {"float": [vec![0.5; config.embedding_dims]]}});
-            let http_client = RecordingSequentialMockHttpClient::new([response.clone(), response]);
+            let query_response = json!({
+                "embeddings": {"float": [vec![0.5; config.embedding_dims]]},
+                "meta": {"billed_units": {"input_tokens": 3}}
+            });
+            let http_client = RecordingSequentialMockHttpClient::new([
+                response.clone(),
+                response,
+                query_response,
+            ]);
             let client = CohereClient {
                 client: http_client.clone(),
                 config: config.clone(),
@@ -330,10 +406,18 @@ mod tests {
                 test_eq!(embeddings.data_type(), dest_type.as_ref());
             }
 
-            let requests = http_client.requests();
-            test_eq!(requests.len(), 2);
+            let query_embedding = client.embed_query("configured input").await.unwrap();
+            test_eq!(query_embedding.embedding.len(), config.embedding_dims);
+            test_eq!(query_embedding.input_tokens, Some(3));
 
-            for (request, input_type) in requests.iter().zip(["search_document", "search_query"]) {
+            let requests = http_client.requests();
+            test_eq!(requests.len(), 3);
+
+            for (request, input_type) in
+                requests
+                    .iter()
+                    .zip(["search_document", "search_query", "search_query"])
+            {
                 test_eq!(request["model"], config.embedding_model);
                 test_eq!(request.get("output_dimension"), output_dimension.as_ref());
                 test_eq!(request["input_type"], input_type);

@@ -2,6 +2,7 @@
 //! Anthropic client, but that will likely be changed, at which point this module will move to
 //! `llm`.
 
+use std::pin::Pin;
 use std::sync::Arc;
 
 use arrow_array;
@@ -11,6 +12,7 @@ use lancedb::arrow::arrow_schema::{DataType, Field};
 use serde::{Deserialize, Serialize};
 
 use crate::clients::openai::OpenAIClient;
+use crate::embedding::common::{Embed, EmbeddingApiResponse, QueryEmbedding, embed_query_async};
 use crate::http_client::HttpClient;
 use crate::llm::errors::LLMError;
 use crate::requests::request_with_backoff;
@@ -51,6 +53,101 @@ where
     }
 }
 
+impl<T> Embed for OpenAIClient<T>
+where
+    T: HttpClient + Default + std::fmt::Debug,
+{
+    fn embed_query<'a>(
+        &'a self,
+        query: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<QueryEmbedding, LLMError>> + Send + 'a>> {
+        Box::pin(async move {
+            let request = OpenAIEmbeddingRequest {
+                model: self.config.embedding_model.clone(),
+                input: vec![query.to_owned()],
+                encoding_format: "float".to_string(),
+                dimensions: self.config.embedding_dims,
+            };
+
+            embed_query_async::<_, OpenAIEmbeddingResponse>(
+                OPENAI_EMBEDDING_URL,
+                &self.config.api_key,
+                &self.client,
+                &request,
+                self.config.max_retries,
+            )
+            .await
+        })
+    }
+}
+
+/// The OpenAI embeddings endpoint.
+const OPENAI_EMBEDDING_URL: &str = "https://api.openai.com/v1/embeddings";
+
+/// A request to OpenAI's embeddings endpoint.
+#[derive(Serialize)]
+struct OpenAIEmbeddingRequest {
+    model: String,
+    input: Vec<String>,
+    encoding_format: String,
+    /// Requested embedding width. Supported by the text-embedding-3 family; older models
+    /// (e.g. text-embedding-ada-002) reject this field.
+    dimensions: usize,
+}
+
+// Adding #[allow(dead_code)] to suppress warnings for fields required by the API
+// but not used directly in our code
+#[derive(Deserialize)]
+#[allow(dead_code)]
+struct OpenAIEmbeddingUsage {
+    prompt_tokens: u32,
+    total_tokens: u32,
+}
+
+#[derive(Deserialize)]
+#[allow(dead_code)]
+struct OpenAIEmbeddingData {
+    object: String,
+    embedding: Vec<f32>,
+    index: u16,
+}
+
+/// A successful response from OpenAI's embeddings endpoint. Unsuccessful statuses are errors in
+/// [`request_with_backoff`], so there is no error variant to parse.
+#[derive(Deserialize)]
+#[allow(dead_code)]
+struct OpenAIEmbeddingResponse {
+    model: String,
+    usage: OpenAIEmbeddingUsage,
+    object: String,
+    data: Vec<OpenAIEmbeddingData>,
+}
+
+impl EmbeddingApiResponse for OpenAIEmbeddingResponse {
+    type Success = Self;
+    type Error = std::convert::Infallible;
+
+    fn is_success(&self) -> bool {
+        true
+    }
+
+    fn get_embeddings(self) -> Option<Vec<Vec<f32>>> {
+        // Sort by index to ensure order matches input
+        let mut data = self.data;
+        data.sort_by_key(|d| d.index);
+
+        Some(data.into_iter().map(|d| d.embedding).collect())
+    }
+
+    fn get_error_message(self) -> Option<String> {
+        None
+    }
+
+    fn get_input_tokens(&self) -> Option<u32> {
+        Some(self.usage.prompt_tokens)
+    }
+}
+
 /// Process the actual embedding request with the OpenAI API.
 ///
 /// This function solely interacts with the OpenAI API; as such, it is not intended to be used
@@ -76,43 +173,7 @@ async fn get_openai_embeddings(
     dims: usize,
     max_retries: usize,
 ) -> Result<Vec<Vec<f32>>, LLMError> {
-    #[derive(Serialize)]
-    struct EmbeddingRequest {
-        model: String,
-        input: Vec<String>,
-        encoding_format: String,
-        /// Requested embedding width. Supported by the text-embedding-3 family; older models
-        /// (e.g. text-embedding-ada-002) reject this field.
-        dimensions: usize,
-    }
-
-    // Adding #[allow(dead_code)] to suppress warnings for fields required by the API
-    // but not used directly in our code
-    #[derive(Deserialize)]
-    #[allow(dead_code)]
-    struct EmbeddingResponseUsage {
-        prompt_tokens: u32,
-        total_tokens: u32,
-    }
-
-    #[derive(Deserialize)]
-    #[allow(dead_code)]
-    struct EmbeddingResponseData {
-        object: String,
-        embedding: Vec<f32>,
-        index: u16,
-    }
-
-    #[derive(Deserialize)]
-    #[allow(dead_code)]
-    struct EmbeddingResponse {
-        model: String,
-        usage: EmbeddingResponseUsage,
-        object: String,
-        data: Vec<EmbeddingResponseData>,
-    }
-
-    let request_body = EmbeddingRequest {
+    let request_body = OpenAIEmbeddingRequest {
         model,
         input: texts,
         encoding_format: "float".to_string(),
@@ -125,7 +186,7 @@ async fn get_openai_embeddings(
 
     let response = request_with_backoff(
         client,
-        "https://api.openai.com/v1/embeddings",
+        OPENAI_EMBEDDING_URL,
         &headers,
         &request_body,
         max_retries,
@@ -134,7 +195,7 @@ async fn get_openai_embeddings(
 
     let body = response.text().await?;
     let json: serde_json::Value = serde_json::from_str(&body)?;
-    let response: EmbeddingResponse = serde_json::from_value(json.clone()).map_err(|e| {
+    let response: OpenAIEmbeddingResponse = serde_json::from_value(json.clone()).map_err(|e| {
         log::error!("Failed to deserialize OpenAI embedding response: {e}");
         log::error!("Response body: {}", crate::logging::preview(&body));
         e
