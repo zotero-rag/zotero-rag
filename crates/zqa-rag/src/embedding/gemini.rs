@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::pin::Pin;
 use std::sync::Arc;
 
 use arrow_schema::{DataType, Field};
@@ -8,6 +9,7 @@ use lancedb::embeddings::EmbeddingFunction;
 use serde::{Deserialize, Serialize};
 
 use crate::clients::gemini::GeminiClient;
+use crate::embedding::common::{Embed, QueryEmbedding};
 use crate::http_client::HttpClient;
 use crate::llm::errors::LLMError;
 use crate::requests::request_with_backoff;
@@ -84,7 +86,10 @@ where
                 .collect::<Vec<_>>()
                 .await;
 
-            results.into_iter().collect::<Result<_, _>>()?
+            results
+                .into_iter()
+                .map(|result| result.map(|embedding| embedding.embedding))
+                .collect::<Result<_, _>>()?
         };
 
         // Convert to Arrow FixedSizeListArray
@@ -107,6 +112,34 @@ where
     }
 }
 
+impl<T: HttpClient + std::fmt::Debug> Embed for GeminiClient<T> {
+    fn embed_query<'a>(
+        &'a self,
+        query: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<QueryEmbedding, LLMError>> + Send + 'a>> {
+        Box::pin(async move {
+            let config = &self.config;
+            let model = format!("models/{}", config.embedding_model);
+            let url =
+                format!("https://generativelanguage.googleapis.com/v1beta/{model}:embedContent");
+            let mut headers = HeaderMap::new();
+            headers.insert("content-type", "application/json".parse()?);
+            headers.insert("x-goog-api-key", config.api_key.parse()?);
+
+            let request_body =
+                GeminiEmbeddingRequest::from_text(query.to_owned(), model, config.embedding_dims);
+            call_gemini_embedding_api(
+                &self.client,
+                &url,
+                &headers,
+                request_body,
+                config.max_retries,
+            )
+            .await
+        })
+    }
+}
+
 /// Call the Gemini embeddings API.
 ///
 /// # Arguments
@@ -119,7 +152,8 @@ where
 ///
 /// # Returns
 ///
-/// An embedding vector of the requested width, normalized for reduced-width Gemini Embedding 001 requests.
+/// An embedding vector of the requested width, normalized for reduced-width Gemini Embedding 001
+/// requests, with the prompt tokens Gemini reported if the response includes usage metadata.
 /// See: [Google's normalization guidance](https://ai.google.dev/gemini-api/docs/embeddings#ensuring-quality-for-smaller-dimensions).
 async fn call_gemini_embedding_api(
     client: &impl HttpClient,
@@ -127,11 +161,15 @@ async fn call_gemini_embedding_api(
     headers: &HeaderMap,
     request_body: GeminiEmbeddingRequest,
     max_retries: usize,
-) -> Result<Vec<f32>, LLMError> {
+) -> Result<QueryEmbedding, LLMError> {
     let res = request_with_backoff(client, url, headers, &request_body, max_retries).await?;
     let body = res.text().await?;
     let json: serde_json::Value = serde_json::from_str(&body)?;
     let parsed: GeminiEmbeddingResponse = serde_json::from_value(json)?;
+    let input_tokens = parsed
+        .usage_metadata
+        .and_then(|usage| usage.prompt_token_count);
+
     let mut values = parsed.embedding.values;
     let embedding_dim = match request_body.dimensions {
         GeminiEmbeddingDimensions::OutputDimensionality(dimensions)
@@ -161,7 +199,10 @@ async fn call_gemini_embedding_api(
         }
     }
 
-    Ok(values)
+    Ok(QueryEmbedding {
+        embedding: values,
+        input_tokens,
+    })
 }
 
 /// A text part of an embedding API request
@@ -223,11 +264,25 @@ struct GeminiEmbeddingVector {
     values: Vec<f32>,
 }
 
+/// Usage metadata for an embedding request. Neither the API reference nor Google's published
+/// [`EmbedContentResponse` schema] marks this or its fields as required (the schema does not list
+/// usage at all), so a response may leave them out.
+///
+/// [`EmbedContentResponse` schema]: https://github.com/googleapis/googleapis/blob/1f1c7b0dcc54db44484594a766cc90d4bc4bfd70/google/ai/generativelanguage/v1beta/generative_service.proto#L1277-L1280
+///
+/// See: [`EmbeddingUsageMetadata`](https://ai.google.dev/api/embeddings#EmbeddingUsageMetadata).
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GeminiEmbeddingUsageMetadata {
+    prompt_token_count: Option<u32>,
+}
+
 /// The full embedding API response
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct GeminiEmbeddingResponse {
     embedding: GeminiEmbeddingVector,
+    usage_metadata: Option<GeminiEmbeddingUsageMetadata>,
 }
 
 /// Implements the LanceDB EmbeddingFunction trait for Gemini client.
@@ -271,5 +326,48 @@ impl<T: HttpClient + std::fmt::Debug> EmbeddingFunction for GeminiClient<T> {
                 source: None,
             }),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+    use zqa_macros::test_eq;
+
+    use crate::clients::gemini::GeminiClient;
+    use crate::config::GeminiConfig;
+    use crate::embedding::common::Embed;
+    use crate::http_client::SequentialMockHttpClient;
+
+    #[tokio::test]
+    async fn test_embed_query_reads_usage_metadata() {
+        let config = GeminiConfig {
+            api_key: "test-key".into(),
+            model: String::new(),
+            embedding_model: "gemini-embedding-2".into(),
+            embedding_dims: 4,
+            reasoning_effort: None,
+            max_retries: 0,
+            max_concurrent_requests: 1,
+        };
+        // Usage metadata is not required, so a response may leave it out.
+        let client = GeminiClient {
+            client: SequentialMockHttpClient::from_bodies([
+                json!({
+                    "embedding": {"values": [0.5, 0.5, 0.5, 0.5]},
+                    "usageMetadata": {"promptTokenCount": 7}
+                })
+                .to_string(),
+                json!({"embedding": {"values": [0.5, 0.5, 0.5, 0.5]}}).to_string(),
+            ]),
+            config,
+        };
+
+        let reported = client.embed_query("a query").await.unwrap();
+        test_eq!(reported.embedding, vec![0.5; 4]);
+        test_eq!(reported.input_tokens, Some(7));
+
+        let unreported = client.embed_query("a query").await.unwrap();
+        test_eq!(unreported.input_tokens, None);
     }
 }
