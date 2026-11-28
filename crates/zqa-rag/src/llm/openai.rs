@@ -197,6 +197,48 @@ impl From<&ReasoningConfig> for OpenAIReasoning {
     }
 }
 
+/// Whether the given OpenAI model accepts `include: ["reasoning.encrypted_content"]`.
+///
+/// Reasoning models (o-series, GPT-5 and later, and Codex models) can return `rs_...` items even
+/// without an explicit `reasoning` parameter, so under `store: false` they need encrypted
+/// reasoning requested unconditionally. Non-reasoning models such as `gpt-4o`, `gpt-4.1`, and
+/// `*-chat*` aliases reject `reasoning.encrypted_content` with HTTP 400.
+///
+/// # Arguments
+///
+/// * `model` - The OpenAI model name (for example, `"gpt-5"`, `"o4-mini"`, or `"gpt-4o"`).
+///
+/// # Returns
+///
+/// `true` if requests to `model` should include `reasoning.encrypted_content`.
+fn supports_encrypted_reasoning(model: &str) -> bool {
+    let lower = model.to_lowercase();
+    let base = lower
+        .strip_prefix("ft:")
+        .and_then(|rest| rest.split(':').next())
+        .unwrap_or(&lower);
+
+    if base.contains("-chat") {
+        return false;
+    }
+
+    let bytes = base.as_bytes();
+    if bytes.first() == Some(&b'o') && bytes.get(1).is_some_and(u8::is_ascii_digit) {
+        return true;
+    }
+
+    if base == "codex" || base.starts_with("codex-") {
+        return true;
+    }
+
+    if let Some(rest) = base.strip_prefix("gpt-") {
+        let major: String = rest.chars().take_while(char::is_ascii_digit).collect();
+        return major.parse::<u32>().is_ok_and(|version| version >= 5);
+    }
+
+    false
+}
+
 #[derive(Serialize)]
 pub(crate) struct OpenAIRequest<'a> {
     /// The model to use for the request (e.g., "gpt-5.2").
@@ -222,6 +264,14 @@ pub(crate) struct OpenAIRequest<'a> {
     /// Set to "none" to forbid tool calls while still sending the tools
     #[serde(skip_serializing_if = "Option::is_none")]
     tool_choice: Option<&'static str>,
+
+    /// Whether OpenAI stores the response object server-side. Disabled so replay relies on
+    /// client-held encrypted reasoning instead of expiring server-side state.
+    store: bool,
+
+    /// Extra response fields to return, such as `reasoning.encrypted_content`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    include: Option<&'static [&'static str]>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, Copy)]
@@ -467,6 +517,9 @@ impl<T: HttpClient> AgenticClient for OpenAIClient<T> {
             max_output_tokens: max_tokens.unwrap_or(config.max_tokens),
             tools: wrapped_tools.as_deref(),
             tool_choice: (tools.is_some() && !allow_tool_calls).then_some("none"),
+            store: false,
+            include: supports_encrypted_reasoning(&config.model)
+                .then_some(&["reasoning.encrypted_content"]),
         };
 
         let mut headers = HeaderMap::new();
@@ -555,7 +608,7 @@ mod tests {
 
     use super::{
         OpenAIClient, OpenAIContent, OpenAIOutput, OpenAIRequest, OpenAIRequestInput,
-        OpenAIResponse, OpenAIUsage,
+        OpenAIResponse, OpenAIUsage, supports_encrypted_reasoning,
     };
     use crate::config::OpenAIConfig;
     use crate::constants::{DEFAULT_OPENAI_EMBEDDING_DIM, DEFAULT_OPENAI_MAX_TOKENS};
@@ -758,6 +811,11 @@ mod tests {
         assert_eq!(request["reasoning"]["summary"].as_str(), Some("detailed"));
         assert_eq!(request["tools"][0]["type"].as_str(), Some("function"));
         assert_eq!(request["max_output_tokens"].as_u64(), Some(1024));
+        assert_eq!(request["store"].as_bool(), Some(false));
+        assert_eq!(
+            request["include"],
+            serde_json::json!(["reasoning.encrypted_content"])
+        );
     }
 
     #[test]
@@ -771,6 +829,8 @@ mod tests {
             max_output_tokens: DEFAULT_OPENAI_MAX_TOKENS,
             tools: None,
             tool_choice: None,
+            store: false,
+            include: None,
         };
 
         let serialized = serde_json::to_value(request).unwrap();
@@ -779,6 +839,67 @@ mod tests {
             serialized["instructions"],
             "Follow the system instructions."
         );
+        assert!(serialized.get("include").is_none());
+    }
+
+    #[tokio::test]
+    async fn encrypted_reasoning_include_is_gated_by_model_family() {
+        for model in [
+            "gpt-5",
+            "gpt-5-mini",
+            "gpt-5.2",
+            "gpt-6.1-sol",
+            "o1",
+            "o3-mini",
+            "o4-mini",
+            "codex-mini-latest",
+            "ft:o4-mini:org:custom:1",
+        ] {
+            assert!(supports_encrypted_reasoning(model), "{model}");
+        }
+
+        for model in [
+            "gpt-4o",
+            "gpt-4o-mini",
+            "gpt-4.1",
+            "gpt-4.1-mini",
+            "gpt-4.5-preview",
+            "chatgpt-4o-latest",
+            "gpt-3.5-turbo",
+            "gpt-5-chat-latest",
+            "ft:gpt-4o:org:custom:1",
+        ] {
+            assert!(!supports_encrypted_reasoning(model), "{model}");
+        }
+
+        let http_client = RecordingSequentialMockHttpClient::new([mock_response(
+            "resp-1",
+            10,
+            5,
+            vec![text_output("Hello!")],
+        )]);
+        let client = OpenAIClient {
+            client: http_client.clone(),
+            config: OpenAIConfig {
+                api_key: "test".into(),
+                model: "gpt-4o".into(),
+                ..OpenAIConfig::default()
+            },
+        };
+
+        test_ok!(
+            client
+                .send_message(&ChatRequest {
+                    message: "Hi".into(),
+                    ..ChatRequest::default()
+                })
+                .await
+        );
+
+        let requests = http_client.requests();
+        test_eq!(requests.len(), 1);
+        test_eq!(requests[0]["store"].as_bool(), Some(false));
+        assert!(requests[0].get("include").is_none());
     }
 
     #[test]
