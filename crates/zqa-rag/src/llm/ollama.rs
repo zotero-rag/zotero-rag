@@ -37,6 +37,7 @@ impl<T: HttpClient> AgenticClient for OllamaClient<T> {
             && let Some(native) = &item.native
             && native.origin.provider == ProviderId::Ollama
             && native.origin.api == Self::API_FLAVOR
+            && native.origin.model == self.config.model
         {
             return project_anthropic_response(&native.response, false)
                 .into_iter()

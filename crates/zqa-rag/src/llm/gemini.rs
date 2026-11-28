@@ -98,7 +98,11 @@ impl From<ChatHistoryItem> for Vec<GeminiStep> {
                         MessageRole::Assistant => GeminiStep::ModelOutput { content },
                     })
                 }
-                ChatHistoryContent::Reasoning(_) => None,
+                ChatHistoryContent::Reasoning(text) => {
+                    (!text.is_empty()).then_some(GeminiStep::ModelOutput {
+                        content: vec![GeminiContentItem::Text { text }],
+                    })
+                }
                 ChatHistoryContent::ToolCallRequest(tool_call) => Some(GeminiStep::FunctionCall {
                     id: tool_call.id,
                     name: tool_call.tool_name,
@@ -349,6 +353,7 @@ impl<T: HttpClient> AgenticClient for GeminiClient<T> {
             && let Some(native) = &item.native
             && native.origin.provider == ProviderId::Gemini
             && native.origin.api == Self::API_FLAVOR
+            && native.origin.model == self.config.model
         {
             return project_gemini_response(&native.response);
         }
