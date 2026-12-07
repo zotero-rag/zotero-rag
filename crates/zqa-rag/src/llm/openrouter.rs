@@ -377,7 +377,7 @@ fn project_openrouter_response(response: &serde_json::Value) -> Option<OpenRoute
         .as_array()?
         .first()?
         .get("message")?;
-    let message: OpenRouterResponseMessage = serde_json::from_value(raw_message.clone()).ok()?;
+    let message = OpenRouterResponseMessage::deserialize(raw_message).ok()?;
 
     Some(OpenRouterMessage {
         role: message.role.into(),
