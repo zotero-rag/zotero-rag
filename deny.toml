@@ -41,18 +41,6 @@ ignore = [
     # https://rustsec.org/advisories/RUSTSEC-2021-0141
     { id = "RUSTSEC-2021-0141", reason = "dotenv unmaintained; used only to load a local .env in dev, no security impact" },
 
-    # zstd 0.13 and zstd-safe 7: fixed only in zstd 0.14.3 and zstd-safe 8.2.0.
-    # Both come in through arrow-ipc 57, lance-encoding 4.0 and tantivy-sstable
-    # 0.5, which lancedb 0.27 pins. The real fix is upgrading lancedb (0.41 moves
-    # to arrow 60). The only zstd data zqa reads is the Lance and Arrow files it
-    # writes itself.
-    # https://rustsec.org/advisories/RUSTSEC-2026-0391
-    # https://rustsec.org/advisories/RUSTSEC-2026-0398
-    # https://rustsec.org/advisories/RUSTSEC-2026-0403
-    { id = "RUSTSEC-2026-0391", reason = "zstd 0.13 via lancedb's arrow/lance; needs an encoder abandoned mid-stream and its context reused, at worst corrupting local index data" },
-    { id = "RUSTSEC-2026-0398", reason = "zstd-safe 7 via lancedb's arrow/lance; needs the `seekable` feature, which nothing in the tree enables" },
-    { id = "RUSTSEC-2026-0403", reason = "zstd-safe 7 via lancedb's arrow/lance; needs a corrupt legacy frame, and zqa only decompresses Lance/Arrow files it wrote" },
-
     # chrono / chrono-tz / humantime: marked unmaintained (informational, no
     # vulnerability). Used directly in zqa, and pulled in transitively across
     # the arrow/datafusion/lancedb/object_store stack, gpui-kit/gpui-pre, and
