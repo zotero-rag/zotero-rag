@@ -143,12 +143,13 @@ impl Display for ApiFlavor {
     }
 }
 
-/// Identifies the provider, wire API flavor, and serving model that produced a response.
+/// Identifies the provider, wire API flavor, and model that produced a response.
 ///
 /// `api` distinguishes endpoints within one provider (such as [`ApiFlavor::AnthropicMessages`] vs.
 /// [`ApiFlavor::OllamaAnthropicMessages`], or [`ApiFlavor::GeminiInteractions`]), so stored
 /// payloads are not misread if an adapter later switches APIs. `model` records the serving model
-/// reported in the response when available.
+/// reported in the response when available, and `requested_model` records the configured slug when
+/// it differed from `model` (for example, `openrouter/auto`, dated snapshots, or prefixed names).
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ModelRef {
     /// The provider that served the response.
@@ -157,6 +158,48 @@ pub struct ModelRef {
     pub api: ApiFlavor,
     /// The serving model identifier reported by the provider.
     pub model: String,
+    /// The requested model slug when it differed from `model`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_model: Option<String>,
+}
+
+impl ModelRef {
+    /// Build a [`ModelRef`] from one provider round trip, storing `requested` only when it differs
+    /// from the `served` model reported in the response.
+    #[must_use]
+    pub(crate) fn from_turn(
+        provider: ProviderId,
+        api: ApiFlavor,
+        requested: &str,
+        served: String,
+    ) -> Self {
+        let requested_model = (requested != served).then(|| requested.to_owned());
+
+        Self {
+            provider,
+            api,
+            model: served,
+            requested_model,
+        }
+    }
+
+    /// Return whether `target` matches either the serving model or the requested slug after
+    /// applying a provider-specific `normalize` function (such as stripping routing suffixes or
+    /// `models/` / `:latest` affixes).
+    #[must_use]
+    pub(crate) fn matches_model_with(
+        &self,
+        target: &str,
+        normalize: impl Fn(&str) -> &str,
+    ) -> bool {
+        let normalized_target = normalize(target);
+
+        normalize(&self.model) == normalized_target
+            || self
+                .requested_model
+                .as_deref()
+                .is_some_and(|requested| normalize(requested) == normalized_target)
+    }
 }
 
 /// A deterministic `xxh3` digest of the provider-agnostic request frame (`system_prompt` and tool
@@ -1380,6 +1423,7 @@ mod tests {
                         provider,
                         api,
                         model: model.into(),
+                        requested_model: None,
                     },
                     frame: frame.clone(),
                     response,

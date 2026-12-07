@@ -642,11 +642,12 @@ impl<T: HttpClient> AgenticClient for AnthropicClient<T> {
 
         Ok(ProviderTurn {
             raw: Some(RawProviderResponse {
-                origin: ModelRef {
-                    provider: ProviderId::Anthropic,
-                    api: Self::API_FLAVOR,
-                    model: response.model,
-                },
+                origin: ModelRef::from_turn(
+                    ProviderId::Anthropic,
+                    Self::API_FLAVOR,
+                    &config.model,
+                    response.model,
+                ),
                 body: raw_response,
             }),
             contents: map_response_to_chat_contents(&response.content),

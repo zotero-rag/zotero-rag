@@ -370,13 +370,6 @@ fn map_response_to_chat_contents(message: &OpenRouterResponseMessage) -> Vec<Cha
     contents
 }
 
-/// Compare an OpenRouter serving model against a requested model slug, ignoring OpenRouter
-/// routing suffixes (such as `:nitro` or `:floor`) on the target.
-fn openrouter_models_match(origin_model: &str, target_model: &str) -> bool {
-    let base_target = target_model.split(':').next().unwrap_or(target_model);
-    origin_model == target_model || origin_model == base_target
-}
-
 /// Project a raw OpenRouter Chat Completions response into an assistant request message.
 fn project_openrouter_response(response: &serde_json::Value) -> Option<OpenRouterMessage> {
     let raw_message = response
@@ -410,7 +403,9 @@ impl<T: HttpClient> AgenticClient for OpenRouterClient<T> {
             && let Some(native) = &item.native
             && native.origin.provider == ProviderId::OpenRouter
             && native.origin.api == Self::API_FLAVOR
-            && openrouter_models_match(&native.origin.model, &self.config.model)
+            && native
+                .origin
+                .matches_model_with(&self.config.model, |m| m.split(':').next().unwrap_or(m))
             && let Some(projected) = project_openrouter_response(&native.response)
         {
             return vec![projected];
@@ -514,11 +509,12 @@ impl<T: HttpClient> AgenticClient for OpenRouterClient<T> {
 
         Ok(ProviderTurn {
             raw: Some(RawProviderResponse {
-                origin: ModelRef {
-                    provider: ProviderId::OpenRouter,
-                    api: Self::API_FLAVOR,
-                    model: response.model,
-                },
+                origin: ModelRef::from_turn(
+                    ProviderId::OpenRouter,
+                    Self::API_FLAVOR,
+                    &config.model,
+                    response.model,
+                ),
                 body: raw_response,
             }),
             contents,
@@ -979,11 +975,12 @@ mod tests {
 
         let http_client =
             RecordingSequentialMockHttpClient::new([tool_call_response, text_response]);
+        // Configured model differs from the fixture's reported serving model ("openai/gpt-5.2"),
+        // verifying that canonical/routed model slugs still replay reasoning_details in-loop.
         let mock_client = OpenRouterClient {
             client: http_client.clone(),
             config: crate::config::OpenRouterConfig {
                 api_key: "fixture".into(),
-                model: "openai/gpt-5.2".into(),
                 ..Default::default()
             },
         };

@@ -353,7 +353,9 @@ impl<T: HttpClient> AgenticClient for GeminiClient<T> {
             && let Some(native) = &item.native
             && native.origin.provider == ProviderId::Gemini
             && native.origin.api == Self::API_FLAVOR
-            && native.origin.model == self.config.model
+            && native.origin.matches_model_with(&self.config.model, |m| {
+                m.strip_prefix("models/").unwrap_or(m)
+            })
         {
             return project_gemini_response(&native.response);
         }
@@ -478,13 +480,16 @@ impl<T: HttpClient> AgenticClient for GeminiClient<T> {
                 });
             }
 
+            let served_model = response.model.unwrap_or_else(|| config.model.clone());
+
             return Ok(ProviderTurn {
                 raw: Some(RawProviderResponse {
-                    origin: ModelRef {
-                        provider: ProviderId::Gemini,
-                        api: Self::API_FLAVOR,
-                        model: response.model.unwrap_or_else(|| config.model.clone()),
-                    },
+                    origin: ModelRef::from_turn(
+                        ProviderId::Gemini,
+                        Self::API_FLAVOR,
+                        &config.model,
+                        served_model,
+                    ),
                     body: raw_response,
                 }),
                 contents,
@@ -1077,7 +1082,7 @@ mod tests {
     #[tokio::test]
     async fn native_payload_replays_across_reload_and_falls_back_on_model_switch() {
         let turn1 = serde_json::json!({
-            "model": "gemini-3.1-pro-preview",
+            "model": "models/gemini-3.1-pro-preview",
             "status": "requires_action",
             "steps": [
                 {
