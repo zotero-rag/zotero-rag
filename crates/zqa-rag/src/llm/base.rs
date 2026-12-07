@@ -844,7 +844,7 @@ where
         );
         LLMError::DeserializationError(body.clone())
     })?;
-    let response: S = serde_json::from_value(json.clone()).map_err(|err| {
+    let response: S = S::deserialize(&json).map_err(|err| {
         log::error!(
             "Failed to deserialize response into target type: {}. Body: {}",
             crate::logging::preview(&err),
