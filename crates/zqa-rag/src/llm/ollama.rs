@@ -37,7 +37,9 @@ impl<T: HttpClient> AgenticClient for OllamaClient<T> {
             && let Some(native) = &item.native
             && native.origin.provider == ProviderId::Ollama
             && native.origin.api == Self::API_FLAVOR
-            && native.origin.model == self.config.model
+            && native.origin.matches_model_with(&self.config.model, |m| {
+                m.strip_suffix(":latest").unwrap_or(m)
+            })
         {
             return project_anthropic_response(&native.response, false)
                 .into_iter()
@@ -116,11 +118,12 @@ impl<T: HttpClient> AgenticClient for OllamaClient<T> {
 
         Ok(ProviderTurn {
             raw: Some(RawProviderResponse {
-                origin: ModelRef {
-                    provider: ProviderId::Ollama,
-                    api: Self::API_FLAVOR,
-                    model: response.model,
-                },
+                origin: ModelRef::from_turn(
+                    ProviderId::Ollama,
+                    Self::API_FLAVOR,
+                    &config.model,
+                    response.model,
+                ),
                 body: raw_response,
             }),
             contents: map_response_to_chat_contents(&response.content),
@@ -383,6 +386,7 @@ mod tests {
                     provider: ProviderId::Ollama,
                     api: ApiFlavor::OllamaAnthropicMessages,
                     model: DEFAULT_OLLAMA_MODEL.into(),
+                    requested_model: None,
                 },
                 frame: frame.clone(),
                 response: serde_json::json!({

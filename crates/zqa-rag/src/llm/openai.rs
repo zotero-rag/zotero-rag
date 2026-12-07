@@ -535,11 +535,12 @@ impl<T: HttpClient> AgenticClient for OpenAIClient<T> {
 
         Ok(ProviderTurn {
             raw: Some(RawProviderResponse {
-                origin: ModelRef {
-                    provider: ProviderId::OpenAI,
-                    api: Self::API_FLAVOR,
-                    model: response.model,
-                },
+                origin: ModelRef::from_turn(
+                    ProviderId::OpenAI,
+                    Self::API_FLAVOR,
+                    &config.model,
+                    response.model,
+                ),
                 body: raw_response,
             }),
             contents,
