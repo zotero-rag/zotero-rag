@@ -995,8 +995,6 @@ impl ZqaApp {
                         Some(IconName::Plus),
                         "New chat",
                         SidebarAction::Run("/new"),
-                        false,
-                        false,
                         cx,
                     ))
                     .child(self.sidebar_item(
@@ -1004,8 +1002,6 @@ impl ZqaApp {
                         Some(IconName::Info),
                         "Help",
                         SidebarAction::Run("/help"),
-                        false,
-                        false,
                         cx,
                     ))
                     .child(
@@ -1025,8 +1021,6 @@ impl ZqaApp {
                 Some(IconName::Settings),
                 "Settings",
                 SidebarAction::ToggleSettings,
-                self.pane == Pane::Settings,
-                self.settings.read(cx).is_dirty(),
                 cx,
             )))
             .into_any_element()
@@ -1078,21 +1072,21 @@ impl ZqaApp {
     }
 
     /// Render one sidebar command row.
-    #[allow(clippy::too_many_arguments)]
     fn sidebar_item(
         &mut self,
         id: &'static str,
         icon: Option<IconName>,
         label: &'static str,
         action: SidebarAction,
-        selected: bool,
-        badge: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
+        let is_settings = matches!(&action, SidebarAction::ToggleSettings);
+        let selected = is_settings && self.pane == Pane::Settings;
+        let badge = is_settings && self.settings.read(cx).is_dirty();
+
         // The settings toggle is pure UI and works in any engine state; commands need
         // a live engine.
-        let enabled =
-            matches!(&action, SidebarAction::ToggleSettings) || self.phase.accepts_commands();
+        let enabled = is_settings || self.phase.accepts_commands();
 
         let mut el = div()
             .id(id)
@@ -2567,6 +2561,28 @@ mod tests {
         cx.update(|window, cx| {
             window.render_frame(cx);
             assert!(window.try_find("settings-engine-error").is_none());
+        });
+
+        // If the engine thread has already stopped, saving still writes to disk but warns that
+        // the live session could not be updated.
+        drop(harness.commands);
+        harness.app.update(cx, |app, cx| {
+            app.settings.update(cx, |pane, cx| {
+                pane.set_draft_for_test(|cfg| cfg.currency = "CHF".into(), cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.click("settings-save", cx));
+        cx.run_until_parked();
+        test_eq!(
+            zqa::config::Config::from_file(&config_path)
+                .unwrap()
+                .currency,
+            "CHF"
+        );
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("settings-engine-error").is_some());
         });
     }
 

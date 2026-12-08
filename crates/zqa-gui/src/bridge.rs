@@ -98,6 +98,39 @@ async fn forward_events<T>(
     Some(result)
 }
 
+/// Reload `session` with `config` and send [`UiEvent::ConfigReloaded`] to the UI.
+fn apply_reload(session: &mut Session, config: Config, event_tx: &UnboundedSender<UiEvent>) {
+    let result = session.reload_config(config).map_err(|e| e.to_string());
+    let _ = event_tx.unbounded_send(UiEvent::ConfigReloaded(result));
+}
+
+/// Queue an incoming command received while startup or a dispatch is in flight.
+///
+/// Config reloads coalesce in `pending_config` without occupying `pending_command`, so a
+/// subsequent [`EngineCommand::Shutdown`] is never blocked.
+///
+/// # Returns
+///
+/// `true` if `command` is [`EngineCommand::Shutdown`] and the in-flight work should be
+/// interrupted immediately.
+fn queue_incoming_command(
+    command: EngineCommand,
+    pending_command: &mut Option<EngineCommand>,
+    pending_config: &mut Option<Box<Config>>,
+) -> bool {
+    match command {
+        EngineCommand::ReloadConfig(config) => {
+            *pending_config = Some(config);
+            false
+        }
+        command => {
+            let shutdown_requested = matches!(command, EngineCommand::Shutdown);
+            *pending_command = Some(command);
+            shutdown_requested
+        }
+    }
+}
+
 /// Spawn the engine thread.
 ///
 /// The thread builds a [`Session`] from the loaded config, runs the startup steps (see
@@ -162,18 +195,12 @@ pub fn spawn_engine(
                             // The UI sends `Shutdown` before dropping the prompt, so check it first.
                             biased;
                             Some(command) = cmd_rx.recv(), if pending_command.is_none() => {
-                                match command {
-                                    EngineCommand::ReloadConfig(config) => {
-                                        pending_config = Some(config);
-                                    }
-                                    command => {
-                                        let shutdown_requested = matches!(command, EngineCommand::Shutdown);
-                                        pending_command = Some(command);
-
-                                        if shutdown_requested {
-                                            break None;
-                                        }
-                                    }
+                                if queue_incoming_command(
+                                    command,
+                                    &mut pending_command,
+                                    &mut pending_config,
+                                ) {
+                                    break None;
                                 }
                             }
                             started = &mut start => break Some(started),
@@ -205,8 +232,7 @@ pub fn spawn_engine(
 
                 loop {
                     if let Some(config) = pending_config.take() {
-                        let result = session.reload_config(*config).map_err(|e| e.to_string());
-                        let _ = event_tx.unbounded_send(UiEvent::ConfigReloaded(result));
+                        apply_reload(&mut session, *config, &event_tx);
                     }
 
                     let command = match pending_command.take() {
@@ -224,8 +250,7 @@ pub fn spawn_engine(
                         EngineCommand::Dispatch(command) => (command, false),
                         EngineCommand::Shutdown => ("/quit".to_string(), true),
                         EngineCommand::ReloadConfig(config) => {
-                            let result = session.reload_config(*config).map_err(|e| e.to_string());
-                            let _ = event_tx.unbounded_send(UiEvent::ConfigReloaded(result));
+                            apply_reload(&mut session, *config, &event_tx);
 
                             continue;
                         }
@@ -268,18 +293,12 @@ pub fn spawn_engine(
                                     break None;
                                 }
                                 Some(command) = cmd_rx.recv(), if !shutting_down && pending_command.is_none() => {
-                                    match command {
-                                        EngineCommand::ReloadConfig(config) => {
-                                            pending_config = Some(config);
-                                        }
-                                        command => {
-                                            let shutdown_requested = matches!(command, EngineCommand::Shutdown);
-                                            pending_command = Some(command);
-
-                                            if shutdown_requested {
-                                                break None;
-                                            }
-                                        }
+                                    if queue_incoming_command(
+                                        command,
+                                        &mut pending_command,
+                                        &mut pending_config,
+                                    ) {
+                                        break None;
                                     }
                                 }
                                 result = &mut dispatch => {
@@ -349,4 +368,80 @@ pub fn spawn_engine(
             });
         })
         .expect("failed to spawn zqa engine thread");
+}
+
+#[cfg(test)]
+mod tests {
+    use zqa::config::Config;
+    use zqa::session::Session;
+    use zqa_rag::capabilities::{EmbeddingProvider, ModelProvider};
+
+    use super::{EngineCommand, UiEvent, apply_reload, queue_incoming_command};
+
+    #[test]
+    fn queued_reloads_coalesce_without_blocking_shutdown() {
+        let mut pending_command = None;
+        let mut pending_config = None;
+
+        let first = Config {
+            currency: "EUR".into(),
+            ..Default::default()
+        };
+        let second = Config {
+            currency: "GBP".into(),
+            ..Default::default()
+        };
+
+        assert!(!queue_incoming_command(
+            EngineCommand::ReloadConfig(Box::new(first)),
+            &mut pending_command,
+            &mut pending_config,
+        ));
+        assert!(!queue_incoming_command(
+            EngineCommand::ReloadConfig(Box::new(second)),
+            &mut pending_command,
+            &mut pending_config,
+        ));
+        assert!(pending_command.is_none());
+        assert_eq!(pending_config.as_ref().unwrap().currency, "GBP");
+
+        // Shutdown still queues and signals immediate interruption.
+        assert!(queue_incoming_command(
+            EngineCommand::Shutdown,
+            &mut pending_command,
+            &mut pending_config,
+        ));
+        assert!(matches!(pending_command, Some(EngineCommand::Shutdown)));
+    }
+
+    #[test]
+    fn apply_reload_reports_success_and_validation_errors() {
+        let mut session = Session::new(Config::default(), None);
+        let (event_tx, mut event_rx) = futures::channel::mpsc::unbounded();
+
+        let valid = Config {
+            model_provider: ModelProvider::Ollama,
+            embedding_provider: EmbeddingProvider::Ollama,
+            reranker_provider: None,
+            ..Default::default()
+        };
+        apply_reload(&mut session, valid, &event_tx);
+        assert!(matches!(
+            event_rx.try_recv().unwrap(),
+            UiEvent::ConfigReloaded(Ok(()))
+        ));
+
+        let missing_section = Config {
+            model_provider: ModelProvider::Ollama,
+            embedding_provider: EmbeddingProvider::Ollama,
+            reranker_provider: None,
+            ollama: None,
+            ..Default::default()
+        };
+        apply_reload(&mut session, missing_section, &event_tx);
+        assert!(matches!(
+            event_rx.try_recv().unwrap(),
+            UiEvent::ConfigReloaded(Err(_))
+        ));
+    }
 }
