@@ -12,6 +12,7 @@ use std::thread;
 use futures::channel::mpsc::UnboundedSender;
 use tokio::sync::mpsc::{self, UnboundedReceiver};
 use zqa::cli::errors::CLIError;
+use zqa::config::Config;
 use zqa::io::EngineEvent;
 use zqa::session::Session;
 use zqa::state::SavedChatHistory;
@@ -23,6 +24,8 @@ pub enum EngineCommand {
     Dispatch(String),
     /// Resume a saved conversation without an interactive prompt.
     ResumeConversation(Arc<SavedChatHistory>),
+    /// Replace the engine's active configuration and rebuild its vector store.
+    ReloadConfig(Box<Config>),
     /// Save the conversation and stop the engine only if saving succeeds.
     Shutdown,
 }
@@ -39,6 +42,8 @@ pub enum UiEvent {
     /// `/resume` that switched conversations. For a typed `/resume`, this is sent in place of
     /// [`UiEvent::Done`].
     ConversationResumed(Result<Arc<SavedChatHistory>, String>),
+    /// An engine config reload finished.
+    ConfigReloaded(Result<(), String>),
     /// The startup checks, including any first-run setup, finished. A failure arrives as an error
     /// event before this.
     Started,
@@ -140,6 +145,7 @@ pub fn spawn_engine(
 
             runtime.block_on(async move {
                 let mut pending_command = None;
+                let mut pending_config: Option<Box<Config>> = None;
 
                 // Startup isn't a command the UI sent, so it ends with `Started`, not `Done`. A
                 // failure shows as an error row and the engine continues with the config it has.
@@ -156,11 +162,18 @@ pub fn spawn_engine(
                             // The UI sends `Shutdown` before dropping the prompt, so check it first.
                             biased;
                             Some(command) = cmd_rx.recv(), if pending_command.is_none() => {
-                                let shutdown_requested = matches!(command, EngineCommand::Shutdown);
-                                pending_command = Some(command);
+                                match command {
+                                    EngineCommand::ReloadConfig(config) => {
+                                        pending_config = Some(config);
+                                    }
+                                    command => {
+                                        let shutdown_requested = matches!(command, EngineCommand::Shutdown);
+                                        pending_command = Some(command);
 
-                                if shutdown_requested {
-                                    break None;
+                                        if shutdown_requested {
+                                            break None;
+                                        }
+                                    }
                                 }
                             }
                             started = &mut start => break Some(started),
@@ -191,6 +204,11 @@ pub fn spawn_engine(
                 let _ = event_tx.unbounded_send(UiEvent::Started);
 
                 loop {
+                    if let Some(config) = pending_config.take() {
+                        let result = session.reload_config(*config).map_err(|e| e.to_string());
+                        let _ = event_tx.unbounded_send(UiEvent::ConfigReloaded(result));
+                    }
+
                     let command = match pending_command.take() {
                         Some(command) => command,
                         None => match cmd_rx.recv().await {
@@ -205,6 +223,12 @@ pub fn spawn_engine(
                     let (command, shutting_down) = match command {
                         EngineCommand::Dispatch(command) => (command, false),
                         EngineCommand::Shutdown => ("/quit".to_string(), true),
+                        EngineCommand::ReloadConfig(config) => {
+                            let result = session.reload_config(*config).map_err(|e| e.to_string());
+                            let _ = event_tx.unbounded_send(UiEvent::ConfigReloaded(result));
+
+                            continue;
+                        }
                         EngineCommand::ResumeConversation(conversation) => {
                             let resume = session.resume_conversation(&conversation);
                             let Some(result) = forward_events(resume, &mut engine_rx, &event_tx).await else {
@@ -244,11 +268,18 @@ pub fn spawn_engine(
                                     break None;
                                 }
                                 Some(command) = cmd_rx.recv(), if !shutting_down && pending_command.is_none() => {
-                                    let shutdown_requested = matches!(command, EngineCommand::Shutdown);
-                                    pending_command = Some(command);
+                                    match command {
+                                        EngineCommand::ReloadConfig(config) => {
+                                            pending_config = Some(config);
+                                        }
+                                        command => {
+                                            let shutdown_requested = matches!(command, EngineCommand::Shutdown);
+                                            pending_command = Some(command);
 
-                                    if shutdown_requested {
-                                        break None;
+                                            if shutdown_requested {
+                                                break None;
+                                            }
+                                        }
                                     }
                                 }
                                 result = &mut dispatch => {

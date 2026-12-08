@@ -94,7 +94,7 @@ use zqa_rag::reranking::common::RerankProviderConfig;
 /// reasoning_effort = "high"
 /// reasoning_budget = 2048
 /// ```
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Config {
     /// Generation model provider (anthropic, openai, gemini, openrouter)
     #[serde(default = "default_model_provider")]
@@ -178,15 +178,83 @@ fn redact(secret: Option<&String>) -> Option<String> {
 }
 
 impl Config {
-    /// Load configuration from a TOML file
+    /// Parse configuration from a TOML string.
+    ///
+    /// # Arguments
+    ///
+    /// * `content` - TOML document contents.
     ///
     /// # Errors
     ///
-    /// * `ConfigError::ParseError` - If TOML parsing fails.
+    /// * `ConfigError::Parse` - If TOML parsing fails.
+    pub fn from_toml_str(content: &str) -> Result<Self, ConfigError> {
+        let config: Config = toml::from_str(content)?;
+        Ok(config)
+    }
+
+    /// Load configuration from a TOML file
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - Path to the TOML configuration file.
+    ///
+    /// # Errors
+    ///
+    /// * `ConfigError::Io` - If the file cannot be read.
+    /// * `ConfigError::Parse` - If TOML parsing fails.
     pub fn from_file<P: AsRef<Path>>(path: P) -> Result<Self, ConfigError> {
         let content = std::fs::read_to_string(path)?;
-        let config: Config = toml::from_str(&content)?;
-        Ok(config)
+        Self::from_toml_str(&content)
+    }
+
+    /// Atomically serialize and write configuration to a TOML file.
+    ///
+    /// Parent directories are created if they do not exist. A temporary file in the same
+    /// directory is written and persisted over `path`, so concurrent readers see either the
+    /// previous file or the complete replacement. When `path` is a symlink (for example, managed
+    /// by GNU Stow), the resolved target is replaced so the symlink stays intact. Existing file
+    /// permissions are preserved when overwriting an existing file.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - Destination path for the TOML configuration file.
+    ///
+    /// # Errors
+    ///
+    /// * `ConfigError::Serialize` - If serializing to TOML fails.
+    /// * `ConfigError::Io` - If creating directories, writing, or renaming the temporary file fails.
+    pub fn write_to_file<P: AsRef<Path>>(&self, path: P) -> Result<(), ConfigError> {
+        use std::io::Write as _;
+
+        let path = path.as_ref();
+        let target =
+            if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+                std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+            } else {
+                path.to_path_buf()
+            };
+
+        let parent = target
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent)?;
+
+        let serialized = toml::to_string_pretty(self)?;
+        let existing_permissions = std::fs::metadata(&target)
+            .ok()
+            .map(|meta| meta.permissions());
+
+        let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+        if let Some(permissions) = existing_permissions {
+            temp.as_file().set_permissions(permissions)?;
+        }
+
+        temp.write_all(serialized.as_bytes())?;
+        temp.as_file().sync_all()?;
+        temp.persist(&target).map_err(|err| err.error)?;
+
+        Ok(())
     }
 
     /// Overwrite config from environment variables (higher priority)
@@ -474,21 +542,24 @@ impl Config {
     }
 }
 
-/// Errors reading or parsing TOML
+/// Errors reading, parsing, or writing TOML
 #[derive(Debug, Error)]
 pub enum ConfigError {
-    #[error("Failed to read config file: {0}")]
+    #[error("Failed to read or write config file: {0}")]
     Io(#[from] std::io::Error),
 
     #[error("Failed to parse TOML: {0}")]
     Parse(#[from] toml::de::Error),
+
+    #[error("Failed to serialize TOML: {0}")]
+    Serialize(#[from] toml::ser::Error),
 
     #[error("Failed to parse value: {0}")]
     ParseField(#[from] ParseIntError),
 }
 
 /// Anthropic provider configuration
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct AnthropicConfig {
     /// Model name (e.g., "claude-sonnet-5")
     pub model: Option<String>,
@@ -526,7 +597,7 @@ impl Default for AnthropicConfig {
 }
 
 /// `ollama` provider configuration
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct OllamaConfig {
     /// Model name (e.g., "qwen3.5")
     pub model: Option<String>,
@@ -559,7 +630,7 @@ impl Default for OllamaConfig {
 }
 
 /// `OpenAI` provider configuration
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct OpenAIConfig {
     /// Model name (e.g., "gpt-5.6-terra")
     pub model: Option<String>,
@@ -599,7 +670,7 @@ impl Default for OpenAIConfig {
 }
 
 /// Gemini provider configuration
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct GeminiConfig {
     /// Model name (e.g., "gemini-2.5-pro")
     pub model: Option<String>,
@@ -634,7 +705,7 @@ impl Default for GeminiConfig {
 }
 
 /// Voyage AI provider configuration
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct VoyageAIConfig {
     /// Reranker model name
     pub reranker: Option<String>,
@@ -661,7 +732,7 @@ impl Default for VoyageAIConfig {
 }
 
 /// Cohere provider configuration
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct CohereConfig {
     /// Reranker model name
     pub reranker: Option<String>,
@@ -689,14 +760,14 @@ impl Default for CohereConfig {
 
 /// `TestClient` configuration
 #[cfg(test)]
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct MockConfig {
     /// Preset responses
     pub responses: Vec<String>,
 }
 
 /// `OpenRouter` configuration
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct OpenRouterConfig {
     /// Generation model
     pub model: Option<String>,
@@ -1344,6 +1415,51 @@ mod tests {
         assert_eq!(anthropic.model, Some("claude-opus-4-6".into()));
         assert_eq!(anthropic.max_tokens, 8192);
     }
+
+    #[test]
+    fn test_write_to_file_round_trips_and_creates_parent_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested").join("config.toml");
+
+        let config = Config {
+            model_provider: ModelProvider::OpenAI,
+            embedding_provider: EmbeddingProvider::Gemini,
+            reranker_provider: None,
+            max_concurrent_requests: 7,
+            max_retries: 4,
+            tool_iteration_limit: 20,
+            currency: "EUR".into(),
+            ..Config::default()
+        };
+
+        config.write_to_file(&path).unwrap();
+        let reloaded = Config::from_file(&path).unwrap();
+        test_eq!(reloaded, config);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_write_to_file_preserves_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("real-config.toml");
+        let link = dir.path().join("config.toml");
+        std::fs::write(&target, "").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let config = Config {
+            currency: "GBP".into(),
+            ..Config::default()
+        };
+
+        config.write_to_file(&link).unwrap();
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        test_eq!(Config::from_file(&target).unwrap().currency, "GBP");
+    }
 }
 
 /// An error that represents a failure to read the base user directory. This is only created
@@ -1365,8 +1481,21 @@ impl Display for BaseDirError {
 ///
 /// # Errors
 ///
-/// A `BaseDirError` if `directories::UserDirs::new` fails.
+/// * `BaseDirError` - If `directories::UserDirs::new` fails.
 pub fn get_config_dir() -> Result<PathBuf, BaseDirError> {
     let base_dir = directories::UserDirs::new().ok_or(BaseDirError)?;
     Ok(base_dir.home_dir().join(".config").join("zqa"))
+}
+
+/// Get the default `config.toml` file path for the application.
+///
+/// # Returns
+///
+/// The path `~/.config/zqa/config.toml` resolved from the user's home directory.
+///
+/// # Errors
+///
+/// * `BaseDirError` - If `directories::UserDirs::new` fails.
+pub fn get_config_path() -> Result<PathBuf, BaseDirError> {
+    Ok(get_config_dir()?.join("config.toml"))
 }

@@ -10,9 +10,11 @@
 mod bridge;
 mod prompt_card;
 mod prompts;
+mod settings;
 
 use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use bridge::{EngineCommand, UiEvent, spawn_engine};
@@ -33,12 +35,14 @@ use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, Context, Decorations, Div, Entity, Focusable as _, FontWeight, HighlightStyle,
     IntoElement, KeyBinding, MouseButton, MouseMoveEvent, Pixels, PromptButton, PromptLevel, Rems,
-    Render, ScrollHandle, SharedString, Stateful, StyledText, Subscription, Window,
-    WindowBackgroundAppearance, WindowBounds, actions, div, px, rems, size, transparent_black,
+    Render, ScrollHandle, SharedString, Stateful, StyledText, Subscription, TestSupportExt as _,
+    Window, WindowBackgroundAppearance, WindowBounds, actions, div, px, rems, size,
+    transparent_black,
 };
 use prompt_card::{PromptCard, PromptEvent};
 use prompts::PromptRequest;
 use serde_json::Value;
+use settings::SettingsPane;
 use tokio::sync::mpsc::UnboundedSender;
 use zqa::io::{EngineEvent, StyledSpan, TextStyle};
 use zqa::state::{SavedChatHistory, UsageMetadata};
@@ -60,7 +64,7 @@ const STYLED_FIRST_COLUMN_WIDTH: Rems = rems(11.);
 const INTERRUPTED_TOOL_CALL: &str = "The command ended before this tool finished.";
 
 // Window actions
-actions!(window, [CloseWindow, QuitApp]);
+actions!(window, [CloseWindow, QuitApp, SaveSettings]);
 
 /// What a sidebar item does when clicked.
 #[derive(Clone)]
@@ -70,7 +74,7 @@ enum SidebarAction {
     /// Resume a conversation from a saved chat history. This also saves the current history
     /// to disk.
     ResumeConversation(Arc<SavedChatHistory>),
-    /// Switch the main pane between the conversation and the settings placeholder.
+    /// Switch the main pane between the conversation and the settings pane.
     ToggleSettings,
 }
 
@@ -222,6 +226,13 @@ enum Pane {
     Settings,
 }
 
+/// Channels connecting the GUI view to the background engine thread.
+struct EngineChannels {
+    cmd_tx: UnboundedSender<EngineCommand>,
+    cancel_tx: UnboundedSender<()>,
+    event_rx: UnboundedReceiver<UiEvent>,
+}
+
 /// The single-window application view.
 struct ZqaApp {
     /// The query/command input box state.
@@ -251,6 +262,8 @@ struct ZqaApp {
     progress: Vec<ProgressTask>,
     /// Which pane the main area shows.
     pane: Pane,
+    /// Settings view synchronized with `config.toml`.
+    settings: Entity<SettingsPane>,
     /// Whether the dark theme is active; toggled from the header.
     dark_theme: bool,
     /// Whether a left press on a drag surface is pending; consumed by the next mouse move to start a window drag.
@@ -267,14 +280,21 @@ struct ZqaApp {
 
 impl ZqaApp {
     fn new(
-        cmd_tx: UnboundedSender<EngineCommand>,
-        cancel_tx: UnboundedSender<()>,
-        event_rx: UnboundedReceiver<UiEvent>,
+        channels: EngineChannels,
         dark_theme: bool,
         conversation_history: Result<Vec<Arc<SavedChatHistory>>, zqa::state::StateError>,
+        config_path: Option<PathBuf>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let EngineChannels {
+            cmd_tx,
+            cancel_tx,
+            event_rx,
+        } = channels;
+        let settings = cx.new(|cx| SettingsPane::new(config_path, cmd_tx.clone(), cx));
+        let settings_observer = cx.observe(&settings, |_, _, cx| cx.notify());
+
         // A chat input: grows from one line up to six; Enter submits and Shift+Enter
         // inserts a newline (`submit_on_enter`).
         let input_state = cx.new(|cx| {
@@ -322,11 +342,17 @@ impl ZqaApp {
                         UiEvent::Started => {
                             app.clear_prompts();
                             app.progress.clear();
+                            app.settings.update(cx, |pane, cx| pane.sync_from_disk(cx));
                             Self::focus_input(&app.input_state, window, cx);
 
                             if app.phase == Phase::Starting {
                                 app.phase = Phase::Ready;
                             }
+                        }
+                        UiEvent::ConfigReloaded(result) => {
+                            app.settings.update(cx, |pane, cx| {
+                                pane.handle_engine_reload_result(result, cx);
+                            });
                         }
                         UiEvent::Done(result) => {
                             app.clear_prompts();
@@ -413,12 +439,13 @@ impl ZqaApp {
             usage: UsageMetadata::default(),
             progress: Vec::new(),
             pane: Pane::Chat,
+            settings,
             dark_theme,
             drag_armed: false,
             scroll_handle: ScrollHandle::new(),
             cmd_tx,
             cancel_tx,
-            _subscriptions: vec![subscription],
+            _subscriptions: vec![subscription, settings_observer],
         }
     }
 
@@ -969,6 +996,7 @@ impl ZqaApp {
                         "New chat",
                         SidebarAction::Run("/new"),
                         false,
+                        false,
                         cx,
                     ))
                     .child(self.sidebar_item(
@@ -976,6 +1004,7 @@ impl ZqaApp {
                         Some(IconName::Info),
                         "Help",
                         SidebarAction::Run("/help"),
+                        false,
                         false,
                         cx,
                     ))
@@ -997,6 +1026,7 @@ impl ZqaApp {
                 "Settings",
                 SidebarAction::ToggleSettings,
                 self.pane == Pane::Settings,
+                self.settings.read(cx).is_dirty(),
                 cx,
             )))
             .into_any_element()
@@ -1048,6 +1078,7 @@ impl ZqaApp {
     }
 
     /// Render one sidebar command row.
+    #[allow(clippy::too_many_arguments)]
     fn sidebar_item(
         &mut self,
         id: &'static str,
@@ -1055,6 +1086,7 @@ impl ZqaApp {
         label: &'static str,
         action: SidebarAction,
         selected: bool,
+        badge: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         // The settings toggle is pure UI and works in any engine state; commands need
@@ -1064,6 +1096,7 @@ impl ZqaApp {
 
         let mut el = div()
             .id(id)
+            .test_support()
             .flex()
             .items_center()
             .gap_2()
@@ -1087,7 +1120,10 @@ impl ZqaApp {
                         .small()
                         .text_color(cx.theme().muted_foreground),
                 )
-                .child(label)
+                .child(div().flex_1().child(label))
+                .when(badge, |this| {
+                    this.child(div().size(px(6.)).rounded_full().bg(cx.theme().warning))
+                })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if !enabled {
                         return;
@@ -1117,7 +1153,10 @@ impl ZqaApp {
             SidebarAction::ToggleSettings => {
                 self.pane = match self.pane {
                     Pane::Settings => Pane::Chat,
-                    Pane::Chat => Pane::Settings,
+                    Pane::Chat => {
+                        self.settings.update(cx, |pane, cx| pane.sync_from_disk(cx));
+                        Pane::Settings
+                    }
                 };
                 cx.notify();
             }
@@ -1240,47 +1279,35 @@ impl ZqaApp {
             .into_any_element()
     }
 
-    /// Render the settings pane: a placeholder until real settings exist.
-    fn render_settings(&self, cx: &Context<Self>) -> AnyElement {
-        div()
-            .flex_1()
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(
-                v_flex()
-                    .gap_2()
-                    .items_center()
-                    .child(
-                        Icon::new(IconName::Settings)
-                            .large()
-                            .text_color(cx.theme().muted_foreground),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(17.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Settings"),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(13.))
-                            .text_color(cx.theme().muted_foreground)
-                            .child("Nothing here yet."),
-                    ),
-            )
-            .into_any_element()
+    /// Render the settings pane backed by `config.toml`.
+    fn render_settings(&self, _cx: &Context<Self>) -> AnyElement {
+        self.settings.clone().into_any_element()
     }
 
     /// Render the main pane's draggable header: engine phase on the left, theme
     /// toggle on the right.
     fn render_header(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let lead = if self.pane == Pane::Settings {
+            let dirty = self.settings.read(cx).is_dirty();
+
             // A pane title instead of engine state while settings are up.
-            div()
-                .text_size(px(13.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .child("Settings")
+            h_flex()
+                .gap_2()
+                .items_center()
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("Settings"),
+                )
+                .when(dirty, |this| {
+                    this.child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(cx.theme().warning)
+                            .child("Unsaved changes"),
+                    )
+                })
                 .into_any_element()
         } else {
             let (dot, label) = match self.phase {
@@ -1949,6 +1976,12 @@ impl Render for ZqaApp {
             .on_action(cx.listener(|this, _: &QuitApp, window, cx| {
                 this.request_exit(window, cx);
             }))
+            .on_action(cx.listener(|this, _: &SaveSettings, window, cx| {
+                if this.pane == Pane::Settings {
+                    this.settings
+                        .update(cx, |pane, cx| pane.request_save(window, cx));
+                }
+            }))
             .size_full()
             .text_color(cx.theme().foreground)
             .child(self.render_sidebar(window, cx))
@@ -1974,6 +2007,15 @@ fn main() {
         cx.bind_keys([
             KeyBinding::new("cmd-w", CloseWindow, None),
             KeyBinding::new("cmd-q", QuitApp, None),
+            KeyBinding::new(
+                if cfg!(target_os = "macos") {
+                    "cmd-s"
+                } else {
+                    "ctrl-s"
+                },
+                SaveSettings,
+                None,
+            ),
         ]);
         cx.on_window_closed(|cx, _window_id| {
             if cx.windows().is_empty() {
@@ -2010,9 +2052,14 @@ fn main() {
         cx.spawn(async move |cx| {
             cx.open_window(window_options, |window, cx| {
                 let history = ZqaApp::load_conversation_history();
-                let view = cx.new(|cx| {
-                    ZqaApp::new(cmd_tx, cancel_tx, event_rx, dark_theme, history, window, cx)
-                });
+                let config_path = zqa::config::get_config_path().ok();
+                let channels = EngineChannels {
+                    cmd_tx,
+                    cancel_tx,
+                    event_rx,
+                };
+                let view = cx
+                    .new(|cx| ZqaApp::new(channels, dark_theme, history, config_path, window, cx));
 
                 // The root stays transparent so the sidebar can show the blur.
                 cx.new(|cx| Root::new(view, window, cx).bg(transparent_black()))
@@ -2026,7 +2073,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use gpui_kit::test::TestWindowExt;
-    use gpui_kit::{Entity, TestAppContext, VisualTestContext, px, size};
+    use gpui_kit::{AppContext as _, Entity, TestAppContext, VisualTestContext, px, size};
     use tokio::sync::{mpsc, oneshot};
     use zqa::io::{EngineEvent, StyledSpan, TextStyle};
     use zqa_macros::test_eq;
@@ -2061,25 +2108,47 @@ mod tests {
 
         /// Build the app while its startup checks are still running.
         fn starting(cx: &mut TestAppContext) -> (Self, &mut VisualTestContext) {
+            Self::starting_with_config_path(None, cx)
+        }
+
+        /// Build the app with a specific `config.toml` path, ready for commands.
+        fn with_config_path(
+            config_path: std::path::PathBuf,
+            cx: &mut TestAppContext,
+        ) -> (Self, &mut VisualTestContext) {
+            let (harness, cx) = Self::starting_with_config_path(Some(config_path), cx);
+            harness.events.unbounded_send(UiEvent::Started).unwrap();
+            cx.run_until_parked();
+
+            (harness, cx)
+        }
+
+        /// Build the app while startup checks are still running, bound to an optional config path.
+        fn starting_with_config_path(
+            config_path: Option<std::path::PathBuf>,
+            cx: &mut TestAppContext,
+        ) -> (Self, &mut VisualTestContext) {
             cx.update(gpui_kit::init);
             let (cmd_tx, commands) = mpsc::unbounded_channel();
             let (cancel_tx, cancellations) = mpsc::unbounded_channel();
             let (events, event_rx) = futures::channel::mpsc::unbounded();
-            let (app, cx) = cx.add_window_view(|window, cx| {
-                ZqaApp::new(
+            let mut app = None;
+            let (_, cx) = cx.add_window_view(|window, cx| {
+                let channels = super::EngineChannels {
                     cmd_tx,
                     cancel_tx,
                     event_rx,
-                    false,
-                    Ok(Vec::new()),
-                    window,
-                    cx,
-                )
+                };
+                let view = cx.new(|cx| {
+                    ZqaApp::new(channels, false, Ok(Vec::new()), config_path, window, cx)
+                });
+                app = Some(view.clone());
+                super::Root::new(view, window, cx)
             });
 
             (
                 Self {
-                    app,
+                    app: app.unwrap(),
                     events,
                     commands,
                     cancellations,
@@ -2417,6 +2486,293 @@ mod tests {
         harness.app.read_with(cx, |app, _| {
             test_eq!(app.phase, Phase::Ready);
         });
+    }
+
+    #[gpui_kit::test]
+    fn gui_settings_loads_edits_saves_and_reloads_engine(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+        let initial = zqa::config::Config {
+            model_provider: zqa_rag::capabilities::ModelProvider::OpenAI,
+            currency: "GBP".into(),
+            ..Default::default()
+        };
+        initial.write_to_file(&config_path).unwrap();
+
+        let (mut harness, cx) = GuiHarness::with_config_path(config_path.clone(), cx);
+        cx.update(|window, cx| window.click("sb-settings", cx));
+        cx.run_until_parked();
+
+        harness.app.read_with(cx, |app, cx| {
+            let settings = app.settings.read(cx);
+            assert!(!settings.is_dirty());
+            test_eq!(
+                settings.draft().model_provider,
+                zqa_rag::capabilities::ModelProvider::OpenAI
+            );
+            test_eq!(settings.draft().currency, "GBP");
+        });
+
+        // Type into the Currency input through real UI interaction, then save via the Save button.
+        cx.simulate_resize(size(px(1080.), px(1200.)));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.within("settings-currency").click("input-state", cx);
+            #[cfg(target_os = "macos")]
+            window.within("settings-currency").press("cmd-a", cx);
+            #[cfg(not(target_os = "macos"))]
+            window.within("settings-currency").press("ctrl-a", cx);
+            window.within("settings-currency").press("backspace", cx);
+            window.within("settings-currency").input("eur", cx);
+        });
+        cx.run_until_parked();
+
+        harness.app.read_with(cx, |app, cx| {
+            let settings = app.settings.read(cx);
+            test_eq!(settings.draft().currency, "eur");
+            assert!(settings.is_dirty());
+        });
+
+        cx.update(|window, cx| window.click("settings-save", cx));
+        cx.run_until_parked();
+
+        harness.app.read_with(cx, |app, cx| {
+            assert!(!app.settings.read(cx).is_dirty());
+        });
+
+        let saved = zqa::config::Config::from_file(&config_path).unwrap();
+        test_eq!(saved.currency, "EUR");
+
+        let EngineCommand::ReloadConfig(reloaded) = harness.commands.try_recv().unwrap() else {
+            panic!("expected ReloadConfig command after save");
+        };
+        test_eq!(reloaded.currency, "EUR");
+
+        // Engine reload errors surface as a warning banner and clear on the next success.
+        harness
+            .events
+            .unbounded_send(UiEvent::ConfigReloaded(Err("Missing API key".into())))
+            .unwrap();
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("settings-engine-error").is_some());
+        });
+
+        harness
+            .events
+            .unbounded_send(UiEvent::ConfigReloaded(Ok(())))
+            .unwrap();
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("settings-engine-error").is_none());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn gui_settings_syncs_external_changes_and_handles_parse_errors(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+        zqa::config::Config::default()
+            .write_to_file(&config_path)
+            .unwrap();
+
+        let (mut harness, cx) = GuiHarness::with_config_path(config_path.clone(), cx);
+        cx.update(|window, cx| window.click("sb-settings", cx));
+        cx.run_until_parked();
+
+        // External write while clean syncs automatically via the periodic watcher and reloads
+        // the engine.
+        let external = zqa::config::Config {
+            currency: "JPY".into(),
+            max_retries: 6,
+            ..Default::default()
+        };
+        external.write_to_file(&config_path).unwrap();
+
+        cx.background_executor
+            .advance_clock(super::settings::SYNC_POLL_INTERVAL);
+        cx.run_until_parked();
+
+        harness.app.read_with(cx, |app, cx| {
+            let settings = app.settings.read(cx);
+            assert!(!settings.is_dirty());
+            test_eq!(settings.draft().currency, "JPY");
+            test_eq!(settings.draft().max_retries, 6);
+        });
+        let EngineCommand::ReloadConfig(reloaded) = harness.commands.try_recv().unwrap() else {
+            panic!("expected ReloadConfig command after external sync");
+        };
+        test_eq!(reloaded.currency, "JPY");
+
+        // Invalid TOML on disk shows an error banner without clobbering the loaded draft.
+        std::fs::write(&config_path, "model_provider = [invalid").unwrap();
+        harness.app.update(cx, |app, cx| {
+            app.settings.update(cx, |pane, cx| pane.sync_from_disk(cx));
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("settings-disk-error").is_some());
+        });
+        harness.app.read_with(cx, |app, cx| {
+            test_eq!(app.settings.read(cx).draft().currency, "JPY");
+        });
+
+        // Fixing the file clears the error banner and syncs again.
+        let fixed = zqa::config::Config {
+            currency: "CAD".into(),
+            ..Default::default()
+        };
+        fixed.write_to_file(&config_path).unwrap();
+        harness.app.update(cx, |app, cx| {
+            app.settings.update(cx, |pane, cx| pane.sync_from_disk(cx));
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("settings-disk-error").is_none());
+        });
+        harness.app.read_with(cx, |app, cx| {
+            test_eq!(app.settings.read(cx).draft().currency, "CAD");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn gui_settings_conflict_banner_and_save_confirmation(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+        zqa::config::Config::default()
+            .write_to_file(&config_path)
+            .unwrap();
+
+        let (mut harness, cx) = GuiHarness::with_config_path(config_path.clone(), cx);
+        cx.update(|window, cx| window.click("sb-settings", cx));
+        cx.run_until_parked();
+
+        // Stage a local edit, then modify config.toml externally.
+        harness.app.update(cx, |app, cx| {
+            app.settings.update(cx, |pane, cx| {
+                pane.set_draft_for_test(|cfg| cfg.currency = "EUR".into(), cx);
+            });
+        });
+        let external = zqa::config::Config {
+            currency: "AUD".into(),
+            ..Default::default()
+        };
+        external.write_to_file(&config_path).unwrap();
+
+        harness.app.update(cx, |app, cx| {
+            app.settings.update(cx, |pane, cx| pane.sync_from_disk(cx));
+        });
+        cx.run_until_parked();
+
+        // Conflict banner appears and local draft is preserved.
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("settings-conflict-banner").is_some());
+        });
+        harness.app.read_with(cx, |app, cx| {
+            test_eq!(app.settings.read(cx).draft().currency, "EUR");
+        });
+
+        // Clicking Save opens a confirmation prompt; cancelling leaves disk untouched.
+        cx.update(|window, cx| window.click("settings-save", cx));
+        assert!(cx.has_pending_prompt());
+        cx.simulate_prompt_answer("Cancel");
+        cx.run_until_parked();
+        test_eq!(
+            zqa::config::Config::from_file(&config_path)
+                .unwrap()
+                .currency,
+            "AUD"
+        );
+
+        // Clicking Save again and choosing Overwrite writes the local draft and notifies the engine.
+        cx.update(|window, cx| window.click("settings-save", cx));
+        assert!(cx.has_pending_prompt());
+        cx.simulate_prompt_answer("Overwrite");
+        cx.run_until_parked();
+        test_eq!(
+            zqa::config::Config::from_file(&config_path)
+                .unwrap()
+                .currency,
+            "EUR"
+        );
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("settings-conflict-banner").is_none());
+        });
+        let EngineCommand::ReloadConfig(reloaded) = harness.commands.try_recv().unwrap() else {
+            panic!("expected ReloadConfig command after overwrite");
+        };
+        test_eq!(reloaded.currency, "EUR");
+
+        // Reload button on the conflict banner adopts the external file.
+        harness.app.update(cx, |app, cx| {
+            app.settings.update(cx, |pane, cx| {
+                pane.set_draft_for_test(|cfg| cfg.currency = "CHF".into(), cx);
+            });
+        });
+        let external = zqa::config::Config {
+            currency: "SEK".into(),
+            ..Default::default()
+        };
+        external.write_to_file(&config_path).unwrap();
+        harness.app.update(cx, |app, cx| {
+            app.settings.update(cx, |pane, cx| pane.sync_from_disk(cx));
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.click("settings-conflict-reload", cx));
+        cx.run_until_parked();
+        harness.app.read_with(cx, |app, cx| {
+            let settings = app.settings.read(cx);
+            assert!(!settings.is_dirty());
+            test_eq!(settings.draft().currency, "SEK");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn gui_settings_controls_stay_inside_resized_window(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+        let (harness, cx) = GuiHarness::with_config_path(config_path, cx);
+        cx.update(|window, cx| window.click("sb-settings", cx));
+        cx.run_until_parked();
+
+        for (width, height) in [(1080., 760.), (760., 520.), (1080., 760.)] {
+            cx.simulate_resize(size(px(width), px(height)));
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                window.render_frame(cx);
+
+                for id in [
+                    "settings-pane",
+                    "settings-footer",
+                    "settings-reload",
+                    "settings-discard",
+                    "settings-save",
+                ] {
+                    let bounds = window.find(id).bounds();
+                    assert!(bounds.left() >= super::SIDEBAR_WIDTH);
+                    assert!(bounds.right() <= px(width));
+                    assert!(bounds.top() >= px(0.));
+                    assert!(bounds.bottom() <= px(height));
+                }
+            });
+        }
+
+        // Validation error prevents saving invalid currency.
+        harness.app.update(cx, |app, cx| {
+            app.settings.update(cx, |pane, cx| {
+                pane.set_draft_for_test(|cfg| cfg.currency = "US".into(), cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.click("settings-save", cx));
+        cx.run_until_parked();
+        assert!(!dir.path().join("config.toml").exists());
     }
 
     /// The text of the trailing answer row, for assertions.
