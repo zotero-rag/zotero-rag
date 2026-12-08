@@ -215,7 +215,7 @@ mod tests {
             Ok((
                 Vec::new(),
                 VectorSearchStats {
-                    embedding_tokens: 7,
+                    embedding_tokens: 7_000,
                     rerank_usage: Some(BilledUsage::SearchUnits(1)),
                 },
             ))
@@ -370,9 +370,10 @@ mod tests {
                 cost_tx,
             );
 
-            // The query is 40 bytes, so the byte estimate (10 tokens) differs from the 7 reported.
+            // The query is 40,000 bytes, so the byte estimate (10,000 tokens) differs from the 7,000
+            // reported. Both are large enough to price well above a microdollar.
             // The author lookup after pricing fails without a Zotero library, which is fine here.
-            let _ = tool.call(json!({"query": "a".repeat(40)})).await;
+            let _ = tool.call(json!({"query": "a".repeat(40_000)})).await;
             let usage = cost_rx.try_recv().unwrap();
 
             // Price against whichever catalog copy this process loaded, which may be newer.
@@ -395,16 +396,16 @@ mod tests {
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
             let to_microdollars = |usd: f64| (usd * 1_000_000.0).round() as u64;
             let embedding_cost = to_microdollars(
-                embedding_pricing.estimate_billed_cost(BilledUsage::InputTokens(7)),
+                embedding_pricing.estimate_billed_cost(BilledUsage::InputTokens(7_000)),
             );
             let rerank_cost =
                 to_microdollars(rerank_pricing.estimate_billed_cost(BilledUsage::SearchUnits(1)));
 
-            assert!(rerank_cost > 0);
+            assert!(embedding_cost > 0 && rerank_cost > 0);
             assert_ne!(
                 embedding_cost,
                 to_microdollars(
-                    embedding_pricing.estimate_billed_cost(BilledUsage::InputTokens(10))
+                    embedding_pricing.estimate_billed_cost(BilledUsage::InputTokens(10_000))
                 )
             );
             assert_eq!(usage.estimated_cost, embedding_cost + rerank_cost);

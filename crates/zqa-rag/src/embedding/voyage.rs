@@ -46,17 +46,19 @@ where
 
     /// Embed `source` as `input_type`, with the usage Voyage AI reported.
     ///
-    /// # Errors
-    ///
-    /// * `LLMError::TimeoutError` - If the HTTP request times out
-    /// * `LLMError::CredentialError` - If the API returns 401 or 403 status
-    /// * `LLMError::HttpStatusError` - If the API returns other unsuccessful HTTP status codes
-    /// * `LLMError::NetworkError` - If a network connectivity error occurs
-    /// * `LLMError::DeserializationError` - If the API response cannot be parsed
-    /// * `LLMError::InvalidHeaderError` - If header values cannot be parsed
-    /// * `LLMError::GenericLLMError` - If other HTTP errors occur or Arrow array creation fails
+    /// # Arguments
     ///
     /// * `input_type` - The Voyage AI `input_type` specialization ("query" or "document").
+    ///
+    /// # Errors
+    ///
+    /// * [`LLMError::TimeoutError`] - If the HTTP request times out
+    /// * [`LLMError::CredentialError`] - If the API returns 401 or 403 status
+    /// * [`LLMError::HttpStatusError`] - If the API returns other unsuccessful HTTP status codes
+    /// * [`LLMError::NetworkError`] - If a network connectivity error occurs
+    /// * [`LLMError::DeserializationError`] - If the API response cannot be parsed
+    /// * [`LLMError::InvalidHeaderError`] - If header values cannot be parsed
+    /// * [`LLMError::GenericLLMError`] - If other HTTP errors occur or Arrow array creation fails
     pub(crate) async fn embed_texts(
         &self,
         source: Arc<dyn arrow_array::Array>,
@@ -102,7 +104,15 @@ where
     ///
     /// # Errors
     ///
-    /// See [`Self::embed_texts`].
+    /// The same as [`Self::embed_texts`]:
+    ///
+    /// * [`LLMError::TimeoutError`] - If the HTTP request times out
+    /// * [`LLMError::CredentialError`] - If the API returns 401 or 403 status
+    /// * [`LLMError::HttpStatusError`] - If the API returns other unsuccessful HTTP status codes
+    /// * [`LLMError::NetworkError`] - If a network connectivity error occurs
+    /// * [`LLMError::DeserializationError`] - If the API response cannot be parsed
+    /// * [`LLMError::InvalidHeaderError`] - If header values cannot be parsed
+    /// * [`LLMError::GenericLLMError`] - If other HTTP errors occur or Arrow array creation fails
     pub(crate) fn compute_embeddings_internal(
         &self,
         source: Arc<dyn arrow_array::Array>,

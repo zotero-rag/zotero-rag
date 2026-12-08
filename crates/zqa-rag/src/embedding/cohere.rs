@@ -50,7 +50,7 @@ impl<T: HttpClient + Clone> CohereClient<T> {
     ///
     /// # Errors
     ///
-    /// * `LLMError::GenericLLMError` - If a fixed-width model is configured with other dimensions
+    /// * [`LLMError::GenericLLMError`] - If a fixed-width model is configured with other dimensions
     fn output_dimension(&self) -> Result<Option<u32>, LLMError> {
         let model = self.config.embedding_model.as_str();
         let embedding_dims = self.config.embedding_dims as u32;
@@ -77,8 +77,14 @@ impl<T: HttpClient + Clone> CohereClient<T> {
     ///
     /// # Errors
     ///
-    /// * `LLMError::GenericLLMError` - If a fixed-width model is configured with other dimensions
-    /// * Any error from [`compute_embeddings_async`]
+    /// * [`LLMError::TimeoutError`] - If the HTTP request times out
+    /// * [`LLMError::CredentialError`] - If the API returns 401 or 403 status
+    /// * [`LLMError::HttpStatusError`] - If the API returns other unsuccessful HTTP status codes
+    /// * [`LLMError::NetworkError`] - If a network connectivity error occurs
+    /// * [`LLMError::DeserializationError`] - If the API response cannot be parsed
+    /// * [`LLMError::InvalidHeaderError`] - If header values cannot be parsed
+    /// * [`LLMError::GenericLLMError`] - If a fixed-width model is configured with other dimensions, other HTTP
+    ///   errors occur, or Arrow array creation fails
     async fn embed_texts(
         &self,
         source: Arc<dyn arrow_array::Array>,
@@ -121,7 +127,16 @@ impl<T: HttpClient + Clone> CohereClient<T> {
     ///
     /// # Errors
     ///
-    /// See [`Self::embed_texts`].
+    /// The same as [`Self::embed_texts`]:
+    ///
+    /// * [`LLMError::TimeoutError`] - If the HTTP request times out
+    /// * [`LLMError::CredentialError`] - If the API returns 401 or 403 status
+    /// * [`LLMError::HttpStatusError`] - If the API returns other unsuccessful HTTP status codes
+    /// * [`LLMError::NetworkError`] - If a network connectivity error occurs
+    /// * [`LLMError::DeserializationError`] - If the API response cannot be parsed
+    /// * [`LLMError::InvalidHeaderError`] - If header values cannot be parsed
+    /// * [`LLMError::GenericLLMError`] - If a fixed-width model is configured with other dimensions, other HTTP
+    ///   errors occur, or Arrow array creation fails
     fn compute_embeddings_internal(
         &self,
         source: Arc<dyn arrow_array::Array>,
@@ -413,6 +428,32 @@ mod tests {
 
         let unreported = client.embed_documents(texts()).await.unwrap();
         test_eq!(unreported.input_tokens, None);
+
+        // 32 texts take two batches of 30 and 2. One request at a time keeps the responses in
+        // batch order.
+        let batch = |n: usize| json!({"float": vec![vec![0.5; 4]; n]});
+        let client = CohereClient {
+            client: RecordingSequentialMockHttpClient::new([
+                json!({"embeddings": batch(30), "meta": {"billed_units": {"input_tokens": 60}}}),
+                json!({"embeddings": batch(2), "meta": {"billed_units": {"input_tokens": 4}}}),
+                json!({"embeddings": batch(30), "meta": {"billed_units": {"input_tokens": 60}}}),
+                json!({"embeddings": batch(2)}),
+            ]),
+            config: CohereConfig {
+                max_concurrent_requests: 1,
+                ..client.config
+            },
+        };
+        let texts = || -> Arc<dyn arrow_array::Array> {
+            Arc::new(arrow_array::StringArray::from(vec!["a"; 32]))
+        };
+
+        let summed = client.embed_documents(texts()).await.unwrap();
+        test_eq!(summed.embeddings.len(), 32);
+        test_eq!(summed.input_tokens, Some(64));
+
+        let partly_unreported = client.embed_documents(texts()).await.unwrap();
+        test_eq!(partly_unreported.input_tokens, None);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
