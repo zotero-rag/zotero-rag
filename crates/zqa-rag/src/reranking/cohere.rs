@@ -88,9 +88,11 @@ impl<T: HttpClient> Rerank for CohereClient<T> {
                 })?;
 
             let billed_units = cohere_response.meta.and_then(|meta| meta.billed_units);
+
+            // A token-billed model may also report `search_units: 0`, which would price it at zero.
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            let usage =
-                billed_units.and_then(|units| match (units.search_units, units.input_tokens) {
+            let usage = billed_units.and_then(|units| {
+                match (units.search_units.filter(|&n| n > 0.0), units.input_tokens) {
                     (Some(search_units), _) => {
                         Some(BilledUsage::SearchUnits(search_units.round() as u32))
                     }
@@ -98,7 +100,8 @@ impl<T: HttpClient> Rerank for CohereClient<T> {
                         Some(BilledUsage::InputTokens(input_tokens.round() as u32))
                     }
                     (None, None) => None,
-                });
+                }
+            });
 
             Ok(Reranked {
                 indices: cohere_response
@@ -138,6 +141,10 @@ mod tests {
                         "results": results,
                         "meta": {"billed_units": {"input_tokens": 192}}
                     }),
+                    serde_json::json!({
+                        "results": results,
+                        "meta": {"billed_units": {"search_units": 0, "input_tokens": 192}}
+                    }),
                     serde_json::json!({"results": results}),
                 ]
                 .map(|body| body.to_string()),
@@ -154,6 +161,7 @@ mod tests {
 
         for expected in [
             Some(BilledUsage::SearchUnits(1)),
+            Some(BilledUsage::InputTokens(192)),
             Some(BilledUsage::InputTokens(192)),
             None,
         ] {
