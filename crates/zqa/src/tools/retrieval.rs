@@ -338,20 +338,10 @@ mod tests {
     #[tokio::test]
     async fn test_search_is_priced_from_reported_usage() {
         let state_dir = tempfile::tempdir().unwrap();
+        // Seeding this file with a small catalog would leave every later test in this process
+        // pricing against it, since the catalog is loaded once per process. So the first test to
+        // price anything downloads the real one.
         let cache_path = state_dir.path().join("pricing_cache.json");
-        std::fs::write(
-            &cache_path,
-            json!({
-                "voyage/voyage-3.5": {"input_cost_per_token": 6e-8, "output_cost_per_token": 0.0},
-                "rerank-v4.0-pro": {
-                    "input_cost_per_query": 0.0025,
-                    "input_cost_per_token": 0.0,
-                    "output_cost_per_token": 0.0
-                }
-            })
-            .to_string(),
-        )
-        .unwrap();
 
         temp_env::async_with_vars([("ZQA_STATE_DIR", Some(state_dir.path()))], async {
             let embedding_config =
@@ -385,8 +375,7 @@ mod tests {
             let _ = tool.call(json!({"query": "a".repeat(40)})).await;
             let usage = cost_rx.try_recv().unwrap();
 
-            // The pricing catalog is loaded once per process, so price against whichever copy
-            // this process loaded rather than the file above.
+            // Price against whichever catalog copy this process loaded, which may be newer.
             let cache_opts = PricingCacheOptions {
                 cache_path: cache_path.clone(),
                 ttl: None,
