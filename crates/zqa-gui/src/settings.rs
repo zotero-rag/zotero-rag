@@ -5,13 +5,14 @@
 //! Saving writes the file atomically and sends [`EngineCommand::ReloadConfig`] so the live
 //! engine picks up the changes immediately.
 //!
-//! In the other direction, a periodic watcher and explicit reloads compare the raw bytes of
-//! `config.toml` against the last snapshot this pane read or wrote. External edits apply
+//! In the other direction, a periodic background poll and explicit reloads compare the raw bytes
+//! of `config.toml` against the last snapshot this pane read or wrote. External edits apply
 //! automatically when the draft is clean; when the draft has unsaved changes, a conflict banner
 //! and a save-time confirmation prompt let the user reload from disk or overwrite it.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::Duration;
 
 use gpui_kit::component::alert::Alert;
@@ -48,6 +49,7 @@ use zqa_rag::constants::{
     DEFAULT_VOYAGE_EMBEDDING_DIM, DEFAULT_VOYAGE_EMBEDDING_MODEL, DEFAULT_VOYAGE_RERANK_MODEL,
 };
 use zqa_rag::llm::base::ReasoningEffort;
+use zqa_rag::providers::ProviderId;
 
 use crate::bridge::EngineCommand;
 
@@ -70,6 +72,15 @@ struct KeyedInputState {
     /// used to distinguish genuine external changes from in-flight user keystrokes.
     last_synced_value: String,
     _subscription: Subscription,
+}
+
+/// Identifying metadata and layout options for a custom settings input field.
+struct FieldMeta {
+    id: &'static str,
+    aria_label: &'static str,
+    placeholder: SharedString,
+    masked: bool,
+    compact: bool,
 }
 
 /// Native settings pane backed by `config.toml`.
@@ -251,11 +262,9 @@ impl SettingsPane {
             }
         };
 
-        // Parse succeeded, so clear any stale parse error.
         let cleared_error = self.disk_error.take().is_some();
 
-        // If the parsed config matches what we already have on disk (for example, whitespace or
-        // comment edits), advance the fingerprint silently without disturbing the user.
+        // Advance the fingerprint silently for comment-only or whitespace edits.
         if snapshot.config == self.saved_config {
             self.last_disk_bytes = snapshot.bytes;
             self.external_conflict = None;
@@ -273,7 +282,6 @@ impl SettingsPane {
             return;
         }
 
-        // The user already dismissed the conflict for this exact disk content.
         if self.acknowledged_conflict_bytes.as_ref() == Some(&snapshot.bytes) {
             if cleared_error {
                 cx.notify();
@@ -304,8 +312,6 @@ impl SettingsPane {
             return;
         };
 
-        // Re-check disk right before writing so edits made within the last poll interval are
-        // still caught.
         let disk_bytes = match read_raw_bytes(&path) {
             Ok(bytes) => bytes,
             Err(error) => {
@@ -543,26 +549,6 @@ impl SettingsPane {
     }
 
     fn general_page(entity: &Entity<Self>) -> SettingPage {
-        let model_options = vec![
-            ("anthropic".into(), "Anthropic".into()),
-            ("openai".into(), "OpenAI".into()),
-            ("gemini".into(), "Gemini".into()),
-            ("ollama".into(), "Ollama".into()),
-            ("openrouter".into(), "OpenRouter".into()),
-        ];
-        let embedding_options = vec![
-            ("voyageai".into(), "Voyage AI".into()),
-            ("openai".into(), "OpenAI".into()),
-            ("gemini".into(), "Gemini".into()),
-            ("cohere".into(), "Cohere".into()),
-            ("ollama".into(), "Ollama".into()),
-        ];
-        let reranker_options = vec![
-            ("".into(), "Disabled".into()),
-            ("voyageai".into(), "Voyage AI".into()),
-            ("cohere".into(), "Cohere".into()),
-        ];
-
         let active_providers = SettingGroup::new()
             .title("Active providers")
             .description("Select which provider handles each stage of the pipeline.")
@@ -573,206 +559,156 @@ impl SettingsPane {
             .items([
                 SettingItem::new(
                     "Generation provider",
-                    SettingField::dropdown(
-                        model_options,
-                        {
-                            let entity = entity.clone();
-                            move |cx| entity.read(cx).draft.model_provider.as_str().into()
-                        },
-                        {
-                            let entity = entity.clone();
-                            move |value: SharedString, cx| {
-                                if let Some(provider) = parse_model_provider(value.as_ref()) {
-                                    entity.update(cx, |pane, cx| {
-                                        pane.update_draft(
-                                            |cfg| {
-                                                cfg.model_provider = provider;
-                                                ensure_model_provider_section(cfg, provider);
-                                            },
-                                            cx,
-                                        );
-                                    });
-                                }
+                    dropdown_field(
+                        entity,
+                        &[
+                            ("anthropic", "Anthropic"),
+                            ("openai", "OpenAI"),
+                            ("gemini", "Gemini"),
+                            ("ollama", "Ollama"),
+                            ("openrouter", "OpenRouter"),
+                        ],
+                        "anthropic",
+                        |cfg| cfg.model_provider.as_str().into(),
+                        |cfg, value| {
+                            if let Some(provider) = parse_model_provider(value) {
+                                cfg.model_provider = provider;
+                                ensure_provider_section(cfg, ProviderId::from(&provider));
                             }
                         },
-                    )
-                    .default_value("anthropic"),
+                    ),
                 )
                 .description("LLM provider used to answer questions.")
                 .keywords(["model_provider", "llm", "generation"]),
                 SettingItem::new(
                     "Embedding provider",
-                    SettingField::dropdown(
-                        embedding_options,
-                        {
-                            let entity = entity.clone();
-                            move |cx| entity.read(cx).draft.embedding_provider.as_str().into()
-                        },
-                        {
-                            let entity = entity.clone();
-                            move |value: SharedString, cx| {
-                                if let Some(provider) = parse_embedding_provider(value.as_ref()) {
-                                    entity.update(cx, |pane, cx| {
-                                        pane.update_draft(
-                                            |cfg| {
-                                                cfg.embedding_provider = provider;
-                                                ensure_embedding_provider_section(cfg, provider);
-                                            },
-                                            cx,
-                                        );
-                                    });
-                                }
+                    dropdown_field(
+                        entity,
+                        &[
+                            ("voyageai", "Voyage AI"),
+                            ("openai", "OpenAI"),
+                            ("gemini", "Gemini"),
+                            ("cohere", "Cohere"),
+                            ("ollama", "Ollama"),
+                        ],
+                        "voyageai",
+                        |cfg| cfg.embedding_provider.as_str().into(),
+                        |cfg, value| {
+                            if let Some(provider) = parse_embedding_provider(value) {
+                                cfg.embedding_provider = provider;
+                                ensure_provider_section(cfg, ProviderId::from(&provider));
                             }
                         },
-                    )
-                    .default_value("voyageai"),
+                    ),
                 )
                 .description("Provider used to embed library papers and queries.")
                 .keywords(["embedding_provider", "vectors", "lancedb"]),
                 SettingItem::new(
                     "Reranker provider",
-                    SettingField::dropdown(
-                        reranker_options,
-                        {
-                            let entity = entity.clone();
-                            move |cx| {
-                                entity
-                                    .read(cx)
-                                    .draft
-                                    .reranker_provider
-                                    .map_or("", |provider| provider.as_str())
-                                    .into()
+                    dropdown_field(
+                        entity,
+                        &[("", "Disabled"), ("voyageai", "Voyage AI"), ("cohere", "Cohere")],
+                        "voyageai",
+                        |cfg| {
+                            cfg.reranker_provider
+                                .map_or("", |provider| provider.as_str())
+                                .into()
+                        },
+                        |cfg, value| {
+                            cfg.reranker_provider = parse_reranker_provider(value);
+                            if let Some(provider) = cfg.reranker_provider {
+                                ensure_provider_section(cfg, ProviderId::from(&provider));
                             }
                         },
-                        {
-                            let entity = entity.clone();
-                            move |value: SharedString, cx| {
-                                let provider = parse_reranker_provider(value.as_ref());
-                                entity.update(cx, |pane, cx| {
-                                    pane.update_draft(
-                                        |cfg| {
-                                            cfg.reranker_provider = provider;
-                                            if let Some(provider) = provider {
-                                                ensure_reranker_provider_section(cfg, provider);
-                                            }
-                                        },
-                                        cx,
-                                    );
-                                });
-                            }
-                        },
-                    )
-                    .default_value("voyageai"),
+                    ),
                 )
-                .description("Cross-encoder provider used to rerank search hits. Choose Disabled to skip reranking.")
+                .description(
+                    "Cross-encoder provider used to rerank search hits. Choose Disabled to skip reranking.",
+                )
                 .keywords(["reranker_provider", "rerank"]),
             ]);
 
-        let concurrency_desc = append_env_hint(
-            "Maximum concurrent embedding requests.",
-            &["MAX_CONCURRENT_REQUESTS"],
-        );
         let requests_and_costs = SettingGroup::new().title("Requests & costs").items([
             SettingItem::new(
                 "Max concurrent requests",
-                SettingField::number_input(
+                number_field(
+                    entity,
                     NumberFieldOptions {
                         min: 1.0,
                         max: 100.0,
                         step: 1.0,
                     },
-                    {
-                        let entity = entity.clone();
-                        move |cx| entity.read(cx).draft.max_concurrent_requests as f64
-                    },
-                    {
-                        let entity = entity.clone();
-                        move |value: f64, cx| {
-                            let parsed = round_positive_usize(value);
-                            entity.update(cx, |pane, cx| {
-                                pane.update_draft(|cfg| cfg.max_concurrent_requests = parsed, cx);
-                            });
-                        }
-                    },
-                )
-                .default_value(DEFAULT_MAX_CONCURRENT_REQUESTS as f64),
+                    DEFAULT_MAX_CONCURRENT_REQUESTS as f64,
+                    |cfg| cfg.max_concurrent_requests as f64,
+                    |cfg, value| cfg.max_concurrent_requests = round_positive_usize(value),
+                ),
             )
-            .description(concurrency_desc)
+            .description(append_env_hint(
+                "Maximum concurrent embedding requests.",
+                &["MAX_CONCURRENT_REQUESTS"],
+            ))
             .keywords(["max_concurrent_requests", "concurrency", "rate limit"]),
             SettingItem::new(
                 "Max retries",
-                SettingField::number_input(
+                number_field(
+                    entity,
                     NumberFieldOptions {
                         min: 0.0,
                         max: 20.0,
                         step: 1.0,
                     },
-                    {
-                        let entity = entity.clone();
-                        move |cx| entity.read(cx).draft.max_retries as f64
-                    },
-                    {
-                        let entity = entity.clone();
-                        move |value: f64, cx| {
-                            let parsed = round_nonneg_usize(value);
-                            entity.update(cx, |pane, cx| {
-                                pane.update_draft(|cfg| cfg.max_retries = parsed, cx);
-                            });
-                        }
-                    },
-                )
-                .default_value(DEFAULT_MAX_RETRIES as f64),
+                    DEFAULT_MAX_RETRIES as f64,
+                    |cfg| cfg.max_retries as f64,
+                    |cfg, value| cfg.max_retries = round_nonneg_usize(value),
+                ),
             )
             .description("Maximum retries with backoff for failed API requests.")
             .keywords(["max_retries", "retry", "network"]),
             SettingItem::new(
                 "Tool iteration limit",
-                SettingField::number_input(
+                number_field(
+                    entity,
                     NumberFieldOptions {
                         min: 1.0,
                         max: 100.0,
                         step: 1.0,
                     },
-                    {
-                        let entity = entity.clone();
-                        move |cx| entity.read(cx).draft.tool_iteration_limit as f64
-                    },
-                    {
-                        let entity = entity.clone();
-                        move |value: f64, cx| {
-                            let parsed = round_positive_usize(value);
-                            entity.update(cx, |pane, cx| {
-                                pane.update_draft(|cfg| cfg.tool_iteration_limit = parsed, cx);
-                            });
-                        }
-                    },
-                )
-                .default_value(DEFAULT_MAX_TOOL_ITERATIONS as f64),
+                    DEFAULT_MAX_TOOL_ITERATIONS as f64,
+                    |cfg| cfg.tool_iteration_limit as f64,
+                    |cfg, value| cfg.tool_iteration_limit = round_positive_usize(value),
+                ),
             )
             .description("Maximum tool-call round trips per user message.")
             .keywords(["tool_iteration_limit", "tools", "iterations"]),
-            SettingItem::new(
-                "Currency",
+            SettingItem::new("Currency", {
+                let entity_dirty = entity.clone();
+                let entity_reset = entity.clone();
+
                 text_field(
                     entity,
                     FieldMeta {
                         id: "settings-currency",
                         aria_label: "Currency",
                         placeholder: "USD".into(),
+                        masked: false,
+                        compact: false,
                     },
-                    false,
                     |cfg| cfg.currency.clone(),
                     |cfg, value| cfg.currency = value,
                     Some(|cfg| {
                         (!is_valid_currency(&cfg.currency))
                             .then(|| "Use a 3-letter ISO 4217 code (e.g. USD, EUR).".into())
                     }),
-                    Some(ResetSpec {
-                        is_dirty: |cfg| cfg.currency != "USD",
-                        reset: |cfg| cfg.currency = String::from("USD"),
-                    }),
-                ),
-            )
+                )
+                .on_reset(
+                    move |cx| entity_dirty.read(cx).draft.currency != "USD",
+                    move |_, cx| {
+                        entity_reset.update(cx, |pane, cx| {
+                            pane.update_draft(|cfg| cfg.currency = String::from("USD"), cx);
+                        });
+                    },
+                )
+            })
             .description(
                 "ISO 4217 code used to display cost estimates (falls back to USD if unsupported).",
             )
@@ -787,176 +723,54 @@ impl SettingsPane {
     }
 
     fn anthropic_page(entity: &Entity<Self>) -> SettingPage {
+        let f = ProviderFields::new(
+            entity,
+            "Anthropic",
+            "anthropic",
+            |c| c.anthropic.as_ref(),
+            |c| &mut c.anthropic,
+        );
+
         let models = SettingGroup::new().title("Models & authentication").items([
-            SettingItem::new(
-                "API key",
-                secret_field(
-                    entity,
-                    "settings-anthropic-api-key",
-                    "Anthropic API key",
-                    &["ANTHROPIC_API_KEY"],
-                    |cfg| {
-                        cfg.anthropic
-                            .as_ref()
-                            .and_then(|c| c.api_key.clone())
-                            .unwrap_or_default()
-                    },
-                    |cfg, value| {
-                        cfg.anthropic
-                            .get_or_insert_with(AnthropicConfig::default)
-                            .api_key = non_empty(value);
-                    },
-                ),
-            )
-            .description(append_env_hint(
-                "Leave blank to read from ANTHROPIC_API_KEY.",
+            f.api_key(
+                "settings-anthropic-api-key",
                 &["ANTHROPIC_API_KEY"],
-            ))
-            .keywords(["anthropic", "api_key", "key"]),
-            SettingItem::new(
-                "Model",
-                optional_text_field(
-                    entity,
-                    "settings-anthropic-model",
-                    "Anthropic model",
-                    DEFAULT_ANTHROPIC_MODEL,
-                    |cfg| cfg.anthropic.as_ref().and_then(|c| c.model.clone()),
-                    |cfg, value| {
-                        cfg.anthropic
-                            .get_or_insert_with(AnthropicConfig::default)
-                            .model = value;
-                    },
-                    DEFAULT_ANTHROPIC_MODEL,
-                ),
-            )
-            .description(append_env_hint(
-                "Primary generation model.",
+                |c| &c.api_key,
+                |c| &mut c.api_key,
+            ),
+            f.model(
+                "settings-anthropic-model",
                 &["ANTHROPIC_MODEL"],
-            ))
-            .keywords(["anthropic", "model", "claude"]),
-            SettingItem::new(
-                "Small model",
-                optional_text_field(
-                    entity,
-                    "settings-anthropic-model-small",
-                    "Anthropic small model",
-                    DEFAULT_ANTHROPIC_MODEL_SMALL,
-                    |cfg| cfg.anthropic.as_ref().and_then(|c| c.model_small.clone()),
-                    |cfg, value| {
-                        cfg.anthropic
-                            .get_or_insert_with(AnthropicConfig::default)
-                            .model_small = value;
-                    },
-                    DEFAULT_ANTHROPIC_MODEL_SMALL,
-                ),
-            )
-            .description(append_env_hint(
-                "Smaller model used for conversation titles.",
+                DEFAULT_ANTHROPIC_MODEL,
+                |c| &c.model,
+                |c| &mut c.model,
+            ),
+            f.model_small(
+                "settings-anthropic-model-small",
                 &["ANTHROPIC_MODEL_SMALL"],
-            ))
-            .keywords(["anthropic", "model_small", "haiku", "title"]),
-            SettingItem::new(
-                "Max tokens",
-                SettingField::number_input(
-                    NumberFieldOptions {
-                        min: 1.0,
-                        max: 1_000_000.0,
-                        step: 1024.0,
-                    },
-                    {
-                        let entity = entity.clone();
-                        move |cx| {
-                            f64::from(
-                                entity
-                                    .read(cx)
-                                    .draft
-                                    .anthropic
-                                    .as_ref()
-                                    .map_or(DEFAULT_ANTHROPIC_MAX_TOKENS, |c| c.max_tokens),
-                            )
-                        }
-                    },
-                    {
-                        let entity = entity.clone();
-                        move |value: f64, cx| {
-                            let parsed = round_positive_u32(value);
-                            entity.update(cx, |pane, cx| {
-                                pane.update_draft(
-                                    |cfg| {
-                                        cfg.anthropic
-                                            .get_or_insert_with(AnthropicConfig::default)
-                                            .max_tokens = parsed;
-                                    },
-                                    cx,
-                                );
-                            });
-                        }
-                    },
-                )
-                .default_value(f64::from(DEFAULT_ANTHROPIC_MAX_TOKENS)),
-            )
-            .description("Maximum output tokens per response.")
-            .keywords(["anthropic", "max_tokens", "tokens"]),
+                DEFAULT_ANTHROPIC_MODEL_SMALL,
+                |c| &c.model_small,
+                |c| &mut c.model_small,
+            ),
+            f.max_tokens_u32(
+                DEFAULT_ANTHROPIC_MAX_TOKENS,
+                |c| c.max_tokens,
+                |c| &mut c.max_tokens,
+            ),
         ]);
 
         let reasoning = SettingGroup::new().title("Reasoning").items([
-            SettingItem::new(
-                "Reasoning effort",
-                SettingField::dropdown(
-                    reasoning_effort_options(),
-                    {
-                        let entity = entity.clone();
-                        move |cx| {
-                            entity
-                                .read(cx)
-                                .draft
-                                .anthropic
-                                .as_ref()
-                                .and_then(|c| c.reasoning_effort)
-                                .map(|effort| effort.to_string())
-                                .unwrap_or_default()
-                                .into()
-                        }
-                    },
-                    {
-                        let entity = entity.clone();
-                        move |value: SharedString, cx| {
-                            let effort = parse_reasoning_effort(value.as_ref());
-                            entity.update(cx, |pane, cx| {
-                                pane.update_draft(
-                                    |cfg| {
-                                        cfg.anthropic
-                                            .get_or_insert_with(AnthropicConfig::default)
-                                            .reasoning_effort = effort;
-                                    },
-                                    cx,
-                                );
-                            });
-                        }
-                    },
-                )
-                .default_value(""),
-            )
-            .description("Adaptive thinking effort for Claude Opus 4.6+ and Claude 5 models.")
-            .keywords(["anthropic", "reasoning_effort", "thinking"]),
-            SettingItem::new(
-                "Reasoning budget",
-                optional_u32_field(
-                    entity,
-                    "settings-anthropic-reasoning-budget",
-                    "Anthropic reasoning budget",
-                    "Disabled",
-                    |cfg| cfg.anthropic.as_ref().and_then(|c| c.reasoning_budget),
-                    |cfg, value| {
-                        cfg.anthropic
-                            .get_or_insert_with(AnthropicConfig::default)
-                            .reasoning_budget = value;
-                    },
-                    None,
-                ),
-            )
-            .description("Token budget for manual extended thinking (Opus 4.5 and earlier). Leave blank to disable.")
-            .keywords(["anthropic", "reasoning_budget", "thinking"]),
+            f.reasoning_effort(
+                "Adaptive thinking effort for Claude Opus 4.6+ and Claude 5 models.",
+                |c| &c.reasoning_effort,
+                |c| &mut c.reasoning_effort,
+            ),
+            f.reasoning_budget(
+                "settings-anthropic-reasoning-budget",
+                "Token budget for manual extended thinking (Opus 4.5 and earlier). Leave blank to disable.",
+                |c| c.reasoning_budget,
+                |c| &mut c.reasoning_budget,
+            ),
         ]);
 
         SettingPage::new("Anthropic")
@@ -966,201 +780,68 @@ impl SettingsPane {
     }
 
     fn openai_page(entity: &Entity<Self>) -> SettingPage {
+        let f = ProviderFields::new(
+            entity,
+            "OpenAI",
+            "openai",
+            |c| c.openai.as_ref(),
+            |c| &mut c.openai,
+        );
+
         let generation = SettingGroup::new()
             .title("Generation & authentication")
             .items([
-                SettingItem::new(
-                    "API key",
-                    secret_field(
-                        entity,
-                        "settings-openai-api-key",
-                        "OpenAI API key",
-                        &["OPENAI_API_KEY"],
-                        |cfg| {
-                            cfg.openai
-                                .as_ref()
-                                .and_then(|c| c.api_key.clone())
-                                .unwrap_or_default()
-                        },
-                        |cfg, value| {
-                            cfg.openai.get_or_insert_with(OpenAIConfig::default).api_key =
-                                non_empty(value);
-                        },
-                    ),
-                )
-                .description(append_env_hint(
-                    "Leave blank to read from OPENAI_API_KEY.",
+                f.api_key(
+                    "settings-openai-api-key",
                     &["OPENAI_API_KEY"],
-                ))
-                .keywords(["openai", "api_key", "key"]),
-                SettingItem::new(
-                    "Model",
-                    optional_text_field(
-                        entity,
-                        "settings-openai-model",
-                        "OpenAI model",
-                        DEFAULT_OPENAI_MODEL,
-                        |cfg| cfg.openai.as_ref().and_then(|c| c.model.clone()),
-                        |cfg, value| {
-                            cfg.openai.get_or_insert_with(OpenAIConfig::default).model = value;
-                        },
-                        DEFAULT_OPENAI_MODEL,
-                    ),
-                )
-                .description(append_env_hint(
-                    "Primary generation model.",
+                    |c| &c.api_key,
+                    |c| &mut c.api_key,
+                ),
+                f.model(
+                    "settings-openai-model",
                     &["OPENAI_MODEL"],
-                ))
-                .keywords(["openai", "model", "gpt"]),
-                SettingItem::new(
-                    "Small model",
-                    optional_text_field(
-                        entity,
-                        "settings-openai-model-small",
-                        "OpenAI small model",
-                        DEFAULT_OPENAI_MODEL_SMALL,
-                        |cfg| cfg.openai.as_ref().and_then(|c| c.model_small.clone()),
-                        |cfg, value| {
-                            cfg.openai
-                                .get_or_insert_with(OpenAIConfig::default)
-                                .model_small = value;
-                        },
-                        DEFAULT_OPENAI_MODEL_SMALL,
-                    ),
-                )
-                .description(append_env_hint(
-                    "Smaller model used for conversation titles.",
+                    DEFAULT_OPENAI_MODEL,
+                    |c| &c.model,
+                    |c| &mut c.model,
+                ),
+                f.model_small(
+                    "settings-openai-model-small",
                     &["OPENAI_MODEL_SMALL"],
-                ))
-                .keywords(["openai", "model_small", "title"]),
-                SettingItem::new(
-                    "Max tokens",
-                    SettingField::number_input(
-                        NumberFieldOptions {
-                            min: 1.0,
-                            max: 1_000_000.0,
-                            step: 1024.0,
-                        },
-                        {
-                            let entity = entity.clone();
-                            move |cx| {
-                                f64::from(
-                                    entity
-                                        .read(cx)
-                                        .draft
-                                        .openai
-                                        .as_ref()
-                                        .map_or(DEFAULT_OPENAI_MAX_TOKENS, |c| c.max_tokens),
-                                )
-                            }
-                        },
-                        {
-                            let entity = entity.clone();
-                            move |value: f64, cx| {
-                                let parsed = round_positive_u32(value);
-                                entity.update(cx, |pane, cx| {
-                                    pane.update_draft(
-                                        |cfg| {
-                                            cfg.openai
-                                                .get_or_insert_with(OpenAIConfig::default)
-                                                .max_tokens = parsed;
-                                        },
-                                        cx,
-                                    );
-                                });
-                            }
-                        },
-                    )
-                    .default_value(f64::from(DEFAULT_OPENAI_MAX_TOKENS)),
-                )
-                .description("Maximum output tokens per response.")
-                .keywords(["openai", "max_tokens", "tokens"]),
+                    DEFAULT_OPENAI_MODEL_SMALL,
+                    |c| &c.model_small,
+                    |c| &mut c.model_small,
+                ),
+                f.max_tokens_u32(
+                    DEFAULT_OPENAI_MAX_TOKENS,
+                    |c| c.max_tokens,
+                    |c| &mut c.max_tokens,
+                ),
             ]);
 
         let embeddings = SettingGroup::new().title("Embeddings").items([
-            SettingItem::new(
-                "Embedding model",
-                optional_text_field(
-                    entity,
-                    "settings-openai-embedding-model",
-                    "OpenAI embedding model",
-                    DEFAULT_OPENAI_EMBEDDING_MODEL,
-                    |cfg| cfg.openai.as_ref().and_then(|c| c.embedding_model.clone()),
-                    |cfg, value| {
-                        cfg.openai
-                            .get_or_insert_with(OpenAIConfig::default)
-                            .embedding_model = value;
-                    },
-                    DEFAULT_OPENAI_EMBEDDING_MODEL,
-                ),
-            )
-            .description(append_env_hint(
-                "Model used when OpenAI is the embedding provider.",
+            f.embedding_model(
+                "settings-openai-embedding-model",
                 &["OPENAI_EMBEDDING_MODEL"],
-            ))
-            .keywords(["openai", "embedding_model", "embeddings"]),
-            SettingItem::new(
-                "Embedding dimensions",
-                optional_usize_field(
-                    entity,
-                    "settings-openai-embedding-dims",
-                    "OpenAI embedding dimensions",
-                    &DEFAULT_OPENAI_EMBEDDING_DIM.to_string(),
-                    |cfg| cfg.openai.as_ref().and_then(|c| c.embedding_dims),
-                    |cfg, value| {
-                        cfg.openai
-                            .get_or_insert_with(OpenAIConfig::default)
-                            .embedding_dims = value;
-                    },
-                    Some(DEFAULT_OPENAI_EMBEDDING_DIM as usize),
-                ),
-            )
-            .description(append_env_hint(
-                "Output vector width.",
+                DEFAULT_OPENAI_EMBEDDING_MODEL,
+                |c| &c.embedding_model,
+                |c| &mut c.embedding_model,
+            ),
+            f.embedding_dims(
+                "settings-openai-embedding-dims",
                 &["OPENAI_EMBEDDING_DIMS"],
-            ))
-            .keywords(["openai", "embedding_dims", "dimensions"]),
+                DEFAULT_OPENAI_EMBEDDING_DIM as usize,
+                |c| c.embedding_dims,
+                |c| &mut c.embedding_dims,
+            ),
         ]);
 
         let reasoning = SettingGroup::new()
             .title("Reasoning")
-            .items([SettingItem::new(
-                "Reasoning effort",
-                SettingField::dropdown(
-                    reasoning_effort_options(),
-                    {
-                        let entity = entity.clone();
-                        move |cx| {
-                            entity
-                                .read(cx)
-                                .draft
-                                .openai
-                                .as_ref()
-                                .and_then(|c| c.reasoning_effort.clone())
-                                .unwrap_or_default()
-                                .into()
-                        }
-                    },
-                    {
-                        let entity = entity.clone();
-                        move |value: SharedString, cx| {
-                            entity.update(cx, |pane, cx| {
-                                pane.update_draft(
-                                    |cfg| {
-                                        cfg.openai
-                                            .get_or_insert_with(OpenAIConfig::default)
-                                            .reasoning_effort = non_empty(value.to_string());
-                                    },
-                                    cx,
-                                );
-                            });
-                        }
-                    },
-                )
-                .default_value(""),
-            )
-            .description("Reasoning effort sent to OpenAI reasoning models.")
-            .keywords(["openai", "reasoning_effort", "reasoning"])]);
+            .items([f.reasoning_effort(
+                "Reasoning effort sent to OpenAI reasoning models.",
+                |c| &c.reasoning_effort,
+                |c| &mut c.reasoning_effort,
+            )]);
 
         SettingPage::new("OpenAI")
             .icon(IconName::Cpu)
@@ -1169,158 +850,63 @@ impl SettingsPane {
     }
 
     fn gemini_page(entity: &Entity<Self>) -> SettingPage {
+        let f = ProviderFields::new(
+            entity,
+            "Gemini",
+            "gemini",
+            |c| c.gemini.as_ref(),
+            |c| &mut c.gemini,
+        );
+
         let generation = SettingGroup::new()
             .title("Generation & authentication")
             .items([
-                SettingItem::new(
-                    "API key",
-                    secret_field(
-                        entity,
-                        "settings-gemini-api-key",
-                        "Gemini API key",
-                        &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
-                        |cfg| {
-                            cfg.gemini
-                                .as_ref()
-                                .and_then(|c| c.api_key.clone())
-                                .unwrap_or_default()
-                        },
-                        |cfg, value| {
-                            cfg.gemini.get_or_insert_with(GeminiConfig::default).api_key =
-                                non_empty(value);
-                        },
-                    ),
-                )
-                .description(append_env_hint(
-                    "Leave blank to read from GEMINI_API_KEY or GOOGLE_API_KEY.",
+                f.api_key(
+                    "settings-gemini-api-key",
                     &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
-                ))
-                .keywords(["gemini", "google", "api_key", "key"]),
-                SettingItem::new(
-                    "Model",
-                    optional_text_field(
-                        entity,
-                        "settings-gemini-model",
-                        "Gemini model",
-                        DEFAULT_GEMINI_MODEL,
-                        |cfg| cfg.gemini.as_ref().and_then(|c| c.model.clone()),
-                        |cfg, value| {
-                            cfg.gemini.get_or_insert_with(GeminiConfig::default).model = value;
-                        },
-                        DEFAULT_GEMINI_MODEL,
-                    ),
-                )
-                .description(append_env_hint(
-                    "Primary generation model.",
+                    |c| &c.api_key,
+                    |c| &mut c.api_key,
+                ),
+                f.model(
+                    "settings-gemini-model",
                     &["GEMINI_MODEL"],
-                ))
-                .keywords(["gemini", "model"]),
-                SettingItem::new(
-                    "Small model",
-                    optional_text_field(
-                        entity,
-                        "settings-gemini-model-small",
-                        "Gemini small model",
-                        DEFAULT_GEMINI_MODEL_SMALL,
-                        |cfg| cfg.gemini.as_ref().and_then(|c| c.model_small.clone()),
-                        |cfg, value| {
-                            cfg.gemini
-                                .get_or_insert_with(GeminiConfig::default)
-                                .model_small = value;
-                        },
-                        DEFAULT_GEMINI_MODEL_SMALL,
-                    ),
-                )
-                .description(append_env_hint(
-                    "Smaller model used for conversation titles.",
+                    DEFAULT_GEMINI_MODEL,
+                    |c| &c.model,
+                    |c| &mut c.model,
+                ),
+                f.model_small(
+                    "settings-gemini-model-small",
                     &["GEMINI_MODEL_SMALL"],
-                ))
-                .keywords(["gemini", "model_small", "flash", "title"]),
+                    DEFAULT_GEMINI_MODEL_SMALL,
+                    |c| &c.model_small,
+                    |c| &mut c.model_small,
+                ),
             ]);
 
         let embeddings = SettingGroup::new().title("Embeddings").items([
-            SettingItem::new(
-                "Embedding model",
-                optional_text_field(
-                    entity,
-                    "settings-gemini-embedding-model",
-                    "Gemini embedding model",
-                    DEFAULT_GEMINI_EMBEDDING_MODEL,
-                    |cfg| cfg.gemini.as_ref().and_then(|c| c.embedding_model.clone()),
-                    |cfg, value| {
-                        cfg.gemini
-                            .get_or_insert_with(GeminiConfig::default)
-                            .embedding_model = value;
-                    },
-                    DEFAULT_GEMINI_EMBEDDING_MODEL,
-                ),
-            )
-            .description(append_env_hint(
-                "Model used when Gemini is the embedding provider.",
+            f.embedding_model(
+                "settings-gemini-embedding-model",
                 &["GEMINI_EMBEDDING_MODEL"],
-            ))
-            .keywords(["gemini", "embedding_model", "embeddings"]),
-            SettingItem::new(
-                "Embedding dimensions",
-                optional_usize_field(
-                    entity,
-                    "settings-gemini-embedding-dims",
-                    "Gemini embedding dimensions",
-                    &DEFAULT_GEMINI_EMBEDDING_DIM.to_string(),
-                    |cfg| cfg.gemini.as_ref().and_then(|c| c.embedding_dims),
-                    |cfg, value| {
-                        cfg.gemini
-                            .get_or_insert_with(GeminiConfig::default)
-                            .embedding_dims = value;
-                    },
-                    Some(DEFAULT_GEMINI_EMBEDDING_DIM as usize),
-                ),
-            )
-            .description("Output vector width.")
-            .keywords(["gemini", "embedding_dims", "dimensions"]),
+                DEFAULT_GEMINI_EMBEDDING_MODEL,
+                |c| &c.embedding_model,
+                |c| &mut c.embedding_model,
+            ),
+            f.embedding_dims(
+                "settings-gemini-embedding-dims",
+                &[],
+                DEFAULT_GEMINI_EMBEDDING_DIM as usize,
+                |c| c.embedding_dims,
+                |c| &mut c.embedding_dims,
+            ),
         ]);
 
         let reasoning = SettingGroup::new()
             .title("Reasoning")
-            .items([SettingItem::new(
-                "Reasoning effort",
-                SettingField::dropdown(
-                    reasoning_effort_options(),
-                    {
-                        let entity = entity.clone();
-                        move |cx| {
-                            entity
-                                .read(cx)
-                                .draft
-                                .gemini
-                                .as_ref()
-                                .and_then(|c| c.reasoning_effort)
-                                .map(|effort| effort.to_string())
-                                .unwrap_or_default()
-                                .into()
-                        }
-                    },
-                    {
-                        let entity = entity.clone();
-                        move |value: SharedString, cx| {
-                            let effort = parse_reasoning_effort(value.as_ref());
-                            entity.update(cx, |pane, cx| {
-                                pane.update_draft(
-                                    |cfg| {
-                                        cfg.gemini
-                                            .get_or_insert_with(GeminiConfig::default)
-                                            .reasoning_effort = effort;
-                                    },
-                                    cx,
-                                );
-                            });
-                        }
-                    },
-                )
-                .default_value(""),
-            )
-            .description("Mapped to a Gemini thinking level.")
-            .keywords(["gemini", "reasoning_effort", "thinking"])]);
+            .items([f.reasoning_effort(
+                "Mapped to a Gemini thinking level.",
+                |c| &c.reasoning_effort,
+                |c| &mut c.reasoning_effort,
+            )]);
 
         SettingPage::new("Gemini")
             .icon(IconName::Globe)
@@ -1329,153 +915,75 @@ impl SettingsPane {
     }
 
     fn ollama_page(entity: &Entity<Self>) -> SettingPage {
+        let f = ProviderFields::new(
+            entity,
+            "Ollama",
+            "ollama",
+            |c| c.ollama.as_ref(),
+            |c| &mut c.ollama,
+        );
+
         let server_and_generation = SettingGroup::new().title("Server & generation").items([
-            SettingItem::new(
-                "Base URL",
-                optional_text_field(
-                    entity,
-                    "settings-ollama-base-url",
-                    "Ollama base URL",
-                    DEFAULT_OLLAMA_BASE_URL,
-                    |cfg| cfg.ollama.as_ref().and_then(|c| c.base_url.clone()),
-                    |cfg, value| {
-                        cfg.ollama
-                            .get_or_insert_with(OllamaConfig::default)
-                            .base_url = value;
-                    },
-                    DEFAULT_OLLAMA_BASE_URL,
-                ),
-            )
-            .description(append_env_hint(
-                "Local Ollama or Anthropic-compatible server URL.",
-                &["OLLAMA_BASE_URL"],
-            ))
-            .keywords(["ollama", "base_url", "url", "lm studio", "local"]),
-            SettingItem::new(
-                "Model",
-                optional_text_field(
-                    entity,
-                    "settings-ollama-model",
-                    "Ollama model",
-                    DEFAULT_OLLAMA_MODEL,
-                    |cfg| cfg.ollama.as_ref().and_then(|c| c.model.clone()),
-                    |cfg, value| {
-                        cfg.ollama.get_or_insert_with(OllamaConfig::default).model = value;
-                    },
-                    DEFAULT_OLLAMA_MODEL,
-                ),
-            )
-            .description(append_env_hint(
-                "Primary local generation model.",
+            f.opt_text(
+                TextFieldSpec {
+                    id: "settings-ollama-base-url",
+                    title: "Base URL",
+                    description: "Local Ollama or Anthropic-compatible server URL.",
+                    env_vars: &["OLLAMA_BASE_URL"],
+                    default: DEFAULT_OLLAMA_BASE_URL,
+                    keywords: &["base_url", "url", "lm studio", "local"],
+                },
+                |c| &c.base_url,
+                |c| &mut c.base_url,
+            ),
+            f.model(
+                "settings-ollama-model",
                 &["OLLAMA_MODEL"],
-            ))
-            .keywords(["ollama", "model"]),
-            SettingItem::new(
-                "Small model",
-                optional_text_field(
-                    entity,
-                    "settings-ollama-model-small",
-                    "Ollama small model",
-                    DEFAULT_OLLAMA_MODEL_SMALL,
-                    |cfg| cfg.ollama.as_ref().and_then(|c| c.model_small.clone()),
-                    |cfg, value| {
-                        cfg.ollama
-                            .get_or_insert_with(OllamaConfig::default)
-                            .model_small = value;
-                    },
-                    DEFAULT_OLLAMA_MODEL_SMALL,
-                ),
-            )
-            .description(append_env_hint(
-                "Smaller model used for conversation titles.",
+                DEFAULT_OLLAMA_MODEL,
+                |c| &c.model,
+                |c| &mut c.model,
+            ),
+            f.model_small(
+                "settings-ollama-model-small",
                 &["OLLAMA_MODEL_SMALL"],
-            ))
-            .keywords(["ollama", "model_small", "title"]),
-            SettingItem::new(
-                "Max tokens",
-                optional_u32_field(
-                    entity,
-                    "settings-ollama-max-tokens",
-                    "Ollama max tokens",
-                    &DEFAULT_OLLAMA_MAX_TOKENS.to_string(),
-                    |cfg| cfg.ollama.as_ref().and_then(|c| c.max_tokens),
-                    |cfg, value| {
-                        cfg.ollama
-                            .get_or_insert_with(OllamaConfig::default)
-                            .max_tokens = value;
-                    },
-                    Some(DEFAULT_OLLAMA_MAX_TOKENS),
-                ),
-            )
-            .description("Maximum output tokens per response. Leave blank for default.")
-            .keywords(["ollama", "max_tokens", "tokens"]),
+                DEFAULT_OLLAMA_MODEL_SMALL,
+                |c| &c.model_small,
+                |c| &mut c.model_small,
+            ),
+            f.max_tokens_opt(
+                "settings-ollama-max-tokens",
+                DEFAULT_OLLAMA_MAX_TOKENS,
+                Some(DEFAULT_OLLAMA_MAX_TOKENS),
+                |c| c.max_tokens,
+                |c| &mut c.max_tokens,
+            ),
         ]);
 
         let embeddings = SettingGroup::new().title("Embeddings").items([
-            SettingItem::new(
-                "Embedding model",
-                optional_text_field(
-                    entity,
-                    "settings-ollama-embedding-model",
-                    "Ollama embedding model",
-                    DEFAULT_OLLAMA_EMBEDDING_MODEL,
-                    |cfg| cfg.ollama.as_ref().and_then(|c| c.embedding_model.clone()),
-                    |cfg, value| {
-                        cfg.ollama
-                            .get_or_insert_with(OllamaConfig::default)
-                            .embedding_model = value;
-                    },
-                    DEFAULT_OLLAMA_EMBEDDING_MODEL,
-                ),
-            )
-            .description(append_env_hint(
-                "Local embedding model.",
+            f.embedding_model(
+                "settings-ollama-embedding-model",
                 &["OLLAMA_EMBEDDING_MODEL"],
-            ))
-            .keywords(["ollama", "embedding_model", "embeddings"]),
-            SettingItem::new(
-                "Embedding dimensions",
-                optional_usize_field(
-                    entity,
-                    "settings-ollama-embedding-dims",
-                    "Ollama embedding dimensions",
-                    &DEFAULT_OLLAMA_EMBEDDING_DIM.to_string(),
-                    |cfg| cfg.ollama.as_ref().and_then(|c| c.embedding_dims),
-                    |cfg, value| {
-                        cfg.ollama
-                            .get_or_insert_with(OllamaConfig::default)
-                            .embedding_dims = value;
-                    },
-                    Some(DEFAULT_OLLAMA_EMBEDDING_DIM),
-                ),
-            )
-            .description(append_env_hint(
-                "Output vector width.",
+                DEFAULT_OLLAMA_EMBEDDING_MODEL,
+                |c| &c.embedding_model,
+                |c| &mut c.embedding_model,
+            ),
+            f.embedding_dims(
+                "settings-ollama-embedding-dims",
                 &["OLLAMA_EMBEDDING_DIMS"],
-            ))
-            .keywords(["ollama", "embedding_dims", "dimensions"]),
+                DEFAULT_OLLAMA_EMBEDDING_DIM,
+                |c| c.embedding_dims,
+                |c| &mut c.embedding_dims,
+            ),
         ]);
 
         let reasoning = SettingGroup::new()
             .title("Reasoning")
-            .items([SettingItem::new(
-                "Reasoning budget",
-                optional_u32_field(
-                    entity,
-                    "settings-ollama-reasoning-budget",
-                    "Ollama reasoning budget",
-                    "Disabled",
-                    |cfg| cfg.ollama.as_ref().and_then(|c| c.reasoning_budget),
-                    |cfg, value| {
-                        cfg.ollama
-                            .get_or_insert_with(OllamaConfig::default)
-                            .reasoning_budget = value;
-                    },
-                    None,
-                ),
-            )
-            .description("Token budget for extended thinking. Leave blank to disable.")
-            .keywords(["ollama", "reasoning_budget", "thinking"])]);
+            .items([f.reasoning_budget(
+                "settings-ollama-reasoning-budget",
+                "Token budget for extended thinking. Leave blank to disable.",
+                |c| c.reasoning_budget,
+                |c| &mut c.reasoning_budget,
+            )]);
 
         SettingPage::new("Ollama")
             .icon(IconName::SquareTerminal)
@@ -1484,150 +992,56 @@ impl SettingsPane {
     }
 
     fn openrouter_page(entity: &Entity<Self>) -> SettingPage {
+        let f = ProviderFields::new(
+            entity,
+            "OpenRouter",
+            "openrouter",
+            |c| c.openrouter.as_ref(),
+            |c| &mut c.openrouter,
+        );
+
         let models = SettingGroup::new().title("Models & authentication").items([
-            SettingItem::new(
-                "API key",
-                secret_field(
-                    entity,
-                    "settings-openrouter-api-key",
-                    "OpenRouter API key",
-                    &["OPENROUTER_API_KEY"],
-                    |cfg| {
-                        cfg.openrouter
-                            .as_ref()
-                            .and_then(|c| c.api_key.clone())
-                            .unwrap_or_default()
-                    },
-                    |cfg, value| {
-                        cfg.openrouter
-                            .get_or_insert_with(OpenRouterConfig::default)
-                            .api_key = non_empty(value);
-                    },
-                ),
-            )
-            .description(append_env_hint(
-                "Leave blank to read from OPENROUTER_API_KEY.",
+            f.api_key(
+                "settings-openrouter-api-key",
                 &["OPENROUTER_API_KEY"],
-            ))
-            .keywords(["openrouter", "api_key", "key"]),
-            SettingItem::new(
-                "Model",
-                optional_text_field(
-                    entity,
-                    "settings-openrouter-model",
-                    "OpenRouter model",
-                    DEFAULT_OPENROUTER_MODEL,
-                    |cfg| cfg.openrouter.as_ref().and_then(|c| c.model.clone()),
-                    |cfg, value| {
-                        cfg.openrouter
-                            .get_or_insert_with(OpenRouterConfig::default)
-                            .model = value;
-                    },
-                    DEFAULT_OPENROUTER_MODEL,
-                ),
-            )
-            .description(append_env_hint(
-                "Primary generation model slug.",
+                |c| &c.api_key,
+                |c| &mut c.api_key,
+            ),
+            f.model(
+                "settings-openrouter-model",
                 &["OPENROUTER_MODEL"],
-            ))
-            .keywords(["openrouter", "model"]),
-            SettingItem::new(
-                "Small model",
-                optional_text_field(
-                    entity,
-                    "settings-openrouter-model-small",
-                    "OpenRouter small model",
-                    DEFAULT_OPENROUTER_MODEL_SMALL,
-                    |cfg| cfg.openrouter.as_ref().and_then(|c| c.model_small.clone()),
-                    |cfg, value| {
-                        cfg.openrouter
-                            .get_or_insert_with(OpenRouterConfig::default)
-                            .model_small = value;
-                    },
-                    DEFAULT_OPENROUTER_MODEL_SMALL,
-                ),
-            )
-            .description(append_env_hint(
-                "Smaller model used for conversation titles.",
+                DEFAULT_OPENROUTER_MODEL,
+                |c| &c.model,
+                |c| &mut c.model,
+            ),
+            f.model_small(
+                "settings-openrouter-model-small",
                 &["OPENROUTER_MODEL_SMALL"],
-            ))
-            .keywords(["openrouter", "model_small", "title"]),
-            SettingItem::new(
-                "Max tokens",
-                optional_u32_field(
-                    entity,
-                    "settings-openrouter-max-tokens",
-                    "OpenRouter max tokens",
-                    &DEFAULT_OPENROUTER_MAX_TOKENS.to_string(),
-                    |cfg| cfg.openrouter.as_ref().and_then(|c| c.max_tokens),
-                    |cfg, value| {
-                        cfg.openrouter
-                            .get_or_insert_with(OpenRouterConfig::default)
-                            .max_tokens = value;
-                    },
-                    None,
-                ),
-            )
-            .description("Maximum output tokens per response. Leave blank for default.")
-            .keywords(["openrouter", "max_tokens", "tokens"]),
+                DEFAULT_OPENROUTER_MODEL_SMALL,
+                |c| &c.model_small,
+                |c| &mut c.model_small,
+            ),
+            f.max_tokens_opt(
+                "settings-openrouter-max-tokens",
+                DEFAULT_OPENROUTER_MAX_TOKENS,
+                None,
+                |c| c.max_tokens,
+                |c| &mut c.max_tokens,
+            ),
         ]);
 
         let reasoning = SettingGroup::new().title("Reasoning").items([
-            SettingItem::new(
-                "Reasoning effort",
-                SettingField::dropdown(
-                    reasoning_effort_options(),
-                    {
-                        let entity = entity.clone();
-                        move |cx| {
-                            entity
-                                .read(cx)
-                                .draft
-                                .openrouter
-                                .as_ref()
-                                .and_then(|c| c.reasoning_effort.clone())
-                                .unwrap_or_default()
-                                .into()
-                        }
-                    },
-                    {
-                        let entity = entity.clone();
-                        move |value: SharedString, cx| {
-                            entity.update(cx, |pane, cx| {
-                                pane.update_draft(
-                                    |cfg| {
-                                        cfg.openrouter
-                                            .get_or_insert_with(OpenRouterConfig::default)
-                                            .reasoning_effort = non_empty(value.to_string());
-                                    },
-                                    cx,
-                                );
-                            });
-                        }
-                    },
-                )
-                .default_value(""),
-            )
-            .description("Reasoning effort passed to OpenRouter.")
-            .keywords(["openrouter", "reasoning_effort", "reasoning"]),
-            SettingItem::new(
-                "Reasoning budget",
-                optional_u32_field(
-                    entity,
-                    "settings-openrouter-reasoning-budget",
-                    "OpenRouter reasoning budget",
-                    "Disabled",
-                    |cfg| cfg.openrouter.as_ref().and_then(|c| c.reasoning_budget),
-                    |cfg, value| {
-                        cfg.openrouter
-                            .get_or_insert_with(OpenRouterConfig::default)
-                            .reasoning_budget = value;
-                    },
-                    None,
-                ),
-            )
-            .description("Token budget for extended thinking. Leave blank to disable.")
-            .keywords(["openrouter", "reasoning_budget", "thinking"]),
+            f.reasoning_effort(
+                "Reasoning effort passed to OpenRouter.",
+                |c| &c.reasoning_effort,
+                |c| &mut c.reasoning_effort,
+            ),
+            f.reasoning_budget(
+                "settings-openrouter-reasoning-budget",
+                "Token budget for extended thinking. Leave blank to disable.",
+                |c| c.reasoning_budget,
+                |c| &mut c.reasoning_budget,
+            ),
         ]);
 
         SettingPage::new("OpenRouter")
@@ -1637,96 +1051,42 @@ impl SettingsPane {
     }
 
     fn voyageai_page(entity: &Entity<Self>) -> SettingPage {
+        let f = ProviderFields::new(
+            entity,
+            "Voyage AI",
+            "voyageai",
+            |c| c.voyageai.as_ref(),
+            |c| &mut c.voyageai,
+        );
+
         let group = SettingGroup::new().title("Embeddings & reranking").items([
-            SettingItem::new(
-                "API key",
-                secret_field(
-                    entity,
-                    "settings-voyageai-api-key",
-                    "Voyage AI API key",
-                    &["VOYAGE_AI_API_KEY"],
-                    |cfg| {
-                        cfg.voyageai
-                            .as_ref()
-                            .and_then(|c| c.api_key.clone())
-                            .unwrap_or_default()
-                    },
-                    |cfg, value| {
-                        cfg.voyageai
-                            .get_or_insert_with(VoyageAIConfig::default)
-                            .api_key = non_empty(value);
-                    },
-                ),
-            )
-            .description(append_env_hint(
-                "Leave blank to read from VOYAGE_AI_API_KEY.",
+            f.api_key(
+                "settings-voyageai-api-key",
                 &["VOYAGE_AI_API_KEY"],
-            ))
-            .keywords(["voyageai", "voyage", "api_key", "key"]),
-            SettingItem::new(
-                "Embedding model",
-                optional_text_field(
-                    entity,
-                    "settings-voyageai-embedding-model",
-                    "Voyage AI embedding model",
-                    DEFAULT_VOYAGE_EMBEDDING_MODEL,
-                    |cfg| {
-                        cfg.voyageai
-                            .as_ref()
-                            .and_then(|c| c.embedding_model.clone())
-                    },
-                    |cfg, value| {
-                        cfg.voyageai
-                            .get_or_insert_with(VoyageAIConfig::default)
-                            .embedding_model = value;
-                    },
-                    DEFAULT_VOYAGE_EMBEDDING_MODEL,
-                ),
-            )
-            .description(append_env_hint(
-                "Embedding model name.",
+                |c| &c.api_key,
+                |c| &mut c.api_key,
+            ),
+            f.embedding_model(
+                "settings-voyageai-embedding-model",
                 &["VOYAGE_AI_MODEL"],
-            ))
-            .keywords(["voyageai", "embedding_model", "embeddings"]),
-            SettingItem::new(
-                "Embedding dimensions",
-                optional_usize_field(
-                    entity,
-                    "settings-voyageai-embedding-dims",
-                    "Voyage AI embedding dimensions",
-                    &DEFAULT_VOYAGE_EMBEDDING_DIM.to_string(),
-                    |cfg| cfg.voyageai.as_ref().and_then(|c| c.embedding_dims),
-                    |cfg, value| {
-                        cfg.voyageai
-                            .get_or_insert_with(VoyageAIConfig::default)
-                            .embedding_dims = value;
-                    },
-                    Some(DEFAULT_VOYAGE_EMBEDDING_DIM as usize),
-                ),
-            )
-            .description("Output vector width.")
-            .keywords(["voyageai", "embedding_dims", "dimensions"]),
-            SettingItem::new(
-                "Reranker model",
-                optional_text_field(
-                    entity,
-                    "settings-voyageai-reranker",
-                    "Voyage AI reranker model",
-                    DEFAULT_VOYAGE_RERANK_MODEL,
-                    |cfg| cfg.voyageai.as_ref().and_then(|c| c.reranker.clone()),
-                    |cfg, value| {
-                        cfg.voyageai
-                            .get_or_insert_with(VoyageAIConfig::default)
-                            .reranker = value;
-                    },
-                    DEFAULT_VOYAGE_RERANK_MODEL,
-                ),
-            )
-            .description(append_env_hint(
-                "Reranker model name.",
+                DEFAULT_VOYAGE_EMBEDDING_MODEL,
+                |c| &c.embedding_model,
+                |c| &mut c.embedding_model,
+            ),
+            f.embedding_dims(
+                "settings-voyageai-embedding-dims",
+                &[],
+                DEFAULT_VOYAGE_EMBEDDING_DIM as usize,
+                |c| c.embedding_dims,
+                |c| &mut c.embedding_dims,
+            ),
+            f.reranker(
+                "settings-voyageai-reranker",
                 &["VOYAGE_AI_RERANKER"],
-            ))
-            .keywords(["voyageai", "reranker", "rerank"]),
+                DEFAULT_VOYAGE_RERANK_MODEL,
+                |c| &c.reranker,
+                |c| &mut c.reranker,
+            ),
         ]);
 
         SettingPage::new("Voyage AI")
@@ -1736,88 +1096,42 @@ impl SettingsPane {
     }
 
     fn cohere_page(entity: &Entity<Self>) -> SettingPage {
+        let f = ProviderFields::new(
+            entity,
+            "Cohere",
+            "cohere",
+            |c| c.cohere.as_ref(),
+            |c| &mut c.cohere,
+        );
+
         let group = SettingGroup::new().title("Embeddings & reranking").items([
-            SettingItem::new(
-                "API key",
-                secret_field(
-                    entity,
-                    "settings-cohere-api-key",
-                    "Cohere API key",
-                    &["COHERE_API_KEY"],
-                    |cfg| {
-                        cfg.cohere
-                            .as_ref()
-                            .and_then(|c| c.api_key.clone())
-                            .unwrap_or_default()
-                    },
-                    |cfg, value| {
-                        cfg.cohere.get_or_insert_with(CohereConfig::default).api_key =
-                            non_empty(value);
-                    },
-                ),
-            )
-            .description(append_env_hint(
-                "Leave blank to read from COHERE_API_KEY.",
+            f.api_key(
+                "settings-cohere-api-key",
                 &["COHERE_API_KEY"],
-            ))
-            .keywords(["cohere", "api_key", "key"]),
-            SettingItem::new(
-                "Embedding model",
-                optional_text_field(
-                    entity,
-                    "settings-cohere-embedding-model",
-                    "Cohere embedding model",
-                    DEFAULT_COHERE_EMBEDDING_MODEL,
-                    |cfg| cfg.cohere.as_ref().and_then(|c| c.embedding_model.clone()),
-                    |cfg, value| {
-                        cfg.cohere
-                            .get_or_insert_with(CohereConfig::default)
-                            .embedding_model = value;
-                    },
-                    DEFAULT_COHERE_EMBEDDING_MODEL,
-                ),
-            )
-            .description(append_env_hint("Embedding model name.", &["COHERE_MODEL"]))
-            .keywords(["cohere", "embedding_model", "embeddings"]),
-            SettingItem::new(
-                "Embedding dimensions",
-                optional_usize_field(
-                    entity,
-                    "settings-cohere-embedding-dims",
-                    "Cohere embedding dimensions",
-                    &DEFAULT_COHERE_EMBEDDING_DIM.to_string(),
-                    |cfg| cfg.cohere.as_ref().and_then(|c| c.embedding_dims),
-                    |cfg, value| {
-                        cfg.cohere
-                            .get_or_insert_with(CohereConfig::default)
-                            .embedding_dims = value;
-                    },
-                    Some(DEFAULT_COHERE_EMBEDDING_DIM as usize),
-                ),
-            )
-            .description("Output vector width.")
-            .keywords(["cohere", "embedding_dims", "dimensions"]),
-            SettingItem::new(
-                "Reranker model",
-                optional_text_field(
-                    entity,
-                    "settings-cohere-reranker",
-                    "Cohere reranker model",
-                    DEFAULT_COHERE_RERANK_MODEL,
-                    |cfg| cfg.cohere.as_ref().and_then(|c| c.reranker.clone()),
-                    |cfg, value| {
-                        cfg.cohere
-                            .get_or_insert_with(CohereConfig::default)
-                            .reranker = value;
-                    },
-                    DEFAULT_COHERE_RERANK_MODEL,
-                ),
-            )
-            .description(append_env_hint(
-                "Reranker model name.",
+                |c| &c.api_key,
+                |c| &mut c.api_key,
+            ),
+            f.embedding_model(
+                "settings-cohere-embedding-model",
+                &["COHERE_MODEL"],
+                DEFAULT_COHERE_EMBEDDING_MODEL,
+                |c| &c.embedding_model,
+                |c| &mut c.embedding_model,
+            ),
+            f.embedding_dims(
+                "settings-cohere-embedding-dims",
+                &[],
+                DEFAULT_COHERE_EMBEDDING_DIM as usize,
+                |c| c.embedding_dims,
+                |c| &mut c.embedding_dims,
+            ),
+            f.reranker(
+                "settings-cohere-reranker",
                 &["COHERE_RERANKER"],
-            ))
-            .keywords(["cohere", "reranker", "rerank"]),
+                DEFAULT_COHERE_RERANK_MODEL,
+                |c| &c.reranker,
+                |c| &mut c.reranker,
+            ),
         ]);
 
         SettingPage::new("Cohere")
@@ -2060,66 +1374,564 @@ impl Render for SettingsPane {
     }
 }
 
-/// Identifying metadata for a custom settings input field.
-struct FieldMeta {
+/// Specification for an optional string field inside a provider config section.
+struct TextFieldSpec {
     id: &'static str,
-    aria_label: &'static str,
+    title: &'static str,
+    description: &'static str,
+    env_vars: &'static [&'static str],
+    default: &'static str,
+    keywords: &'static [&'static str],
+}
+
+/// Specification for an optional positive integer field inside a provider config section.
+struct UintFieldSpec {
+    id: &'static str,
+    title: &'static str,
+    description: &'static str,
+    env_vars: &'static [&'static str],
     placeholder: SharedString,
+    reset_default: Option<u64>,
+    keywords: &'static [&'static str],
 }
 
-/// Custom reset callbacks for a single text setting field.
-struct ResetSpec {
-    is_dirty: fn(&Config) -> bool,
-    reset: fn(&mut Config),
+/// Uniform access for optional unsigned integer config slots (`Option<u32>` and `Option<usize>`).
+trait OptUintSlot: Copy + 'static {
+    const MAX: u64;
+
+    fn to_u64(self) -> Option<u64>;
+    fn from_u64(value: Option<u64>) -> Self;
 }
 
-/// Build a custom single-line text or masked secret input field for [`Settings`].
-fn text_field(
+impl OptUintSlot for Option<u32> {
+    const MAX: u64 = u32::MAX as u64;
+
+    fn to_u64(self) -> Option<u64> {
+        self.map(u64::from)
+    }
+
+    fn from_u64(value: Option<u64>) -> Self {
+        value.and_then(|v| u32::try_from(v).ok())
+    }
+}
+
+impl OptUintSlot for Option<usize> {
+    const MAX: u64 = usize::MAX as u64;
+
+    fn to_u64(self) -> Option<u64> {
+        self.map(|v| v as u64)
+    }
+
+    fn from_u64(value: Option<u64>) -> Self {
+        value.and_then(|v| usize::try_from(v).ok())
+    }
+}
+
+/// Uniform access for reasoning effort config slots (`Option<ReasoningEffort>` and `Option<String>`).
+trait ReasoningEffortSlot: 'static {
+    fn as_dropdown_value(&self) -> SharedString;
+    fn set_from_dropdown(&mut self, value: &str);
+}
+
+impl ReasoningEffortSlot for Option<ReasoningEffort> {
+    fn as_dropdown_value(&self) -> SharedString {
+        self.map(|effort| effort.to_string())
+            .unwrap_or_default()
+            .into()
+    }
+
+    fn set_from_dropdown(&mut self, value: &str) {
+        *self = parse_reasoning_effort(value);
+    }
+}
+
+impl ReasoningEffortSlot for Option<String> {
+    fn as_dropdown_value(&self) -> SharedString {
+        self.clone().unwrap_or_default().into()
+    }
+
+    fn set_from_dropdown(&mut self, value: &str) {
+        *self = non_empty(value.to_owned());
+    }
+}
+
+/// Typed builder for setting items backed by one optional provider section `P` on [`Config`].
+struct ProviderFields<P: Default + 'static> {
+    entity: Entity<SettingsPane>,
+    name: &'static str,
+    key: &'static str,
+    section: fn(&Config) -> Option<&P>,
+    section_mut: fn(&mut Config) -> &mut Option<P>,
+}
+
+impl<P: Default + 'static> ProviderFields<P> {
+    fn new(
+        entity: &Entity<SettingsPane>,
+        name: &'static str,
+        key: &'static str,
+        section: fn(&Config) -> Option<&P>,
+        section_mut: fn(&mut Config) -> &mut Option<P>,
+    ) -> Self {
+        Self {
+            entity: entity.clone(),
+            name,
+            key,
+            section,
+            section_mut,
+        }
+    }
+
+    fn keywords(&self, extra: &[&'static str]) -> Vec<SharedString> {
+        std::iter::once(self.key)
+            .chain(extra.iter().copied())
+            .map(SharedString::from)
+            .collect()
+    }
+
+    fn opt_string_field(
+        &self,
+        meta: FieldMeta,
+        get: fn(&P) -> &Option<String>,
+        get_mut: fn(&mut P) -> &mut Option<String>,
+    ) -> SettingField<SharedString> {
+        let section = self.section;
+        let section_mut = self.section_mut;
+
+        text_field(
+            &self.entity,
+            meta,
+            move |cfg| {
+                section(cfg)
+                    .and_then(|s| get(s).clone())
+                    .unwrap_or_default()
+            },
+            move |cfg, value| {
+                *get_mut(section_mut(cfg).get_or_insert_with(P::default)) = non_empty(value);
+            },
+            None,
+        )
+    }
+
+    fn api_key(
+        &self,
+        id: &'static str,
+        env_vars: &'static [&'static str],
+        get: fn(&P) -> &Option<String>,
+        get_mut: fn(&mut P) -> &mut Option<String>,
+    ) -> SettingItem {
+        let placeholder = active_env_var(env_vars).map_or(
+            "Not set (uses env var if set)",
+            |_| "Using value from environment",
+        );
+        let env_list = env_vars.join(" or ");
+        let desc = append_env_hint(&format!("Leave blank to read from {env_list}."), env_vars);
+
+        SettingItem::new(
+            "API key",
+            self.opt_string_field(
+                FieldMeta {
+                    id,
+                    aria_label: self.name,
+                    placeholder: placeholder.into(),
+                    masked: true,
+                    compact: false,
+                },
+                get,
+                get_mut,
+            ),
+        )
+        .description(desc)
+        .keywords(self.keywords(&["api_key", "key"]))
+    }
+
+    fn opt_text(
+        &self,
+        spec: TextFieldSpec,
+        get: fn(&P) -> &Option<String>,
+        get_mut: fn(&mut P) -> &mut Option<String>,
+    ) -> SettingItem {
+        let section = self.section;
+        let section_mut = self.section_mut;
+        let default = spec.default;
+        let entity_dirty = self.entity.clone();
+        let entity_reset = self.entity.clone();
+
+        SettingItem::new(
+            spec.title,
+            self.opt_string_field(
+                FieldMeta {
+                    id: spec.id,
+                    aria_label: spec.title,
+                    placeholder: default.into(),
+                    masked: false,
+                    compact: false,
+                },
+                get,
+                get_mut,
+            )
+            .on_reset(
+                move |cx| {
+                    section(&entity_dirty.read(cx).draft)
+                        .and_then(|s| get(s).as_deref())
+                        .is_some_and(|val| val != default)
+                },
+                move |_, cx| {
+                    entity_reset.update(cx, |pane, cx| {
+                        pane.update_draft(
+                            |cfg| {
+                                *get_mut(section_mut(cfg).get_or_insert_with(P::default)) =
+                                    Some(default.into());
+                            },
+                            cx,
+                        );
+                    });
+                },
+            ),
+        )
+        .description(append_env_hint(spec.description, spec.env_vars))
+        .keywords(self.keywords(spec.keywords))
+    }
+
+    fn model(
+        &self,
+        id: &'static str,
+        env_vars: &'static [&'static str],
+        default: &'static str,
+        get: fn(&P) -> &Option<String>,
+        get_mut: fn(&mut P) -> &mut Option<String>,
+    ) -> SettingItem {
+        self.opt_text(
+            TextFieldSpec {
+                id,
+                title: "Model",
+                description: "Primary generation model.",
+                env_vars,
+                default,
+                keywords: &["model"],
+            },
+            get,
+            get_mut,
+        )
+    }
+
+    fn model_small(
+        &self,
+        id: &'static str,
+        env_vars: &'static [&'static str],
+        default: &'static str,
+        get: fn(&P) -> &Option<String>,
+        get_mut: fn(&mut P) -> &mut Option<String>,
+    ) -> SettingItem {
+        self.opt_text(
+            TextFieldSpec {
+                id,
+                title: "Small model",
+                description: "Smaller model used for conversation titles.",
+                env_vars,
+                default,
+                keywords: &["model_small", "title"],
+            },
+            get,
+            get_mut,
+        )
+    }
+
+    fn embedding_model(
+        &self,
+        id: &'static str,
+        env_vars: &'static [&'static str],
+        default: &'static str,
+        get: fn(&P) -> &Option<String>,
+        get_mut: fn(&mut P) -> &mut Option<String>,
+    ) -> SettingItem {
+        self.opt_text(
+            TextFieldSpec {
+                id,
+                title: "Embedding model",
+                description: "Embedding model name.",
+                env_vars,
+                default,
+                keywords: &["embedding_model", "embeddings"],
+            },
+            get,
+            get_mut,
+        )
+    }
+
+    fn reranker(
+        &self,
+        id: &'static str,
+        env_vars: &'static [&'static str],
+        default: &'static str,
+        get: fn(&P) -> &Option<String>,
+        get_mut: fn(&mut P) -> &mut Option<String>,
+    ) -> SettingItem {
+        self.opt_text(
+            TextFieldSpec {
+                id,
+                title: "Reranker model",
+                description: "Reranker model name.",
+                env_vars,
+                default,
+                keywords: &["reranker", "rerank"],
+            },
+            get,
+            get_mut,
+        )
+    }
+
+    fn embedding_dims(
+        &self,
+        id: &'static str,
+        env_vars: &'static [&'static str],
+        default: usize,
+        get: fn(&P) -> Option<usize>,
+        get_mut: fn(&mut P) -> &mut Option<usize>,
+    ) -> SettingItem {
+        self.opt_uint(
+            UintFieldSpec {
+                id,
+                title: "Embedding dimensions",
+                description: "Output vector width.",
+                env_vars,
+                placeholder: default.to_string().into(),
+                reset_default: Some(default as u64),
+                keywords: &["embedding_dims", "dimensions"],
+            },
+            get,
+            get_mut,
+        )
+    }
+
+    fn max_tokens_u32(
+        &self,
+        default: u32,
+        get: fn(&P) -> u32,
+        get_mut: fn(&mut P) -> &mut u32,
+    ) -> SettingItem {
+        let section = self.section;
+        let section_mut = self.section_mut;
+
+        SettingItem::new(
+            "Max tokens",
+            number_field(
+                &self.entity,
+                NumberFieldOptions {
+                    min: 1.0,
+                    max: 1_000_000.0,
+                    step: 1024.0,
+                },
+                f64::from(default),
+                move |cfg| f64::from(section(cfg).map_or(default, get)),
+                move |cfg, value| {
+                    *get_mut(section_mut(cfg).get_or_insert_with(P::default)) =
+                        round_positive_u32(value);
+                },
+            ),
+        )
+        .description("Maximum output tokens per response.")
+        .keywords(self.keywords(&["max_tokens", "tokens"]))
+    }
+
+    fn max_tokens_opt(
+        &self,
+        id: &'static str,
+        placeholder: u32,
+        reset_default: Option<u32>,
+        get: fn(&P) -> Option<u32>,
+        get_mut: fn(&mut P) -> &mut Option<u32>,
+    ) -> SettingItem {
+        self.opt_uint(
+            UintFieldSpec {
+                id,
+                title: "Max tokens",
+                description: "Maximum output tokens per response. Leave blank for default.",
+                env_vars: &[],
+                placeholder: placeholder.to_string().into(),
+                reset_default: reset_default.map(u64::from),
+                keywords: &["max_tokens", "tokens"],
+            },
+            get,
+            get_mut,
+        )
+    }
+
+    fn reasoning_budget(
+        &self,
+        id: &'static str,
+        description: &'static str,
+        get: fn(&P) -> Option<u32>,
+        get_mut: fn(&mut P) -> &mut Option<u32>,
+    ) -> SettingItem {
+        self.opt_uint(
+            UintFieldSpec {
+                id,
+                title: "Reasoning budget",
+                description,
+                env_vars: &[],
+                placeholder: "Disabled".into(),
+                reset_default: None,
+                keywords: &["reasoning_budget", "thinking"],
+            },
+            get,
+            get_mut,
+        )
+    }
+
+    fn opt_uint<S: OptUintSlot>(
+        &self,
+        spec: UintFieldSpec,
+        get: fn(&P) -> S,
+        get_mut: fn(&mut P) -> &mut S,
+    ) -> SettingItem {
+        let section = self.section;
+        let section_mut = self.section_mut;
+
+        SettingItem::new(
+            spec.title,
+            optional_uint_field(
+                &self.entity,
+                FieldMeta {
+                    id: spec.id,
+                    aria_label: spec.title,
+                    placeholder: spec.placeholder,
+                    masked: false,
+                    compact: true,
+                },
+                move |cfg| section(cfg).and_then(|s| get(s).to_u64()),
+                move |cfg, value| {
+                    *get_mut(section_mut(cfg).get_or_insert_with(P::default)) = S::from_u64(value);
+                },
+                spec.reset_default,
+                S::MAX,
+            ),
+        )
+        .description(append_env_hint(spec.description, spec.env_vars))
+        .keywords(self.keywords(spec.keywords))
+    }
+
+    fn reasoning_effort<S: ReasoningEffortSlot>(
+        &self,
+        description: &'static str,
+        get: fn(&P) -> &S,
+        get_mut: fn(&mut P) -> &mut S,
+    ) -> SettingItem {
+        let section = self.section;
+        let section_mut = self.section_mut;
+
+        SettingItem::new(
+            "Reasoning effort",
+            dropdown_field(
+                &self.entity,
+                REASONING_EFFORT_OPTIONS,
+                "",
+                move |cfg| {
+                    section(cfg)
+                        .map(|s| get(s).as_dropdown_value())
+                        .unwrap_or_default()
+                },
+                move |cfg, value| {
+                    get_mut(section_mut(cfg).get_or_insert_with(P::default))
+                        .set_from_dropdown(value);
+                },
+            ),
+        )
+        .description(description)
+        .keywords(self.keywords(&["reasoning_effort", "reasoning", "thinking"]))
+    }
+}
+
+/// Build a dropdown [`SettingField`] backed by `SettingsPane::draft`.
+fn dropdown_field(
+    entity: &Entity<SettingsPane>,
+    options: &[(&'static str, &'static str)],
+    default_value: &'static str,
+    get: impl Fn(&Config) -> SharedString + 'static,
+    set: impl Fn(&mut Config, &str) + 'static,
+) -> SettingField<SharedString> {
+    let options = options
+        .iter()
+        .map(|&(value, label)| (SharedString::from(value), SharedString::from(label)))
+        .collect();
+    let entity_get = entity.clone();
+    let entity_set = entity.clone();
+
+    SettingField::dropdown(
+        options,
+        move |cx| get(&entity_get.read(cx).draft),
+        move |value: SharedString, cx| {
+            entity_set.update(cx, |pane, cx| {
+                pane.update_draft(|cfg| set(cfg, value.as_ref()), cx);
+            });
+        },
+    )
+    .default_value(default_value)
+}
+
+/// Build a required numeric stepper [`SettingField`] backed by `SettingsPane::draft`.
+fn number_field(
+    entity: &Entity<SettingsPane>,
+    options: NumberFieldOptions,
+    default_value: f64,
+    get: impl Fn(&Config) -> f64 + 'static,
+    set: impl Fn(&mut Config, f64) + 'static,
+) -> SettingField<f64> {
+    let entity_get = entity.clone();
+    let entity_set = entity.clone();
+
+    SettingField::number_input(
+        options,
+        move |cx| get(&entity_get.read(cx).draft),
+        move |value: f64, cx| {
+            entity_set.update(cx, |pane, cx| {
+                pane.update_draft(|cfg| set(cfg, value), cx);
+            });
+        },
+    )
+    .default_value(default_value)
+}
+
+/// Shared renderer for custom single-line text, masked secret, and validated numeric inputs.
+fn keyed_input_field(
     entity: &Entity<SettingsPane>,
     meta: FieldMeta,
-    masked: bool,
-    get: impl Fn(&Config) -> String + 'static,
-    set: impl Fn(&mut Config, String) + 'static,
-    validate: Option<fn(&Config) -> Option<SharedString>>,
-    reset: Option<ResetSpec>,
+    read_state: impl Fn(&SettingsPane) -> (String, Option<SharedString>) + 'static,
+    on_change: impl Fn(&mut SettingsPane, String, &mut Context<SettingsPane>) + 'static,
 ) -> SettingField<SharedString> {
     let FieldMeta {
         id,
         aria_label,
         placeholder,
+        masked,
+        compact,
     } = meta;
     let entity_render = entity.clone();
-    let get = std::rc::Rc::new(get);
-    let set = std::rc::Rc::new(set);
+    let on_change = Rc::new(on_change);
 
-    let mut field = SettingField::render(move |options, window, cx| {
-        let current = get(&entity_render.read(cx).draft);
-        let validation_error = validate.and_then(|check| check(&entity_render.read(cx).draft));
-        let placeholder_str = placeholder.clone();
+    SettingField::render(move |options, window, cx| {
+        let (current, error) = read_state(entity_render.read(cx));
 
         let state_entity =
-            window.use_keyed_state(SharedString::from(format!("zqa-text-{id}")), cx, {
+            window.use_keyed_state(SharedString::from(format!("zqa-input-{id}")), cx, {
                 let entity = entity_render.clone();
-                let set = set.clone();
+                let on_change = on_change.clone();
                 let current = current.clone();
-                let placeholder_str = placeholder_str.clone();
+                let placeholder = placeholder.clone();
                 move |window, cx| {
                     let input = cx.new(|cx| {
                         InputState::new(window, cx)
                             .default_value(current.clone())
-                            .placeholder(placeholder_str)
+                            .placeholder(placeholder)
                             .masked(masked)
                     });
                     let subscription = cx.subscribe(&input, {
                         let entity = entity.clone();
-                        let set = set.clone();
+                        let on_change = on_change.clone();
                         move |state: &mut KeyedInputState, input, event: &InputEvent, cx| {
                             if matches!(event, InputEvent::Change) {
-                                let value = input.read(cx).value().to_string();
-                                state.last_synced_value.clone_from(&value);
-                                entity.update(cx, |pane, cx| {
-                                    pane.update_draft(|cfg| set(cfg, value), cx);
-                                });
+                                let raw = input.read(cx).value().to_string();
+                                state.last_synced_value.clone_from(&raw);
+                                entity.update(cx, |pane, cx| on_change(pane, raw, cx));
                             }
                         }
                     });
@@ -2132,9 +1944,8 @@ fn text_field(
                 }
             });
 
-        // Sync displayed value only when `draft` actually changed externally (reload, discard,
-        // reset), never clobbering an in-flight user keystroke whose `Change` event hasn't
-        // flushed yet.
+        // Sync displayed value only when `draft` changed externally (reload, discard, reset),
+        // never clobbering an in-flight user keystroke whose `Change` event has not flushed yet.
         state_entity.update(cx, |state, cx| {
             if state.last_synced_value != current {
                 state.last_synced_value.clone_from(&current);
@@ -2154,21 +1965,19 @@ fn text_field(
             .with_size(options.size())
             .when(masked, Input::mask_toggle);
 
-        if validation_error.is_some() {
+        if error.is_some() {
             input = input.border_color(cx.theme().danger);
         }
 
         v_flex()
             .gap_1()
-            .map(|this| {
-                if options.layout().is_horizontal() {
-                    this.w_56()
-                } else {
-                    this.w_full()
-                }
+            .map(|this| match (options.layout().is_horizontal(), compact) {
+                (true, true) => this.w_32(),
+                (true, false) => this.w_56(),
+                (false, _) => this.w_full(),
             })
             .child(input)
-            .when_some(validation_error, |this, message| {
+            .when_some(error, |this, message| {
                 this.child(
                     div()
                         .text_size(px(11.))
@@ -2176,140 +1985,26 @@ fn text_field(
                         .child(message),
                 )
             })
-    });
-
-    if let Some(spec) = reset {
-        let entity_dirty = entity.clone();
-        let entity_reset = entity.clone();
-        field = field.on_reset(
-            move |cx| (spec.is_dirty)(&entity_dirty.read(cx).draft),
-            move |_, cx| {
-                entity_reset.update(cx, |pane, cx| {
-                    pane.update_draft(spec.reset, cx);
-                });
-            },
-        );
-    }
-
-    field
+    })
 }
 
-/// Build a masked API key input field. Deliberately not resettable by page-level Reset so
-/// resetting model defaults cannot accidentally wipe credentials.
-fn secret_field(
+/// Build a custom single-line text or masked secret input field for [`Settings`].
+fn text_field(
     entity: &Entity<SettingsPane>,
-    id: &'static str,
-    aria_label: &'static str,
-    env_vars: &[&'static str],
+    meta: FieldMeta,
     get: impl Fn(&Config) -> String + 'static,
     set: impl Fn(&mut Config, String) + 'static,
+    validate: Option<fn(&Config) -> Option<SharedString>>,
 ) -> SettingField<SharedString> {
-    let placeholder = active_env_var(env_vars).map_or(
-        "Not set (uses env var if set)",
-        |_| "Using value from environment",
-    );
-
-    text_field(
+    keyed_input_field(
         entity,
-        FieldMeta {
-            id,
-            aria_label,
-            placeholder: placeholder.into(),
+        meta,
+        move |pane| {
+            let current = get(&pane.draft);
+            let error = validate.and_then(|check| check(&pane.draft));
+            (current, error)
         },
-        true,
-        get,
-        set,
-        None,
-        None,
-    )
-}
-
-/// Build an optional text field where blank text maps to `None` and falls back to `default`.
-fn optional_text_field(
-    entity: &Entity<SettingsPane>,
-    id: &'static str,
-    aria_label: &'static str,
-    placeholder: &'static str,
-    get: impl Fn(&Config) -> Option<String> + Clone + 'static,
-    set: impl Fn(&mut Config, Option<String>) + Clone + 'static,
-    default_value: &'static str,
-) -> SettingField<SharedString> {
-    let get_for_reset = get.clone();
-    let set_for_reset = set.clone();
-    let entity_dirty = entity.clone();
-    let entity_reset = entity.clone();
-
-    text_field(
-        entity,
-        FieldMeta {
-            id,
-            aria_label,
-            placeholder: placeholder.into(),
-        },
-        false,
-        move |cfg| get(cfg).unwrap_or_default(),
-        move |cfg, value| set(cfg, non_empty(value)),
-        None,
-        None,
-    )
-    .on_reset(
-        move |cx| {
-            get_for_reset(&entity_dirty.read(cx).draft).is_some_and(|val| val != default_value)
-        },
-        move |_, cx| {
-            entity_reset.update(cx, |pane, cx| {
-                pane.update_draft(|cfg| set_for_reset(cfg, Some(default_value.into())), cx);
-            });
-        },
-    )
-}
-
-/// Build an optional positive `u32` text field where blank maps to `None` and invalid text
-/// surfaces an inline error without clobbering the user's typing.
-fn optional_u32_field(
-    entity: &Entity<SettingsPane>,
-    id: &'static str,
-    aria_label: &'static str,
-    placeholder: &str,
-    get: impl Fn(&Config) -> Option<u32> + Clone + 'static,
-    set: impl Fn(&mut Config, Option<u32>) + Clone + 'static,
-    default_value: Option<u32>,
-) -> SettingField<SharedString> {
-    optional_uint_field(
-        entity,
-        FieldMeta {
-            id,
-            aria_label,
-            placeholder: placeholder.to_owned().into(),
-        },
-        move |cfg| get(cfg).map(u64::from),
-        move |cfg, value| set(cfg, value.and_then(|v| u32::try_from(v).ok())),
-        default_value.map(u64::from),
-        u64::from(u32::MAX),
-    )
-}
-
-/// Build an optional positive `usize` text field where blank maps to `None`.
-fn optional_usize_field(
-    entity: &Entity<SettingsPane>,
-    id: &'static str,
-    aria_label: &'static str,
-    placeholder: &str,
-    get: impl Fn(&Config) -> Option<usize> + Clone + 'static,
-    set: impl Fn(&mut Config, Option<usize>) + Clone + 'static,
-    default_value: Option<usize>,
-) -> SettingField<SharedString> {
-    optional_uint_field(
-        entity,
-        FieldMeta {
-            id,
-            aria_label,
-            placeholder: placeholder.to_owned().into(),
-        },
-        move |cfg| get(cfg).map(|v| v as u64),
-        move |cfg, value| set(cfg, value.and_then(|v| usize::try_from(v).ok())),
-        default_value.map(|v| v as u64),
-        usize::MAX as u64,
+        move |pane, value, cx| pane.update_draft(|cfg| set(cfg, value), cx),
     )
 }
 
@@ -2322,120 +2017,42 @@ fn optional_uint_field(
     default_value: Option<u64>,
     max_value: u64,
 ) -> SettingField<SharedString> {
-    let FieldMeta {
-        id,
-        aria_label,
-        placeholder: placeholder_str,
-    } = meta;
-    let entity_render = entity.clone();
+    let id = meta.id;
     let get_render = get.clone();
     let set_render = set.clone();
-
-    let field = SettingField::render(move |options, window, cx| {
-        let pane = entity_render.read(cx);
-        let invalid_text = pane.invalid_numeric_inputs.get(id).cloned();
-        let current = invalid_text
-            .clone()
-            .unwrap_or_else(|| get_render(&pane.draft).map_or(String::new(), |v| v.to_string()));
-        let has_error = invalid_text.is_some();
-
-        let state_entity =
-            window.use_keyed_state(SharedString::from(format!("zqa-uint-{id}")), cx, {
-                let entity = entity_render.clone();
-                let set = set_render.clone();
-                let current = current.clone();
-                let placeholder_str = placeholder_str.clone();
-                move |window, cx| {
-                    let input = cx.new(|cx| {
-                        InputState::new(window, cx)
-                            .default_value(current.clone())
-                            .placeholder(placeholder_str)
-                    });
-                    let subscription = cx.subscribe(&input, {
-                        let entity = entity.clone();
-                        let set = set.clone();
-                        move |state: &mut KeyedInputState, input, event: &InputEvent, cx| {
-                            if !matches!(event, InputEvent::Change) {
-                                return;
-                            }
-
-                            let raw = input.read(cx).value().to_string();
-                            state.last_synced_value.clone_from(&raw);
-
-                            entity.update(cx, |pane, cx| {
-                                let trimmed = raw.trim();
-
-                                if trimmed.is_empty() {
-                                    pane.invalid_numeric_inputs.remove(id);
-                                    pane.update_draft(|cfg| set(cfg, None), cx);
-                                } else if let Ok(parsed) = trimmed.parse::<u64>()
-                                    && parsed > 0
-                                    && parsed <= max_value
-                                {
-                                    pane.invalid_numeric_inputs.remove(id);
-                                    pane.update_draft(|cfg| set(cfg, Some(parsed)), cx);
-                                } else {
-                                    pane.invalid_numeric_inputs.insert(id, raw);
-                                    pane.status_note = None;
-                                    cx.notify();
-                                }
-                            });
-                        }
-                    });
-
-                    KeyedInputState {
-                        input,
-                        last_synced_value: current,
-                        _subscription: subscription,
-                    }
-                }
-            });
-
-        state_entity.update(cx, |state, cx| {
-            if state.last_synced_value != current {
-                state.last_synced_value.clone_from(&current);
-                if state.input.read(cx).value().as_ref() != current.as_str() {
-                    state.input.update(cx, |input, cx| {
-                        input.set_value(current.clone(), window, cx);
-                    });
-                }
-            }
-        });
-
-        let input_entity = state_entity.read(cx).input.clone();
-        let mut input = Input::new(&input_entity)
-            .id(id)
-            .aria_label(aria_label)
-            .disabled(options.is_disabled())
-            .with_size(options.size());
-
-        if has_error {
-            input = input.border_color(cx.theme().danger);
-        }
-
-        v_flex()
-            .gap_1()
-            .map(|this| {
-                if options.layout().is_horizontal() {
-                    this.w_32()
-                } else {
-                    this.w_full()
-                }
-            })
-            .child(input)
-            .when(has_error, |this| {
-                this.child(
-                    div()
-                        .text_size(px(11.))
-                        .text_color(cx.theme().danger)
-                        .child("Enter a positive integer."),
-                )
-            })
-    });
-
     let entity_dirty = entity.clone();
     let entity_reset = entity.clone();
-    field.on_reset(
+
+    keyed_input_field(
+        entity,
+        meta,
+        move |pane| match pane.invalid_numeric_inputs.get(id) {
+            Some(invalid) => (invalid.clone(), Some("Enter a positive integer.".into())),
+            None => (
+                get_render(&pane.draft).map_or(String::new(), |v| v.to_string()),
+                None,
+            ),
+        },
+        move |pane, raw, cx| {
+            let trimmed = raw.trim();
+
+            if trimmed.is_empty() {
+                pane.invalid_numeric_inputs.remove(id);
+                pane.update_draft(|cfg| set_render(cfg, None), cx);
+            } else if let Ok(parsed) = trimmed.parse::<u64>()
+                && parsed > 0
+                && parsed <= max_value
+            {
+                pane.invalid_numeric_inputs.remove(id);
+                pane.update_draft(|cfg| set_render(cfg, Some(parsed)), cx);
+            } else {
+                pane.invalid_numeric_inputs.insert(id, raw);
+                pane.status_note = None;
+                cx.notify();
+            }
+        },
+    )
+    .on_reset(
         move |cx| {
             let pane = entity_dirty.read(cx);
             pane.invalid_numeric_inputs.contains_key(id) || get(&pane.draft) != default_value
@@ -2450,18 +2067,16 @@ fn optional_uint_field(
 }
 
 /// Options for reasoning effort dropdowns, including an empty "Model default" choice.
-fn reasoning_effort_options() -> Vec<(SharedString, SharedString)> {
-    vec![
-        ("".into(), "Model default".into()),
-        ("none".into(), "None".into()),
-        ("minimal".into(), "Minimal".into()),
-        ("low".into(), "Low".into()),
-        ("medium".into(), "Medium".into()),
-        ("high".into(), "High".into()),
-        ("xhigh".into(), "Extra high".into()),
-        ("max".into(), "Max".into()),
-    ]
-}
+const REASONING_EFFORT_OPTIONS: &[(&str, &str)] = &[
+    ("", "Model default"),
+    ("none", "None"),
+    ("minimal", "Minimal"),
+    ("low", "Low"),
+    ("medium", "Medium"),
+    ("high", "High"),
+    ("xhigh", "Extra high"),
+    ("max", "Max"),
+];
 
 fn parse_reasoning_effort(value: &str) -> Option<ReasoningEffort> {
     if value.is_empty() {
@@ -2501,58 +2116,33 @@ fn parse_reranker_provider(value: &str) -> Option<RerankerProvider> {
     }
 }
 
-fn ensure_model_provider_section(config: &mut Config, provider: ModelProvider) {
+/// Materialize the provider table on `config` if absent so active provider selections have a
+/// backing section in `config.toml`.
+fn ensure_provider_section(config: &mut Config, provider: ProviderId) {
     match provider {
-        ModelProvider::Anthropic => {
+        ProviderId::Anthropic => {
             config
                 .anthropic
                 .get_or_insert_with(AnthropicConfig::default);
         }
-        ModelProvider::OpenAI => {
+        ProviderId::OpenAI => {
             config.openai.get_or_insert_with(OpenAIConfig::default);
         }
-        ModelProvider::Gemini => {
+        ProviderId::Gemini => {
             config.gemini.get_or_insert_with(GeminiConfig::default);
         }
-        ModelProvider::Ollama => {
+        ProviderId::Ollama => {
             config.ollama.get_or_insert_with(OllamaConfig::default);
         }
-        ModelProvider::OpenRouter => {
+        ProviderId::OpenRouter => {
             config
                 .openrouter
                 .get_or_insert_with(OpenRouterConfig::default);
         }
-        _ => {}
-    }
-}
-
-fn ensure_embedding_provider_section(config: &mut Config, provider: EmbeddingProvider) {
-    match provider {
-        EmbeddingProvider::VoyageAI => {
+        ProviderId::VoyageAI => {
             config.voyageai.get_or_insert_with(VoyageAIConfig::default);
         }
-        EmbeddingProvider::OpenAI => {
-            config.openai.get_or_insert_with(OpenAIConfig::default);
-        }
-        EmbeddingProvider::Gemini => {
-            config.gemini.get_or_insert_with(GeminiConfig::default);
-        }
-        EmbeddingProvider::Cohere => {
-            config.cohere.get_or_insert_with(CohereConfig::default);
-        }
-        EmbeddingProvider::Ollama => {
-            config.ollama.get_or_insert_with(OllamaConfig::default);
-        }
-        _ => {}
-    }
-}
-
-fn ensure_reranker_provider_section(config: &mut Config, provider: RerankerProvider) {
-    match provider {
-        RerankerProvider::VoyageAI => {
-            config.voyageai.get_or_insert_with(VoyageAIConfig::default);
-        }
-        RerankerProvider::Cohere => {
+        ProviderId::Cohere => {
             config.cohere.get_or_insert_with(CohereConfig::default);
         }
         _ => {}
@@ -2713,8 +2303,8 @@ mod tests {
     use zqa_rag::llm::base::ReasoningEffort;
 
     use super::{
-        is_valid_currency, parse_embedding_provider, parse_model_provider, parse_reasoning_effort,
-        parse_reranker_provider, reasoning_effort_options,
+        REASONING_EFFORT_OPTIONS, is_valid_currency, parse_embedding_provider,
+        parse_model_provider, parse_reasoning_effort, parse_reranker_provider,
     };
 
     #[test]
@@ -2747,7 +2337,6 @@ mod tests {
 
     #[test]
     fn reasoning_effort_options_cover_all_variants() {
-        let options = reasoning_effort_options();
         test_eq!(parse_reasoning_effort(""), None);
 
         for effort in [
@@ -2761,7 +2350,9 @@ mod tests {
         ] {
             let wire = effort.to_string();
             assert!(
-                options.iter().any(|(value, _)| value.as_ref() == wire),
+                REASONING_EFFORT_OPTIONS
+                    .iter()
+                    .any(|&(value, _)| value == wire),
                 "missing dropdown option for {wire}"
             );
             test_eq!(parse_reasoning_effort(&wire), Some(effort));
