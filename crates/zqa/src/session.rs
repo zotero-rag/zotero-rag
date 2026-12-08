@@ -154,6 +154,92 @@ impl Session {
         resume_conversation(&mut self.ctx, conversation)
     }
 
+    /// Replace the session's active configuration and rebuild its vector store.
+    ///
+    /// Environment variable overrides are applied to `config` (matching [`crate::load_config`]),
+    /// the LanceDB store is rebuilt for the updated embedding configuration while preserving the
+    /// current database URI, and the cached currency exchange rate is cleared so cost estimates
+    /// pick up any currency change. If applying environment overrides or building the store fails,
+    /// the session keeps its previous configuration and store.
+    ///
+    /// # Arguments
+    ///
+    /// * `config` - The base configuration (typically loaded from `config.toml`).
+    ///
+    /// # Errors
+    ///
+    /// * Returns [`CLIError::ConfigError`] if environment overrides cannot be parsed, or if
+    ///   `config` lacks a usable section or API key for its active embedding provider.
+    pub fn reload_config(&mut self, mut config: Config) -> Result<(), CLIError> {
+        config.read_env()?;
+        Self::validate_embedding_provider(&config)?;
+
+        let db_uri = self.ctx.store.db_uri();
+        let store = LanceZoteroStore::from_config(&config)?.with_uri(db_uri);
+
+        self.ctx.config = config;
+        self.ctx.store = store;
+        self.ctx.state.exchange_rate = tokio::sync::OnceCell::new();
+
+        Ok(())
+    }
+
+    /// Check that `config` has a section and (where required) an API key for its active
+    /// embedding provider before calling [`LanceZoteroStore::from_config`], whose underlying
+    /// `into_rag_config` conversions panic on a missing key.
+    fn validate_embedding_provider(config: &Config) -> Result<(), CLIError> {
+        use zqa_rag::capabilities::EmbeddingProvider;
+
+        let (has_section, has_key) = match config.embedding_provider {
+            EmbeddingProvider::Ollama => (config.ollama.is_some(), true),
+            EmbeddingProvider::OpenAI => (
+                config.openai.is_some(),
+                config
+                    .openai
+                    .as_ref()
+                    .is_some_and(|cfg| cfg.api_key.is_some()),
+            ),
+            EmbeddingProvider::Gemini => (
+                config.gemini.is_some(),
+                config
+                    .gemini
+                    .as_ref()
+                    .is_some_and(|cfg| cfg.api_key.is_some()),
+            ),
+            EmbeddingProvider::VoyageAI => (
+                config.voyageai.is_some(),
+                config
+                    .voyageai
+                    .as_ref()
+                    .is_some_and(|cfg| cfg.api_key.is_some()),
+            ),
+            EmbeddingProvider::Cohere => (
+                config.cohere.is_some(),
+                config
+                    .cohere
+                    .as_ref()
+                    .is_some_and(|cfg| cfg.api_key.is_some()),
+            ),
+            _ => (false, false),
+        };
+
+        if !has_section {
+            return Err(CLIError::ConfigError(format!(
+                "No [{}] section configured for embedding provider.",
+                config.embedding_provider.as_str()
+            )));
+        }
+
+        if !has_key {
+            return Err(CLIError::ConfigError(format!(
+                "No API key configured for embedding provider '{}'.",
+                config.embedding_provider.as_str()
+            )));
+        }
+
+        Ok(())
+    }
+
     /// Identify the current conversation.
     ///
     /// The ID changes whenever the session switches conversations, as `/resume` and `/new` do, even
@@ -238,5 +324,55 @@ mod tests {
         };
         session.resume_conversation(&current).await.unwrap();
         assert_ne!(session.conversation_id(), before);
+    }
+
+    #[test]
+    #[serial]
+    fn reload_config_updates_config_and_preserves_store_uri() {
+        let mut ctx = create_test_context(vec![]);
+        ctx.store = ctx.store.with_uri("custom/test-uri");
+        let mut session = Session { ctx };
+
+        let mut updated = crate::config::Config {
+            model_provider: ModelProvider::OpenAI,
+            embedding_provider: zqa_rag::capabilities::EmbeddingProvider::Ollama,
+            currency: "EUR".into(),
+            ..Default::default()
+        };
+        updated.voyageai = None;
+
+        session.reload_config(updated).unwrap();
+
+        assert_eq!(session.ctx.config.model_provider, ModelProvider::OpenAI);
+        assert_eq!(session.ctx.config.currency, "EUR");
+        assert_eq!(session.ctx.store.db_uri(), "custom/test-uri");
+
+        // A config missing its active embedding section fails without replacing the session config.
+        let invalid = crate::config::Config {
+            embedding_provider: zqa_rag::capabilities::EmbeddingProvider::VoyageAI,
+            voyageai: None,
+            ..Default::default()
+        };
+        assert!(matches!(
+            session.reload_config(invalid),
+            Err(CLIError::ConfigError(_))
+        ));
+        assert_eq!(session.ctx.config.model_provider, ModelProvider::OpenAI);
+
+        // A config whose embedding provider has no API key fails gracefully instead of panicking.
+        temp_env::with_var("VOYAGE_AI_API_KEY", None::<&str>, || {
+            let missing_key = crate::config::Config {
+                embedding_provider: zqa_rag::capabilities::EmbeddingProvider::VoyageAI,
+                voyageai: Some(crate::config::VoyageAIConfig {
+                    api_key: None,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            assert!(matches!(
+                session.reload_config(missing_key),
+                Err(CLIError::ConfigError(_))
+            ));
+        });
     }
 }

@@ -72,16 +72,10 @@ pub(crate) async fn run_setup(ctx: &mut Context) -> Result<(), CLIError> {
 pub fn load_config() -> Result<Config, CLIError> {
     // Load the configs in priority order: TOML < env < CLI args
     let mut config = Config::default();
-    if let Some(user_dirs) = directories::UserDirs::new() {
-        let config_path = user_dirs
-            .home_dir()
-            .join(".config")
-            .join("zqa")
-            .join("config.toml");
-
-        if config_path.exists() {
-            config = Config::from_file(config_path)?;
-        }
+    if let Ok(config_path) = config::get_config_path()
+        && config_path.exists()
+    {
+        config = Config::from_file(config_path)?;
     }
 
     // Overwrite with env
