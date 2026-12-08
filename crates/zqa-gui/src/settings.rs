@@ -126,13 +126,19 @@ impl SettingsPane {
 
         let draft = saved_config.clone();
 
-        if config_path.is_some() {
+        if let Some(path) = config_path.clone() {
             cx.spawn(async move |this, cx| {
                 loop {
                     cx.background_executor().timer(SYNC_POLL_INTERVAL).await;
 
+                    let poll_path = path.clone();
+                    let read_result = cx
+                        .background_executor()
+                        .spawn(async move { read_raw_bytes(&poll_path) })
+                        .await;
+
                     let alive = this.update(cx, |pane, cx| {
-                        pane.sync_from_disk(cx);
+                        pane.apply_polled_bytes(read_result, cx);
                     });
                     if alive.is_err() {
                         break;
@@ -201,7 +207,17 @@ impl SettingsPane {
             return;
         };
 
-        let raw_bytes = match read_raw_bytes(path) {
+        let raw_bytes = read_raw_bytes(path);
+        self.apply_polled_bytes(raw_bytes, cx);
+    }
+
+    /// Reconcile bytes read from `config.toml` against the pane's last known disk snapshot.
+    fn apply_polled_bytes(
+        &mut self,
+        read_result: Result<Option<Vec<u8>>, SharedString>,
+        cx: &mut Context<Self>,
+    ) {
+        let raw_bytes = match read_result {
             Ok(bytes) => bytes,
             Err(error) => {
                 if self.disk_error.as_ref() != Some(&error) {
@@ -420,6 +436,23 @@ impl SettingsPane {
         }
     }
 
+    /// Send a config reload command to the live engine, surfacing an error if the engine thread
+    /// has already stopped.
+    fn notify_engine_reload(&mut self, config: Config) {
+        if self
+            .cmd_tx
+            .send(EngineCommand::ReloadConfig(Box::new(config)))
+            .is_err()
+        {
+            self.engine_error = Some(
+                "The engine session is no longer running; restart zqa-gui for changes to take effect."
+                    .into(),
+            );
+        } else {
+            self.engine_error = None;
+        }
+    }
+
     /// Adopt a parsed disk snapshot and push it to the live engine.
     fn apply_disk_snapshot(
         &mut self,
@@ -434,12 +467,9 @@ impl SettingsPane {
         self.external_conflict = None;
         self.acknowledged_conflict_bytes = None;
         self.disk_error = None;
-        self.engine_error = None;
         self.status_note = note.map(SharedString::from);
 
-        let _ = self
-            .cmd_tx
-            .send(EngineCommand::ReloadConfig(Box::new(snapshot.config)));
+        self.notify_engine_reload(snapshot.config);
         cx.notify();
     }
 
@@ -474,12 +504,9 @@ impl SettingsPane {
         self.external_conflict = None;
         self.acknowledged_conflict_bytes = None;
         self.disk_error = None;
-        self.engine_error = None;
         self.status_note = Some("Saved to config.toml".into());
 
-        let _ = self
-            .cmd_tx
-            .send(EngineCommand::ReloadConfig(Box::new(self.draft.clone())));
+        self.notify_engine_reload(self.draft.clone());
         cx.notify();
     }
 
@@ -496,13 +523,7 @@ impl SettingsPane {
             return "config.toml (in memory)".into();
         };
 
-        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from)
-            && let Ok(relative) = path.strip_prefix(&home)
-        {
-            return format!("~/{}", relative.display()).into();
-        }
-
-        path.display().to_string().into()
+        zqa::config::shorten_home_path(path).into()
     }
 
     /// Build all settings pages covering every configurable option in `config.toml`.
@@ -734,9 +755,11 @@ impl SettingsPane {
                 "Currency",
                 text_field(
                     entity,
-                    "settings-currency",
-                    "Currency",
-                    "USD",
+                    FieldMeta {
+                        id: "settings-currency",
+                        aria_label: "Currency",
+                        placeholder: "USD".into(),
+                    },
                     false,
                     |cfg| cfg.currency.clone(),
                     |cfg, value| cfg.currency = value,
@@ -1999,6 +2022,9 @@ impl SettingsPane {
                             .primary()
                             .small()
                             .label("Save")
+                            .tooltip(
+                                "Save settings to config.toml (reformats file; comments are not preserved)",
+                            )
                             .disabled(!can_save)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.request_save(window, cx);
@@ -2034,6 +2060,13 @@ impl Render for SettingsPane {
     }
 }
 
+/// Identifying metadata for a custom settings input field.
+struct FieldMeta {
+    id: &'static str,
+    aria_label: &'static str,
+    placeholder: SharedString,
+}
+
 /// Custom reset callbacks for a single text setting field.
 struct ResetSpec {
     is_dirty: fn(&Config) -> bool,
@@ -2041,18 +2074,20 @@ struct ResetSpec {
 }
 
 /// Build a custom single-line text or masked secret input field for [`Settings`].
-#[allow(clippy::too_many_arguments)]
 fn text_field(
     entity: &Entity<SettingsPane>,
-    id: &'static str,
-    aria_label: &'static str,
-    placeholder: &'static str,
+    meta: FieldMeta,
     masked: bool,
     get: impl Fn(&Config) -> String + 'static,
     set: impl Fn(&mut Config, String) + 'static,
     validate: Option<fn(&Config) -> Option<SharedString>>,
     reset: Option<ResetSpec>,
 ) -> SettingField<SharedString> {
+    let FieldMeta {
+        id,
+        aria_label,
+        placeholder,
+    } = meta;
     let entity_render = entity.clone();
     let get = std::rc::Rc::new(get);
     let set = std::rc::Rc::new(set);
@@ -2060,7 +2095,7 @@ fn text_field(
     let mut field = SettingField::render(move |options, window, cx| {
         let current = get(&entity_render.read(cx).draft);
         let validation_error = validate.and_then(|check| check(&entity_render.read(cx).draft));
-        let placeholder_str = SharedString::from(placeholder);
+        let placeholder_str = placeholder.clone();
 
         let state_entity =
             window.use_keyed_state(SharedString::from(format!("zqa-text-{id}")), cx, {
@@ -2176,9 +2211,11 @@ fn secret_field(
 
     text_field(
         entity,
-        id,
-        aria_label,
-        placeholder,
+        FieldMeta {
+            id,
+            aria_label,
+            placeholder: placeholder.into(),
+        },
         true,
         get,
         set,
@@ -2188,7 +2225,6 @@ fn secret_field(
 }
 
 /// Build an optional text field where blank text maps to `None` and falls back to `default`.
-#[allow(clippy::too_many_arguments)]
 fn optional_text_field(
     entity: &Entity<SettingsPane>,
     id: &'static str,
@@ -2205,9 +2241,11 @@ fn optional_text_field(
 
     text_field(
         entity,
-        id,
-        aria_label,
-        placeholder,
+        FieldMeta {
+            id,
+            aria_label,
+            placeholder: placeholder.into(),
+        },
         false,
         move |cfg| get(cfg).unwrap_or_default(),
         move |cfg, value| set(cfg, non_empty(value)),
@@ -2228,7 +2266,6 @@ fn optional_text_field(
 
 /// Build an optional positive `u32` text field where blank maps to `None` and invalid text
 /// surfaces an inline error without clobbering the user's typing.
-#[allow(clippy::too_many_arguments)]
 fn optional_u32_field(
     entity: &Entity<SettingsPane>,
     id: &'static str,
@@ -2240,9 +2277,11 @@ fn optional_u32_field(
 ) -> SettingField<SharedString> {
     optional_uint_field(
         entity,
-        id,
-        aria_label,
-        placeholder.to_owned(),
+        FieldMeta {
+            id,
+            aria_label,
+            placeholder: placeholder.to_owned().into(),
+        },
         move |cfg| get(cfg).map(u64::from),
         move |cfg, value| set(cfg, value.and_then(|v| u32::try_from(v).ok())),
         default_value.map(u64::from),
@@ -2251,7 +2290,6 @@ fn optional_u32_field(
 }
 
 /// Build an optional positive `usize` text field where blank maps to `None`.
-#[allow(clippy::too_many_arguments)]
 fn optional_usize_field(
     entity: &Entity<SettingsPane>,
     id: &'static str,
@@ -2263,9 +2301,11 @@ fn optional_usize_field(
 ) -> SettingField<SharedString> {
     optional_uint_field(
         entity,
-        id,
-        aria_label,
-        placeholder.to_owned(),
+        FieldMeta {
+            id,
+            aria_label,
+            placeholder: placeholder.to_owned().into(),
+        },
         move |cfg| get(cfg).map(|v| v as u64),
         move |cfg, value| set(cfg, value.and_then(|v| usize::try_from(v).ok())),
         default_value.map(|v| v as u64),
@@ -2274,21 +2314,22 @@ fn optional_usize_field(
 }
 
 /// Shared implementation for optional positive integer fields (`u32` and `usize`).
-#[allow(clippy::too_many_arguments)]
 fn optional_uint_field(
     entity: &Entity<SettingsPane>,
-    id: &'static str,
-    aria_label: &'static str,
-    placeholder: String,
+    meta: FieldMeta,
     get: impl Fn(&Config) -> Option<u64> + Clone + 'static,
     set: impl Fn(&mut Config, Option<u64>) + Clone + 'static,
     default_value: Option<u64>,
     max_value: u64,
 ) -> SettingField<SharedString> {
+    let FieldMeta {
+        id,
+        aria_label,
+        placeholder: placeholder_str,
+    } = meta;
     let entity_render = entity.clone();
     let get_render = get.clone();
     let set_render = set.clone();
-    let placeholder_str = SharedString::from(placeholder);
 
     let field = SettingField::render(move |options, window, cx| {
         let pane = entity_render.read(cx);
@@ -2588,17 +2629,29 @@ fn is_valid_currency(currency: &str) -> bool {
     trimmed.len() == 3 && trimmed.bytes().all(|b| b.is_ascii_alphabetic())
 }
 
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "NumberField clamps to 1.0..=100.0 and we round before converting"
+)]
 fn round_positive_usize(value: f64) -> usize {
     (value.round().max(1.0)) as usize
 }
 
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "NumberField clamps to 0.0..=20.0 and we round before converting"
+)]
 fn round_nonneg_usize(value: f64) -> usize {
     (value.round().max(0.0)) as usize
 }
 
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "value is explicitly clamped to 1.0..=u32::MAX and rounded before converting"
+)]
 fn round_positive_u32(value: f64) -> u32 {
     (value.round().clamp(1.0, f64::from(u32::MAX))) as u32
 }

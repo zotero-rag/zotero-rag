@@ -164,6 +164,38 @@ impl Display for Config {
     }
 }
 
+/// Follow any symlink chain starting at `path` so atomic replacement updates the target file
+/// rather than overwriting the symlink itself, even when the target does not exist yet.
+fn resolve_symlink_target(path: &Path) -> Result<PathBuf, std::io::Error> {
+    const MAX_SYMLINK_DEPTH: usize = 40;
+
+    let mut current = path.to_path_buf();
+
+    for _ in 0..MAX_SYMLINK_DEPTH {
+        match std::fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let link_target = std::fs::read_link(&current)?;
+                current = if link_target.is_absolute() {
+                    link_target
+                } else {
+                    current
+                        .parent()
+                        .unwrap_or_else(|| Path::new("."))
+                        .join(link_target)
+                };
+            }
+            Ok(_) => return Ok(current),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(current),
+            Err(err) => return Err(err),
+        }
+    }
+
+    Err(std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        format!("Too many levels of symbolic links: {}", path.display()),
+    ))
+}
+
 fn redact(secret: Option<&String>) -> Option<String> {
     let s = secret?;
     let len = s.len();
@@ -226,13 +258,7 @@ impl Config {
     pub fn write_to_file<P: AsRef<Path>>(&self, path: P) -> Result<(), ConfigError> {
         use std::io::Write as _;
 
-        let path = path.as_ref();
-        let target =
-            if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
-                std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
-            } else {
-                path.to_path_buf()
-            };
+        let target = resolve_symlink_target(path.as_ref())?;
 
         let parent = target
             .parent()
@@ -1459,6 +1485,24 @@ mod tests {
                 .is_symlink()
         );
         test_eq!(Config::from_file(&target).unwrap().currency, "GBP");
+
+        // A dangling relative symlink creates its target file without replacing the symlink.
+        let dangling_link = dir.path().join("dangling.toml");
+        std::os::unix::fs::symlink(Path::new("nested").join("future.toml"), &dangling_link)
+            .unwrap();
+        config.write_to_file(&dangling_link).unwrap();
+        assert!(
+            std::fs::symlink_metadata(&dangling_link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        test_eq!(
+            Config::from_file(dir.path().join("nested").join("future.toml"))
+                .unwrap()
+                .currency,
+            "GBP"
+        );
     }
 }
 
@@ -1498,4 +1542,16 @@ pub fn get_config_dir() -> Result<PathBuf, BaseDirError> {
 /// * `BaseDirError` - If `directories::UserDirs::new` fails.
 pub fn get_config_path() -> Result<PathBuf, BaseDirError> {
     Ok(get_config_dir()?.join("config.toml"))
+}
+
+/// Format `path` for display, collapsing the user's home directory prefix to `~` when possible.
+#[must_use]
+pub fn shorten_home_path(path: &Path) -> String {
+    if let Some(user_dirs) = directories::UserDirs::new()
+        && let Ok(relative) = path.strip_prefix(user_dirs.home_dir())
+    {
+        return format!("~/{}", relative.display());
+    }
+
+    path.display().to_string()
 }

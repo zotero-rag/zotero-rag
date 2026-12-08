@@ -157,10 +157,11 @@ impl Session {
     /// Replace the session's active configuration and rebuild its vector store.
     ///
     /// Environment variable overrides are applied to `config` (matching [`crate::load_config`]),
-    /// the LanceDB store is rebuilt for the updated embedding configuration while preserving the
-    /// current database URI, and the cached currency exchange rate is cleared so cost estimates
-    /// pick up any currency change. If applying environment overrides or building the store fails,
-    /// the session keeps its previous configuration and store.
+    /// all active providers (generation, embedding, and reranker when enabled) are checked for
+    /// required sections and API keys, the LanceDB store is rebuilt while preserving the current
+    /// database URI, and the cached currency exchange rate is cleared so cost estimates pick up
+    /// any currency change. If validation or building the store fails, the session keeps its
+    /// previous configuration and store.
     ///
     /// # Arguments
     ///
@@ -168,11 +169,11 @@ impl Session {
     ///
     /// # Errors
     ///
-    /// * Returns [`CLIError::ConfigError`] if environment overrides cannot be parsed, or if
-    ///   `config` lacks a usable section or API key for its active embedding provider.
+    /// * Returns [`CLIError::ConfigError`] if environment overrides cannot be parsed, or if any
+    ///   active provider lacks a required section or API key.
     pub fn reload_config(&mut self, mut config: Config) -> Result<(), CLIError> {
         config.read_env()?;
-        Self::validate_embedding_provider(&config)?;
+        Self::validate_active_providers(&config)?;
 
         let db_uri = self.ctx.store.db_uri();
         let store = LanceZoteroStore::from_config(&config)?.with_uri(db_uri);
@@ -184,56 +185,74 @@ impl Session {
         Ok(())
     }
 
-    /// Check that `config` has a section and (where required) an API key for its active
-    /// embedding provider before calling [`LanceZoteroStore::from_config`], whose underlying
-    /// `into_rag_config` conversions panic on a missing key.
-    fn validate_embedding_provider(config: &Config) -> Result<(), CLIError> {
-        use zqa_rag::capabilities::EmbeddingProvider;
+    /// Check that every active role in `config` has a section and (where required) an API key
+    /// before swapping it into the session, since the underlying `into_rag_config` conversions
+    /// panic on a missing key.
+    fn validate_active_providers(config: &Config) -> Result<(), CLIError> {
+        use zqa_rag::providers::ProviderId;
 
-        let (has_section, has_key) = match config.embedding_provider {
-            EmbeddingProvider::Ollama => (config.ollama.is_some(), true),
-            EmbeddingProvider::OpenAI => (
-                config.openai.is_some(),
-                config
-                    .openai
-                    .as_ref()
-                    .is_some_and(|cfg| cfg.api_key.is_some()),
-            ),
-            EmbeddingProvider::Gemini => (
-                config.gemini.is_some(),
-                config
-                    .gemini
-                    .as_ref()
-                    .is_some_and(|cfg| cfg.api_key.is_some()),
-            ),
-            EmbeddingProvider::VoyageAI => (
-                config.voyageai.is_some(),
-                config
-                    .voyageai
-                    .as_ref()
-                    .is_some_and(|cfg| cfg.api_key.is_some()),
-            ),
-            EmbeddingProvider::Cohere => (
-                config.cohere.is_some(),
-                config
-                    .cohere
-                    .as_ref()
-                    .is_some_and(|cfg| cfg.api_key.is_some()),
-            ),
-            _ => (false, false),
-        };
+        Self::validate_provider_role(
+            config,
+            "generation",
+            ProviderId::from(&config.model_provider),
+        )?;
+        Self::validate_provider_role(
+            config,
+            "embedding",
+            ProviderId::from(&config.embedding_provider),
+        )?;
 
-        if !has_section {
-            return Err(CLIError::ConfigError(format!(
-                "No [{}] section configured for embedding provider.",
-                config.embedding_provider.as_str()
-            )));
+        if let Some(reranker) = config.reranker_provider {
+            Self::validate_provider_role(config, "reranker", ProviderId::from(&reranker))?;
         }
 
-        if !has_key {
+        Ok(())
+    }
+
+    /// Verify that `provider` has a config section and, unless it is keyless, an API key.
+    fn validate_provider_role(
+        config: &Config,
+        role: &str,
+        provider: zqa_rag::providers::ProviderId,
+    ) -> Result<(), CLIError> {
+        use zqa_rag::providers::ProviderId;
+
+        #[cfg(test)]
+        if provider == ProviderId::Mock {
+            return Ok(());
+        }
+
+        if provider == ProviderId::Ollama {
+            if config.ollama.is_none() {
+                return Err(CLIError::ConfigError(format!(
+                    "No [ollama] section configured for {role} provider."
+                )));
+            }
+
+            return Ok(());
+        }
+
+        let key_slot = match provider {
+            ProviderId::Anthropic => config.anthropic.as_ref().map(|c| &c.api_key),
+            ProviderId::OpenAI => config.openai.as_ref().map(|c| &c.api_key),
+            ProviderId::Gemini => config.gemini.as_ref().map(|c| &c.api_key),
+            ProviderId::OpenRouter => config.openrouter.as_ref().map(|c| &c.api_key),
+            ProviderId::VoyageAI => config.voyageai.as_ref().map(|c| &c.api_key),
+            ProviderId::Cohere => config.cohere.as_ref().map(|c| &c.api_key),
+            _ => None,
+        };
+
+        let Some(api_key) = key_slot else {
             return Err(CLIError::ConfigError(format!(
-                "No API key configured for embedding provider '{}'.",
-                config.embedding_provider.as_str()
+                "No [{}] section configured for {role} provider.",
+                provider.as_str()
+            )));
+        };
+
+        if api_key.is_none() {
+            return Err(CLIError::ConfigError(format!(
+                "No API key configured for {role} provider '{}'.",
+                provider.as_str()
             )));
         }
 
@@ -336,7 +355,12 @@ mod tests {
         let mut updated = crate::config::Config {
             model_provider: ModelProvider::OpenAI,
             embedding_provider: zqa_rag::capabilities::EmbeddingProvider::Ollama,
+            reranker_provider: None,
             currency: "EUR".into(),
+            openai: Some(crate::config::OpenAIConfig {
+                api_key: Some("test-key".into()),
+                ..Default::default()
+            }),
             ..Default::default()
         };
         updated.voyageai = None;
@@ -349,7 +373,9 @@ mod tests {
 
         // A config missing its active embedding section fails without replacing the session config.
         let invalid = crate::config::Config {
+            model_provider: ModelProvider::Ollama,
             embedding_provider: zqa_rag::capabilities::EmbeddingProvider::VoyageAI,
+            reranker_provider: None,
             voyageai: None,
             ..Default::default()
         };
@@ -359,20 +385,60 @@ mod tests {
         ));
         assert_eq!(session.ctx.config.model_provider, ModelProvider::OpenAI);
 
-        // A config whose embedding provider has no API key fails gracefully instead of panicking.
-        temp_env::with_var("VOYAGE_AI_API_KEY", None::<&str>, || {
-            let missing_key = crate::config::Config {
-                embedding_provider: zqa_rag::capabilities::EmbeddingProvider::VoyageAI,
-                voyageai: Some(crate::config::VoyageAIConfig {
-                    api_key: None,
+        // Missing API keys on embedding, generation, or reranker roles fail gracefully instead of
+        // panicking later in `into_rag_config`.
+        temp_env::with_vars(
+            [
+                ("VOYAGE_AI_API_KEY", None::<&str>),
+                ("ANTHROPIC_API_KEY", None::<&str>),
+                ("COHERE_API_KEY", None::<&str>),
+            ],
+            || {
+                let missing_embedding_key = crate::config::Config {
+                    model_provider: ModelProvider::Ollama,
+                    embedding_provider: zqa_rag::capabilities::EmbeddingProvider::VoyageAI,
+                    reranker_provider: None,
+                    voyageai: Some(crate::config::VoyageAIConfig {
+                        api_key: None,
+                        ..Default::default()
+                    }),
                     ..Default::default()
-                }),
-                ..Default::default()
-            };
-            assert!(matches!(
-                session.reload_config(missing_key),
-                Err(CLIError::ConfigError(_))
-            ));
-        });
+                };
+                assert!(matches!(
+                    session.reload_config(missing_embedding_key),
+                    Err(CLIError::ConfigError(_))
+                ));
+
+                let missing_generation_key = crate::config::Config {
+                    model_provider: ModelProvider::Anthropic,
+                    embedding_provider: zqa_rag::capabilities::EmbeddingProvider::Ollama,
+                    reranker_provider: None,
+                    anthropic: Some(crate::config::AnthropicConfig {
+                        api_key: None,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                };
+                assert!(matches!(
+                    session.reload_config(missing_generation_key),
+                    Err(CLIError::ConfigError(_))
+                ));
+
+                let missing_reranker_key = crate::config::Config {
+                    model_provider: ModelProvider::Ollama,
+                    embedding_provider: zqa_rag::capabilities::EmbeddingProvider::Ollama,
+                    reranker_provider: Some(zqa_rag::capabilities::RerankerProvider::Cohere),
+                    cohere: Some(crate::config::CohereConfig {
+                        api_key: None,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                };
+                assert!(matches!(
+                    session.reload_config(missing_reranker_key),
+                    Err(CLIError::ConfigError(_))
+                ));
+            },
+        );
     }
 }
