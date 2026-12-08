@@ -11,7 +11,7 @@ use thiserror::Error;
 use tokio::sync::{mpsc, oneshot};
 use zqa_rag::capabilities::{EmbeddingProvider, ModelProvider, RerankerProvider};
 use zqa_rag::llm::base::{ChatHistoryContent, ChatHistoryItem};
-use zqa_rag::pricing::{ModelUsage, PricingCacheOptions, get_model_pricing};
+use zqa_rag::pricing::{BilledUsage, ModelUsage, PricingCacheOptions, get_model_pricing};
 use zqa_rag::providers::ProviderId;
 
 use crate::common::Context;
@@ -89,10 +89,8 @@ pub(crate) fn get_state_dir() -> Result<PathBuf, StateError> {
     Ok(state_dir.join("zqa"))
 }
 
-/// Estimate the tokens in `bytes` bytes of text, for requests whose usage we don't read from the
-/// provider: reranking, the document tool's chunk embeddings (which go through LanceDB's
-/// `EmbeddingFunction`), and query embeddings from Gemini, Cohere or Ollama when the response
-/// leaves the token count out.
+/// Estimate the tokens in `bytes` bytes of text, for embedding and reranking requests whose
+/// response leaves its usage out: Gemini, Cohere or Ollama embeddings, and Cohere reranking.
 ///
 /// # Arguments
 ///
@@ -105,8 +103,8 @@ pub(crate) fn estimate_tokens(bytes: usize) -> u32 {
     u32::try_from(bytes / 4).unwrap_or(u32::MAX)
 }
 
-/// For embedding and reranking, which have only input tokens, estimate the cost if possible and
-/// return the usage.
+/// For embedding and reranking, which are billed in input tokens or search units, estimate the
+/// cost if possible and return the usage.
 ///
 /// Cost lookup uses the LiteLLM JSON catalog of models, and uses `{provider_name}/{model}`.
 ///
@@ -114,7 +112,7 @@ pub(crate) fn estimate_tokens(bytes: usize) -> u32 {
 ///
 /// * `provider_name` - The provider name to use in the lookup.
 /// * `model` - The model string to use in the lookup.
-/// * `input_tokens` - The input tokens to price, either reported by the provider or from
+/// * `billed` - The usage to price, either reported by the provider or input tokens from
 ///   [`estimate_tokens`].
 ///
 /// # Returns
@@ -124,20 +122,15 @@ pub(crate) fn estimate_tokens(bytes: usize) -> u32 {
 pub(crate) async fn get_model_usage(
     provider_name: &str,
     model: &str,
-    input_tokens: u32,
+    billed: BilledUsage,
 ) -> UsageMetadata {
     let mut usage = UsageMetadata::default();
 
     if let Some(ref p) =
         get_model_pricing(provider_name, model, get_price_cache_options().await).await
     {
-        let estimate = UsageMetadata {
-            input_tokens,
-            ..Default::default()
-        };
-
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let cost = (p.estimate_cost(estimate.into()) * 1_000_000.0).round() as u64;
+        let cost = (p.estimate_billed_cost(billed) * 1_000_000.0).round() as u64;
         usage.estimated_cost = cost;
     }
 

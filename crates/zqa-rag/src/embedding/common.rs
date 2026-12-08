@@ -60,6 +60,17 @@ pub struct QueryEmbedding {
     pub input_tokens: Option<u32>,
 }
 
+/// Embeddings of several texts, with the usage the provider reported for them.
+#[derive(Debug, Clone)]
+pub struct DocumentEmbeddings {
+    /// The embeddings, as an Arrow `FixedSizeList<Float32>` array with a null entry for each text
+    /// that could not be embedded.
+    pub embeddings: Arc<dyn arrow_array::Array>,
+    /// Input tokens the provider reported across its requests, or `None` if any request that
+    /// succeeded did not report usage.
+    pub input_tokens: Option<u32>,
+}
+
 /// An embedding provider that can embed a search query without going through Arrow arrays, so
 /// that it can return the usage the provider reports. LanceDB's [`EmbeddingFunction`] is
 /// synchronous and Arrow-in, Arrow-out, so it has no way to return usage; it remains the path for
@@ -78,6 +89,22 @@ pub trait Embed: EmbeddingFunction {
         &'a self,
         query: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<QueryEmbedding, LLMError>> + Send + 'a>>;
+
+    /// Embed documents, as [`EmbeddingFunction::compute_source_embeddings`] does, but
+    /// asynchronously and with the usage the provider reported.
+    ///
+    /// # Arguments
+    ///
+    /// * `texts` - An Arrow array of strings to embed.
+    ///
+    /// # Returns
+    ///
+    /// The embeddings, with a null entry for each text that could not be embedded, and the
+    /// reported usage.
+    fn embed_documents(
+        &self,
+        texts: Arc<dyn arrow_array::Array>,
+    ) -> Pin<Box<dyn Future<Output = Result<DocumentEmbeddings, LLMError>> + Send + '_>>;
 }
 
 /// Gets an embedding provider with configuration
@@ -321,8 +348,8 @@ where
 ///
 /// # Returns
 ///
-/// If successful, an Arrow array containing the embeddings, with a null entry for each text that
-/// could not be embedded.
+/// If successful, the embeddings, with a null entry for each text that could not be embedded, and
+/// the input tokens the provider reported for the batches that succeeded.
 ///
 /// # Errors
 ///
@@ -344,7 +371,7 @@ pub(crate) async fn compute_embeddings_async<T, U, F>(
     embedding_dim: usize,
     max_concurrent: usize,
     max_retries: usize,
-) -> Result<Arc<dyn arrow_array::Array>, LLMError>
+) -> Result<DocumentEmbeddings, LLMError>
 where
     T: Serialize + Send + Sync + std::fmt::Debug,
     U: EmbeddingApiResponse + for<'de> Deserialize<'de> + std::fmt::Debug + Send,
@@ -387,9 +414,10 @@ where
             log::debug!("{embedding_provider} embedding batch {}/{num_batches}: inputs={}, nonempty={}",
                 i + 1, batch.len(), cur_texts.len());
 
-            // (embeddings_for_batch, fail_count, failed_texts, masked_count). A `None` embedding
-            // marks a text that could not be embedded.
-            type BatchResult = (Vec<Option<Vec<f32>>>, usize, Vec<String>, usize);
+            // (embeddings_for_batch, fail_count, failed_texts, masked_count, input_tokens). A
+            // `None` embedding marks a text that could not be embedded, and `None` tokens a
+            // successful request that did not report usage.
+            type BatchResult = (Vec<Option<Vec<f32>>>, usize, Vec<String>, usize, Option<u32>);
 
             if cur_texts.is_empty() {
                 log::debug!("{embedding_provider} embedding batch {}: skipping API call, {} empty inputs replaced with zero vectors", i + 1, batch.len());
@@ -398,21 +426,25 @@ where
                 if wait_after_request_s > 0 && i < num_batches - 1 {
                     tokio::time::sleep(Duration::from_secs(wait_after_request_s)).await;
                 }
-                return Ok::<BatchResult, LLMError>((embeddings, 0, vec![], mask.len()));
+                return Ok::<BatchResult, LLMError>((embeddings, 0, vec![], mask.len(), Some(0)));
             }
 
             let headers = embedding_request_headers(&api_key)?;
 
             let start_time = Instant::now();
             let request = make_request(cur_texts);
-            let outcome: Result<Vec<Vec<f32>>, String> =
+            let outcome: Result<(Vec<Vec<f32>>, Option<u32>), String> =
                 match request_with_backoff(&api_client, &api_url, &headers, &request, max_retries).await {
                     Ok(response) => {
                         let body = response.text().await?;
                         match serde_json::from_str::<U>(&body) {
-                            Ok(api_response) if api_response.is_success() => api_response
-                                .get_embeddings()
-                                .ok_or_else(|| String::from("No embeddings in response.")),
+                            Ok(api_response) if api_response.is_success() => {
+                                let input_tokens = api_response.get_input_tokens();
+                                api_response
+                                    .get_embeddings()
+                                    .map(|embeddings| (embeddings, input_tokens))
+                                    .ok_or_else(|| String::from("No embeddings in response."))
+                            }
                             Ok(api_response) => Err(api_response
                                 .get_error_message()
                                 .unwrap_or_else(|| String::from("No error found."))),
@@ -430,7 +462,7 @@ where
             );
 
             let result: BatchResult = match outcome {
-                Ok(emb) => {
+                Ok((emb, input_tokens)) => {
                     let expected = mask.iter().filter(|&&is_real| is_real).count();
                     let missing = expected.saturating_sub(emb.len());
                     log::debug!("{embedding_provider} embedding batch {}: expected_vectors={expected}, returned_vectors={}, empty_inputs={}, missing_vectors={missing}",
@@ -446,7 +478,7 @@ where
                             batch_embs.push(Some(vec![0.0_f32; embedding_dim]));
                         }
                     }
-                    (batch_embs, missing, vec![], masked_count)
+                    (batch_embs, missing, vec![], masked_count, input_tokens)
                 }
                 Err(error_msg) => {
                     log::error!("{embedding_provider} embedding batch {} failed: {}", i + 1, crate::logging::preview(&error_msg));
@@ -463,7 +495,8 @@ where
                         .map(|&is_real| (!is_real).then(|| vec![0.0_f32; embedding_dim]))
                         .collect();
                     let fail_count = fail_texts.len();
-                    (embs, fail_count, fail_texts, batch.len() - fail_count)
+                    // A failed request is not billed.
+                    (embs, fail_count, fail_texts, batch.len() - fail_count, Some(0))
                 }
             };
 
@@ -486,8 +519,12 @@ where
     let mut fail_count = 0;
     let mut total_masked = 0;
     let mut failed_texts: Vec<String> = Vec::new();
+    let mut input_tokens = Some(0_u32);
 
-    for (batch_embs, batch_fail_count, batch_failed_texts, batch_masked) in results {
+    for (batch_embs, batch_fail_count, batch_failed_texts, batch_masked, batch_tokens) in results {
+        input_tokens = input_tokens
+            .zip(batch_tokens)
+            .map(|(total, batch)| total.saturating_add(batch));
         all_embeddings.extend(batch_embs);
         fail_count += batch_fail_count;
         total_masked += batch_masked;
@@ -531,8 +568,10 @@ where
         }
     }
 
-    let list_array = builder.finish();
-    Ok(Arc::new(list_array) as Arc<dyn arrow_array::Array>)
+    Ok(DocumentEmbeddings {
+        embeddings: Arc::new(builder.finish()),
+        input_tokens,
+    })
 }
 
 /// Public-facing embedding request struct for batch embedding providers. Each

@@ -10,7 +10,6 @@ use arrow_array::types::Float32Type;
 use arrow_array::{Array, StringArray};
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
-use lancedb::embeddings::EmbeddingFunction;
 use schemars::{JsonSchema, schema_for};
 use serde::Deserialize;
 use serde_json::json;
@@ -24,6 +23,7 @@ use zqa_rag::llm::errors::LLMError;
 use zqa_rag::llm::factory::LLMClient;
 use zqa_rag::llm::tools::Tool;
 use zqa_rag::logging::preview;
+use zqa_rag::pricing::BilledUsage;
 use zqa_rag::reranking::common::{RerankProviderConfig, get_reranking_provider_with_config};
 
 use crate::common::UserDocument;
@@ -294,27 +294,6 @@ applicable. However, you MUST return the text verbatim.
     )
 }
 
-/// Get embeddings for a list of texts using the specified embedding provider.
-fn get_embeddings(
-    texts: &[&str],
-    embedding_provider: &dyn EmbeddingFunction,
-) -> Result<Vec<f32>, DocumentError> {
-    let embeddings = embedding_provider.compute_source_embeddings(Arc::new(StringArray::from(
-        texts.iter().map(|s| &**s).collect::<Vec<_>>(),
-    )))?;
-    let embeddings = embeddings.as_ref().as_fixed_size_list();
-    if embeddings.null_count() > 0 {
-        return Err(DocumentError::DocumentProcessingFailed(format!(
-            "{} of {} texts could not be embedded",
-            embeddings.null_count(),
-            texts.len()
-        )));
-    }
-    let embeddings: &[f32] = embeddings.values().as_primitive::<Float32Type>().values();
-
-    Ok(embeddings.to_vec())
-}
-
 /// Call a sub-agent LLM to refine retrieved chunks to be relevant to `query`.
 ///
 /// # Arguments
@@ -369,8 +348,8 @@ async fn call_subagent(
 /// * `embedding_config` - Configuration for an embedding provider
 /// * `reranker_config` - Configuration for an reranker provider
 /// * `cost_tx` - The channel that priced usage is sent on: after embedding the chunks, after
-///   embedding the query, and after reranking if it runs. The query is priced from the tokens the provider reports, like
-///   Zotero library search; chunks and reranking are estimated from byte counts (see
+///   embedding the query, and after reranking if it runs. Each is priced from the usage the
+///   provider reports, or estimated from byte counts if it reports none (see
 ///   [`estimate_tokens`]).
 ///
 /// # Returns
@@ -408,13 +387,29 @@ async fn embedding_retrieval(
         .collect();
 
     let provider = get_embedding_provider_with_config(embedding_config)?;
-    let chunk_embeddings = get_embeddings(&chunk_text_refs, provider.as_ref())?;
+    let embedded = provider
+        .embed_documents(Arc::new(StringArray::from(chunk_text_refs)))
+        .await?;
 
-    let embedded_chars = chunk_texts.iter().map(String::len).sum::<usize>();
+    let chunk_embeddings = embedded.embeddings.as_fixed_size_list();
+    if chunk_embeddings.null_count() > 0 {
+        return Err(DocumentError::DocumentProcessingFailed(format!(
+            "{} of {} texts could not be embedded",
+            chunk_embeddings.null_count(),
+            chunk_texts.len()
+        )));
+    }
+    let chunk_embeddings: &[f32] = chunk_embeddings
+        .values()
+        .as_primitive::<Float32Type>()
+        .values();
+
     let usage = get_model_usage(
         embedding_config.provider_name(),
         embedding_config.model_name(),
-        estimate_tokens(embedded_chars),
+        BilledUsage::InputTokens(embedded.input_tokens.unwrap_or_else(|| {
+            estimate_tokens(chunk_texts.iter().map(String::len).sum::<usize>())
+        })),
     )
     .await;
     let _ = cost_tx.send(usage);
@@ -426,9 +421,11 @@ async fn embedding_retrieval(
     let usage = get_model_usage(
         embedding_config.provider_name(),
         embedding_config.model_name(),
-        query_embedding
-            .input_tokens
-            .unwrap_or_else(|| estimate_tokens(query.len())),
+        BilledUsage::InputTokens(
+            query_embedding
+                .input_tokens
+                .unwrap_or_else(|| estimate_tokens(query.len())),
+        ),
     )
     .await;
     let _ = cost_tx.send(usage);
@@ -493,18 +490,23 @@ async fn embedding_retrieval(
     };
 
     let reranker = get_reranking_provider_with_config(reranker_config)?;
-    let reranked_idx: Vec<usize> = reranker.rerank(&kept_chunks, query).await?;
+    let rerank_result = reranker.rerank(&kept_chunks, query).await?;
 
-    let reranked_chars = kept_chunks.iter().map(|s| s.len()).sum::<usize>() + query.len();
+    let rerank_usage = rerank_result.usage.unwrap_or_else(|| {
+        BilledUsage::InputTokens(estimate_tokens(
+            kept_chunks.iter().map(|s| s.len()).sum::<usize>() + query.len(),
+        ))
+    });
     let usage = get_model_usage(
         reranker_config.provider_name(),
         reranker_config.model_name(),
-        estimate_tokens(reranked_chars),
+        rerank_usage,
     )
     .await;
     let _ = cost_tx.send(usage);
 
-    let reranked_chunks: Vec<String> = reranked_idx
+    let reranked_chunks: Vec<String> = rerank_result
+        .indices
         .into_iter()
         .map(|i| kept_chunks[i].to_string())
         .collect();

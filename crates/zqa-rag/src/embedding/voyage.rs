@@ -16,8 +16,8 @@ use crate::capabilities::{BatchAPIProvider, BatchJobState, EmbeddingProvider};
 use crate::constants::{DEFAULT_VOYAGE_EMBEDDING_DIM, DEFAULT_VOYAGE_EMBEDDING_MODEL};
 use crate::embedding::common::{
     BatchEmbeddingError, BatchEmbeddingRequest, BatchEmbeddingResult, BatchEmbeddingResults,
-    BatchSubmission, Embed, EmbeddingApiResponse, QueryEmbedding, compute_embeddings_async,
-    embed_query_async,
+    BatchSubmission, DocumentEmbeddings, Embed, EmbeddingApiResponse, QueryEmbedding,
+    compute_embeddings_async, embed_query_async,
 };
 use crate::http_client::{HttpClient, ReqwestClient};
 use crate::llm::errors::LLMError;
@@ -44,7 +44,7 @@ where
         }
     }
 
-    /// Internal method to compute embeddings that works with LLMError
+    /// Embed `source` as `input_type`, with the usage Voyage AI reported.
     ///
     /// # Errors
     ///
@@ -57,11 +57,11 @@ where
     /// * `LLMError::GenericLLMError` - If other HTTP errors occur or Arrow array creation fails
     ///
     /// * `input_type` - The Voyage AI `input_type` specialization ("query" or "document").
-    pub(crate) fn compute_embeddings_internal(
+    pub(crate) async fn embed_texts(
         &self,
         source: Arc<dyn arrow_array::Array>,
         input_type: &'static str,
-    ) -> Result<Arc<dyn arrow_array::Array>, LLMError> {
+    ) -> Result<DocumentEmbeddings, LLMError> {
         // Wait for two seconds after each batch to avoid RPM and TPM throttling. At the base
         // tier, Voyage AI has a 3M TPM and a 2K RPM. However, although the context of their
         // models is 32k, we can't just sent 3M / 32k ~= 93 requests at a time and then wait a
@@ -75,32 +75,43 @@ where
         let config = &self.config;
         let output_dimension = config.embedding_dims as u32;
 
+        compute_embeddings_async::<VoyageAIRequest, VoyageAIResponse, _>(
+            source,
+            VOYAGE_EMBEDDING_URL,
+            &config.api_key,
+            self.client.clone(),
+            |texts| VoyageAIRequest {
+                input: texts,
+                model: config.embedding_model.clone(),
+                input_type: Some(input_type.into()),
+                truncation: true,
+                output_dimension, // Matryoshka embeddings
+                output_dtype: "float".to_string(),
+            },
+            EmbeddingProvider::VoyageAI.as_str().to_string(),
+            BATCH_SIZE,
+            WAIT_AFTER_REQUEST_S,
+            config.embedding_dims,
+            config.max_concurrent_requests,
+            config.max_retries,
+        )
+        .await
+    }
+
+    /// Embed `source` synchronously, for LanceDB's [`EmbeddingFunction`].
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::embed_texts`].
+    pub(crate) fn compute_embeddings_internal(
+        &self,
+        source: Arc<dyn arrow_array::Array>,
+        input_type: &'static str,
+    ) -> Result<Arc<dyn arrow_array::Array>, LLMError> {
         tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(compute_embeddings_async::<
-                VoyageAIRequest,
-                VoyageAIResponse,
-                _,
-            >(
-                source,
-                VOYAGE_EMBEDDING_URL,
-                &config.api_key,
-                self.client.clone(),
-                |texts| VoyageAIRequest {
-                    input: texts,
-                    model: config.embedding_model.clone(),
-                    input_type: Some(input_type.into()),
-                    truncation: true,
-                    output_dimension, // Matryoshka embeddings
-                    output_dtype: "float".to_string(),
-                },
-                EmbeddingProvider::VoyageAI.as_str().to_string(),
-                BATCH_SIZE,
-                WAIT_AFTER_REQUEST_S,
-                config.embedding_dims,
-                config.max_concurrent_requests,
-                config.max_retries,
-            ))
+            tokio::runtime::Handle::current().block_on(self.embed_texts(source, input_type))
         })
+        .map(|embeddings| embeddings.embeddings)
     }
 }
 
@@ -132,6 +143,13 @@ where
             )
             .await
         })
+    }
+
+    fn embed_documents(
+        &self,
+        texts: Arc<dyn arrow_array::Array>,
+    ) -> Pin<Box<dyn Future<Output = Result<DocumentEmbeddings, LLMError>> + Send + '_>> {
+        Box::pin(self.embed_texts(texts, "document"))
     }
 }
 

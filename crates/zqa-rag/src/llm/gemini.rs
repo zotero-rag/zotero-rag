@@ -735,7 +735,7 @@ mod tests {
 
         test_ok!(embeddings);
 
-        let embeddings = embeddings.unwrap();
+        let embeddings = embeddings.unwrap().embeddings;
         let vector = arrow_array::cast::as_fixed_size_list_array(&embeddings);
 
         test_eq!(vector.len(), 6);

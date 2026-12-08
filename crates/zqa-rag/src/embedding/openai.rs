@@ -12,7 +12,9 @@ use lancedb::arrow::arrow_schema::{DataType, Field};
 use serde::{Deserialize, Serialize};
 
 use crate::clients::openai::OpenAIClient;
-use crate::embedding::common::{Embed, EmbeddingApiResponse, QueryEmbedding, embed_query_async};
+use crate::embedding::common::{
+    DocumentEmbeddings, Embed, EmbeddingApiResponse, QueryEmbedding, embed_query_async,
+};
 use crate::http_client::HttpClient;
 use crate::llm::errors::LLMError;
 use crate::requests::request_with_backoff;
@@ -50,6 +52,7 @@ where
                 &self.config,
             ))
         })
+        .map(|embeddings| embeddings.embeddings)
     }
 }
 
@@ -78,6 +81,17 @@ where
             )
             .await
         })
+    }
+
+    fn embed_documents(
+        &self,
+        texts: Arc<dyn arrow_array::Array>,
+    ) -> Pin<Box<dyn Future<Output = Result<DocumentEmbeddings, LLMError>> + Send + '_>> {
+        Box::pin(compute_openai_embeddings_async(
+            &self.client,
+            texts,
+            &self.config,
+        ))
     }
 }
 
@@ -164,7 +178,10 @@ impl EmbeddingApiResponse for OpenAIEmbeddingResponse {
 ///
 /// # Returns
 ///
-/// If successful, a `Vec<Vec<f32>>` containing the embeddings in the same order as input.
+/// If successful, a tuple containing:
+///
+/// * The embeddings, in the same order as the input.
+/// * The input tokens OpenAI reported for the request.
 async fn get_openai_embeddings(
     client: &impl HttpClient,
     texts: Vec<String>,
@@ -172,7 +189,7 @@ async fn get_openai_embeddings(
     model: String,
     dims: usize,
     max_retries: usize,
-) -> Result<Vec<Vec<f32>>, LLMError> {
+) -> Result<(Vec<Vec<f32>>, u32), LLMError> {
     let request_body = OpenAIEmbeddingRequest {
         model,
         input: texts,
@@ -205,7 +222,10 @@ async fn get_openai_embeddings(
     let mut data = response.data;
     data.sort_by_key(|d| d.index);
 
-    Ok(data.into_iter().map(|d| d.embedding).collect())
+    Ok((
+        data.into_iter().map(|d| d.embedding).collect(),
+        response.usage.prompt_tokens,
+    ))
 }
 
 /// Shared embedding computation logic for OpenAI embeddings
@@ -223,7 +243,7 @@ pub(crate) async fn compute_openai_embeddings_async(
     client: &impl HttpClient,
     source: Arc<dyn arrow_array::Array>,
     config: &crate::config::OpenAIConfig,
-) -> Result<Arc<dyn arrow_array::Array>, LLMError> {
+) -> Result<DocumentEmbeddings, LLMError> {
     let source_array = arrow_array::cast::as_string_array(&source);
     let texts: Vec<String> = source_array
         .iter()
@@ -235,10 +255,12 @@ pub(crate) async fn compute_openai_embeddings_async(
     // Create a stream of futures
     // Batch size of 100 to respect API limits and efficiency
     let batch_size = 100;
-    let futures = texts.chunks(batch_size).map(|chunk| {
+    // Owned batches keep the stream `Send` when the caller boxes this future.
+    let batches: Vec<Vec<String>> = texts.chunks(batch_size).map(<[_]>::to_vec).collect();
+    let futures = batches.into_iter().map(|chunk| {
         get_openai_embeddings(
             client,
-            chunk.to_vec(),
+            chunk,
             config.api_key.clone(),
             config.embedding_model.clone(),
             dims,
@@ -254,11 +276,11 @@ pub(crate) async fn compute_openai_embeddings_async(
 
     // Process results and construct Arrow array
     let mut embeddings: Vec<Vec<f32>> = Vec::with_capacity(texts.len());
+    let mut input_tokens = 0_u32;
     for result in results {
-        match result {
-            Ok(batch_embeddings) => embeddings.extend(batch_embeddings),
-            Err(e) => return Err(e),
-        }
+        let (batch_embeddings, batch_tokens) = result?;
+        embeddings.extend(batch_embeddings);
+        input_tokens = input_tokens.saturating_add(batch_tokens);
     }
 
     // The requested `dimensions` matches the configured dims, so the schema width is exact.
@@ -275,5 +297,8 @@ pub(crate) async fn compute_openai_embeddings_async(
     )
     .map_err(|e| LLMError::GenericLLMError(format!("Failed to create FixedSizeListArray: {e}")))?;
 
-    Ok(Arc::new(list_array) as Arc<dyn arrow_array::Array>)
+    Ok(DocumentEmbeddings {
+        embeddings: Arc::new(list_array),
+        input_tokens: Some(input_tokens),
+    })
 }

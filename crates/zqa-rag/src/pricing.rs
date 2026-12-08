@@ -120,13 +120,26 @@ pub struct PricingTier {
 /// Pricing values sourced from official provider pages; see
 /// <https://github.com/BerriAI/litellm/blob/main/model_prices_and_context_window.json>
 /// for a regularly updated cross-provider reference.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Default, Clone, PartialEq)]
 pub struct ModelPricing {
     /// Rates for requests that are in none of the [`Self::tiers`].
     pub rates: TokenRates,
     /// Prompt-size tiers, in increasing order of [`PricingTier::above_input_tokens`]. Empty for
     /// models with flat pricing.
     pub tiers: Vec<PricingTier>,
+    /// Cost per search unit, in USD, for rerankers billed per search (LiteLLM's
+    /// `input_cost_per_query`). `0.0` for other models.
+    pub cost_per_search_unit: f64,
+}
+
+/// The units an embedding or reranking request was billed in.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum BilledUsage {
+    /// Input tokens.
+    InputTokens(u32),
+    /// Search units, for rerankers billed per search rather than per token, such as Cohere's
+    /// Rerank 3.5 and 4.
+    SearchUnits(u32),
 }
 
 impl ModelPricing {
@@ -163,6 +176,26 @@ impl ModelPricing {
         .map(|(n, c)| f64::from(n) * c)
         .iter()
         .sum()
+    }
+
+    /// Estimate the USD cost of one embedding or reranking request.
+    ///
+    /// # Arguments
+    ///
+    /// * `usage` - The units the request was billed in.
+    ///
+    /// # Returns
+    ///
+    /// Estimated cost in USD.
+    #[must_use]
+    pub fn estimate_billed_cost(&self, usage: BilledUsage) -> f64 {
+        match usage {
+            BilledUsage::InputTokens(input_tokens) => self.estimate_cost(ModelUsage {
+                input_tokens,
+                ..Default::default()
+            }),
+            BilledUsage::SearchUnits(units) => f64::from(units) * self.cost_per_search_unit,
+        }
     }
 }
 
@@ -320,10 +353,7 @@ pub async fn get_model_pricing(
     }
 
     if provider == "ollama" {
-        return Some(ModelPricing {
-            rates: TokenRates::default(),
-            tiers: Vec::new(),
-        });
+        return Some(ModelPricing::default());
     }
 
     let json = PRICING_CACHE
@@ -395,7 +425,11 @@ pub async fn get_model_pricing(
         });
     }
 
-    Some(ModelPricing { rates, tiers })
+    Some(ModelPricing {
+        rates,
+        tiers,
+        cost_per_search_unit: rate("input_cost_per_query", 0.0),
+    })
 }
 
 /// Look up how many units of `currency` one U.S. dollar buys, so that USD costs from
@@ -500,6 +534,7 @@ mod tests {
                 cache_write_cost_per_token: 0.000_000_3,
             },
             tiers: Vec::new(),
+            cost_per_search_unit: 0.0,
         };
         let cost = pricing.estimate_cost(usage);
         let expected = 0.0105;
@@ -518,6 +553,7 @@ mod tests {
                 cache_write_cost_per_token: 0.000_000_3,
             },
             tiers: Vec::new(),
+            cost_per_search_unit: 0.0,
         };
 
         assert!(pricing.estimate_cost(ModelUsage::default()) < f64::EPSILON);
@@ -533,6 +569,7 @@ mod tests {
                 cache_write_cost_per_token: 0.000_000_3,
             },
             tiers: Vec::new(),
+            cost_per_search_unit: 0.0,
         };
         let usage = ModelUsage {
             input_tokens: 0,
@@ -558,6 +595,7 @@ mod tests {
                 cache_write_cost_per_token: 0.000_000_3,
             },
             tiers: Vec::new(),
+            cost_per_search_unit: 0.0,
         };
         let usage = ModelUsage {
             input_tokens: 2000,
@@ -583,6 +621,7 @@ mod tests {
                 cache_write_cost_per_token: 0.000_000_3,
             },
             tiers: Vec::new(),
+            cost_per_search_unit: 0.0,
         };
         let usage = ModelUsage {
             input_tokens: 2000,
@@ -676,6 +715,11 @@ mod tests {
         "voyage/voyage-4-large": {
             "input_cost_per_token": 0.00000012,
             "output_cost_per_token": 0.0
+        },
+        "rerank-v4.0-pro": {
+            "input_cost_per_query": 0.0025,
+            "input_cost_per_token": 0.0,
+            "output_cost_per_token": 0.0
         }
     }"#;
 
@@ -762,6 +806,26 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn test_get_pricing_reranker_per_search_unit() {
+        let (_f, opts) = make_cache(SAMPLE_JSON);
+        let p = get_model_pricing("cohere", "rerank-v4.0-pro", Some(opts))
+            .await
+            .unwrap();
+
+        assert!((p.cost_per_search_unit - 0.0025).abs() < 1e-15);
+        assert!((p.estimate_billed_cost(BilledUsage::SearchUnits(2)) - 0.005).abs() < 1e-15);
+        assert!(p.estimate_billed_cost(BilledUsage::InputTokens(1000)).abs() < f64::EPSILON);
+
+        // Models billed per token have no per-search rate.
+        let (_f, opts) = make_cache(SAMPLE_JSON);
+        let p = get_model_pricing("voyageai", "voyage-4-large", Some(opts))
+            .await
+            .unwrap();
+        assert!(p.cost_per_search_unit.abs() < f64::EPSILON);
+        assert!((p.estimate_billed_cost(BilledUsage::InputTokens(1000)) - 0.000_12).abs() < 1e-15);
     }
 
     #[tokio::test]
