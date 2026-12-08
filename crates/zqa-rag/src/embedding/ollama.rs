@@ -77,11 +77,11 @@ impl<T: HttpClient + Debug + Default + Clone> OllamaClient<T> {
     ///
     /// # Errors
     ///
-    /// * `LLMError::TimeoutError` - If the HTTP request times out
-    /// * `LLMError::HttpStatusError` - If the API returns other unsuccessful HTTP status codes
-    /// * `LLMError::NetworkError` - If a network connectivity error occurs
-    /// * `LLMError::DeserializationError` - If the API response cannot be parsed
-    /// * `LLMError::GenericLLMError` - If other HTTP errors occur or Arrow array creation fails
+    /// * [`LLMError::TimeoutError`] - If the HTTP request times out
+    /// * [`LLMError::HttpStatusError`] - If the API returns other unsuccessful HTTP status codes
+    /// * [`LLMError::NetworkError`] - If a network connectivity error occurs
+    /// * [`LLMError::DeserializationError`] - If the API response cannot be parsed
+    /// * [`LLMError::GenericLLMError`] - If other HTTP errors occur or Arrow array creation fails
     pub async fn embed_texts(
         &self,
         source: Arc<dyn arrow_array::Array>,
@@ -115,7 +115,13 @@ impl<T: HttpClient + Debug + Default + Clone> OllamaClient<T> {
     ///
     /// # Errors
     ///
-    /// See [`Self::embed_texts`].
+    /// The same as [`Self::embed_texts`]:
+    ///
+    /// * [`LLMError::TimeoutError`] - If the HTTP request times out
+    /// * [`LLMError::HttpStatusError`] - If the API returns other unsuccessful HTTP status codes
+    /// * [`LLMError::NetworkError`] - If a network connectivity error occurs
+    /// * [`LLMError::DeserializationError`] - If the API response cannot be parsed
+    /// * [`LLMError::GenericLLMError`] - If other HTTP errors occur or Arrow array creation fails
     pub fn compute_embeddings_internal(
         &self,
         source: Arc<dyn arrow_array::Array>,
