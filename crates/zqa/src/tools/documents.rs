@@ -24,6 +24,7 @@ use zqa_rag::llm::errors::LLMError;
 use zqa_rag::llm::factory::LLMClient;
 use zqa_rag::llm::tools::Tool;
 use zqa_rag::logging::preview;
+use zqa_rag::pricing::BilledUsage;
 use zqa_rag::reranking::common::{RerankProviderConfig, get_reranking_provider_with_config};
 
 use crate::common::UserDocument;
@@ -369,9 +370,9 @@ async fn call_subagent(
 /// * `embedding_config` - Configuration for an embedding provider
 /// * `reranker_config` - Configuration for an reranker provider
 /// * `cost_tx` - The channel that priced usage is sent on: after embedding the chunks, after
-///   embedding the query, and after reranking if it runs. The query is priced from the tokens the provider reports, like
-///   Zotero library search; chunks and reranking are estimated from byte counts (see
-///   [`estimate_tokens`]).
+///   embedding the query, and after reranking if it runs. The query and reranking are priced
+///   from the usage the providers report, like Zotero library search; chunks are estimated from
+///   byte counts (see [`estimate_tokens`]).
 ///
 /// # Returns
 ///
@@ -414,7 +415,7 @@ async fn embedding_retrieval(
     let usage = get_model_usage(
         embedding_config.provider_name(),
         embedding_config.model_name(),
-        estimate_tokens(embedded_chars),
+        BilledUsage::InputTokens(estimate_tokens(embedded_chars)),
     )
     .await;
     let _ = cost_tx.send(usage);
@@ -426,9 +427,11 @@ async fn embedding_retrieval(
     let usage = get_model_usage(
         embedding_config.provider_name(),
         embedding_config.model_name(),
-        query_embedding
-            .input_tokens
-            .unwrap_or_else(|| estimate_tokens(query.len())),
+        BilledUsage::InputTokens(
+            query_embedding
+                .input_tokens
+                .unwrap_or_else(|| estimate_tokens(query.len())),
+        ),
     )
     .await;
     let _ = cost_tx.send(usage);
@@ -493,18 +496,23 @@ async fn embedding_retrieval(
     };
 
     let reranker = get_reranking_provider_with_config(reranker_config)?;
-    let reranked_idx: Vec<usize> = reranker.rerank(&kept_chunks, query).await?;
+    let rerank_result = reranker.rerank(&kept_chunks, query).await?;
 
-    let reranked_chars = kept_chunks.iter().map(|s| s.len()).sum::<usize>() + query.len();
+    let rerank_usage = rerank_result.usage.unwrap_or_else(|| {
+        BilledUsage::InputTokens(estimate_tokens(
+            kept_chunks.iter().map(|s| s.len()).sum::<usize>() + query.len(),
+        ))
+    });
     let usage = get_model_usage(
         reranker_config.provider_name(),
         reranker_config.model_name(),
-        estimate_tokens(reranked_chars),
+        rerank_usage,
     )
     .await;
     let _ = cost_tx.send(usage);
 
-    let reranked_chunks: Vec<String> = reranked_idx
+    let reranked_chunks: Vec<String> = rerank_result
+        .indices
         .into_iter()
         .map(|i| kept_chunks[i].to_string())
         .collect();

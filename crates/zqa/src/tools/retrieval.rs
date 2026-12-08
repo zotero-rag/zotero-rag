@@ -9,6 +9,7 @@ use serde_json::json;
 use tokio::sync::mpsc::UnboundedSender;
 use zqa_rag::embedding::common::EmbeddingProviderConfig;
 use zqa_rag::llm::tools::Tool;
+use zqa_rag::pricing::BilledUsage;
 use zqa_rag::reranking::common::RerankProviderConfig;
 
 use crate::state::{UsageMetadata, get_model_usage};
@@ -120,16 +121,16 @@ where
             let mut usage = get_model_usage(
                 self.embedding_config.provider_name(),
                 self.embedding_config.model_name(),
-                stats.embedding_tokens,
+                BilledUsage::InputTokens(stats.embedding_tokens),
             )
             .await;
             if let Some(reranker) = &reranker_config
-                && stats.rerank_tokens > 0
+                && let Some(rerank_usage) = stats.rerank_usage
             {
                 usage += get_model_usage(
                     reranker.provider_name(),
                     reranker.model_name(),
-                    stats.rerank_tokens,
+                    rerank_usage,
                 )
                 .await;
             }
@@ -188,8 +189,78 @@ mod tests {
     };
     use zqa_rag::embedding::common::EmbeddingProviderConfig;
 
+    use async_trait::async_trait;
+    use zqa_rag::pricing::{PricingCacheOptions, get_model_pricing};
+
     use super::*;
     use crate::LanceZoteroStore;
+    use crate::cli::errors::CLIError;
+    use crate::store::common::VectorSearchStats;
+    use crate::utils::library::{ZoteroItem, ZoteroItemMetadata};
+
+    /// A store whose searches find nothing but report fixed usage, to test search pricing offline.
+    struct ReportedUsageStore;
+
+    #[async_trait]
+    impl ZoteroStore for ReportedUsageStore {
+        type StoreError = CLIError;
+        type Metadata = ();
+
+        async fn vector_search(
+            &self,
+            _query: String,
+            _limit: usize,
+            _reranker_config: Option<&RerankProviderConfig>,
+        ) -> Result<(Vec<ZoteroItem>, VectorSearchStats), CLIError> {
+            Ok((
+                Vec::new(),
+                VectorSearchStats {
+                    embedding_tokens: 7,
+                    rerank_usage: Some(BilledUsage::SearchUnits(1)),
+                },
+            ))
+        }
+
+        async fn exists(&self) -> bool {
+            unreachable!("search pricing does not check the store")
+        }
+
+        async fn get_metadata(&self) -> Result<(), CLIError> {
+            unreachable!("search pricing does not read metadata")
+        }
+
+        async fn existing_item_metadata(&self) -> Result<Vec<ZoteroItemMetadata>, CLIError> {
+            unreachable!("search pricing does not read metadata")
+        }
+
+        async fn library_keys(&self) -> Result<Vec<String>, CLIError> {
+            unreachable!("search pricing does not read keys")
+        }
+
+        async fn upsert_items(&self, _items: Vec<ZoteroItem>) -> Result<(), CLIError> {
+            unreachable!("search pricing does not write")
+        }
+
+        async fn vector_search_raw(
+            &self,
+            _query: &str,
+            _limit: usize,
+        ) -> Result<(Vec<ZoteroItem>, Option<u32>), CLIError> {
+            unreachable!("the retrieval tool calls `vector_search`")
+        }
+
+        async fn get_items_by_keys(&self, _keys: &[String]) -> Result<Vec<ZoteroItem>, CLIError> {
+            unreachable!("search pricing does not read items")
+        }
+
+        async fn delete_by_library_keys(&self, _keys: &[String]) -> Result<(), CLIError> {
+            unreachable!("search pricing does not write")
+        }
+
+        async fn dedup_by_title(&self) -> Result<usize, CLIError> {
+            unreachable!("search pricing does not write")
+        }
+    }
 
     fn make_tool() -> RetrievalTool<LanceZoteroStore> {
         let config = zqa_rag::config::VoyageAIConfig {
@@ -262,5 +333,96 @@ mod tests {
             err.contains("Invalid arguments"),
             "Unexpected error message: {err}"
         );
+    }
+
+    #[tokio::test]
+    async fn test_search_is_priced_from_reported_usage() {
+        let state_dir = tempfile::tempdir().unwrap();
+        let cache_path = state_dir.path().join("pricing_cache.json");
+        std::fs::write(
+            &cache_path,
+            json!({
+                "voyage/voyage-3.5": {"input_cost_per_token": 6e-8, "output_cost_per_token": 0.0},
+                "rerank-v4.0-pro": {
+                    "input_cost_per_query": 0.0025,
+                    "input_cost_per_token": 0.0,
+                    "output_cost_per_token": 0.0
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        temp_env::async_with_vars([("ZQA_STATE_DIR", Some(state_dir.path()))], async {
+            let embedding_config =
+                EmbeddingProviderConfig::VoyageAI(zqa_rag::config::VoyageAIConfig {
+                    api_key: String::new(),
+                    embedding_model: "voyage-3.5".into(),
+                    embedding_dims: DEFAULT_VOYAGE_EMBEDDING_DIM as usize,
+                    reranker: DEFAULT_VOYAGE_RERANK_MODEL.into(),
+                    max_concurrent_requests: zqa_rag::constants::DEFAULT_MAX_CONCURRENT_REQUESTS,
+                    max_retries: zqa_rag::constants::DEFAULT_MAX_RETRIES,
+                });
+            let reranker_config = RerankProviderConfig::Cohere(zqa_rag::config::CohereConfig {
+                api_key: String::new(),
+                embedding_model: String::new(),
+                embedding_dims: 0,
+                reranker: "rerank-v4.0-pro".into(),
+                max_concurrent_requests: zqa_rag::constants::DEFAULT_MAX_CONCURRENT_REQUESTS,
+                max_retries: zqa_rag::constants::DEFAULT_MAX_RETRIES,
+            });
+            let (cost_tx, mut cost_rx) = tokio::sync::mpsc::unbounded_channel();
+            let tool = RetrievalTool::new(
+                Arc::new(ReportedUsageStore),
+                embedding_config,
+                Some(reranker_config),
+                Some(state_dir.path().to_path_buf()),
+                cost_tx,
+            );
+
+            // The query is 40 bytes, so the byte estimate (10 tokens) differs from the 7 reported.
+            // The author lookup after pricing fails without a Zotero library, which is fine here.
+            let _ = tool.call(json!({"query": "a".repeat(40)})).await;
+            let usage = cost_rx.try_recv().unwrap();
+
+            // The pricing catalog is loaded once per process, so price against whichever copy
+            // this process loaded rather than the file above.
+            let cache_opts = PricingCacheOptions {
+                cache_path: cache_path.clone(),
+                ttl: None,
+            };
+            let embedding_pricing = get_model_pricing("voyageai", "voyage-3.5", Some(cache_opts))
+                .await
+                .unwrap();
+
+            let cache_opts = PricingCacheOptions {
+                cache_path: cache_path.clone(),
+                ttl: None,
+            };
+            let rerank_pricing = get_model_pricing("cohere", "rerank-v4.0-pro", Some(cache_opts))
+                .await
+                .unwrap();
+
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let to_microdollars = |usd: f64| (usd * 1_000_000.0).round() as u64;
+            let embedding_cost = to_microdollars(
+                embedding_pricing.estimate_billed_cost(BilledUsage::InputTokens(7)),
+            );
+            let rerank_cost =
+                to_microdollars(rerank_pricing.estimate_billed_cost(BilledUsage::SearchUnits(1)));
+
+            assert!(rerank_cost > 0);
+            assert_ne!(
+                embedding_cost,
+                to_microdollars(
+                    embedding_pricing.estimate_billed_cost(BilledUsage::InputTokens(10))
+                )
+            );
+            assert_eq!(usage.estimated_cost, embedding_cost + rerank_cost);
+
+            // Embedding and reranking tokens are priced but not added to the displayed counts.
+            assert_eq!(usage.input_tokens, 0);
+        })
+        .await;
     }
 }

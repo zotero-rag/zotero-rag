@@ -9,6 +9,7 @@ use futures::TryStreamExt;
 use lancedb::DistanceType;
 use lancedb::query::{ExecutableQuery, QueryBase, Select};
 use zqa_rag::embedding::common::EmbeddingProviderConfig;
+use zqa_rag::pricing::BilledUsage;
 use zqa_rag::reranking::common::{RerankProviderConfig, get_reranking_provider_with_config};
 use zqa_rag::vector::backends::backend::VectorBackend;
 use zqa_rag::vector::backends::lance::{
@@ -187,7 +188,7 @@ impl ZoteroStore for LanceZoteroStore {
                 Vec::new(),
                 VectorSearchStats {
                     embedding_tokens,
-                    rerank_tokens: 0,
+                    rerank_usage: None,
                 },
             ));
         }
@@ -198,7 +199,7 @@ impl ZoteroStore for LanceZoteroStore {
                 filtered_items,
                 VectorSearchStats {
                     embedding_tokens,
-                    rerank_tokens: 0,
+                    rerank_usage: None,
                 },
             ));
         };
@@ -215,11 +216,15 @@ impl ZoteroStore for LanceZoteroStore {
             .map(|f| f.text.as_str())
             .collect::<Vec<_>>();
 
-        let rerank_tokens =
-            estimate_tokens(item_strings.iter().map(|s| s.len()).sum::<usize>() + query.len());
-        let indices = rerank_provider.rerank(&item_strings, &query).await?;
+        let rerank_result = rerank_provider.rerank(&item_strings, &query).await?;
+        let rerank_usage = rerank_result.usage.unwrap_or_else(|| {
+            BilledUsage::InputTokens(estimate_tokens(
+                item_strings.iter().map(|s| s.len()).sum::<usize>() + query.len(),
+            ))
+        });
 
-        let reranked_items: Vec<ZoteroItem> = indices
+        let reranked_items: Vec<ZoteroItem> = rerank_result
+            .indices
             .into_iter()
             .filter_map(|idx| filtered_items.get(idx).cloned())
             .collect();
@@ -232,7 +237,7 @@ impl ZoteroStore for LanceZoteroStore {
             reranked_items,
             VectorSearchStats {
                 embedding_tokens,
-                rerank_tokens,
+                rerank_usage: Some(rerank_usage),
             },
         ))
     }

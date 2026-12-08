@@ -1,15 +1,16 @@
 use async_trait::async_trait;
+use zqa_rag::pricing::BilledUsage;
 use zqa_rag::reranking::common::RerankProviderConfig;
 
 use crate::utils::library::{ZoteroItem, ZoteroItemMetadata};
 
-/// Token statistics from a vector search call, used for cost estimation.
+/// Usage statistics from a vector search call, used for cost estimation. Each is reported by the
+/// provider, or estimated from the text's length if the provider does not report usage.
 pub struct VectorSearchStats {
-    /// Input tokens for embedding the query: reported by the embedding provider, or estimated
-    /// from the query's length if the provider does not report usage
+    /// Input tokens for embedding the query
     pub(crate) embedding_tokens: u32,
-    /// Estimated input tokens of the documents and query sent to the reranker
-    pub(crate) rerank_tokens: u32,
+    /// The usage of reranking the results, or `None` if no reranking ran
+    pub(crate) rerank_usage: Option<BilledUsage>,
 }
 
 /// An application-level trait for Zotero store implementations.

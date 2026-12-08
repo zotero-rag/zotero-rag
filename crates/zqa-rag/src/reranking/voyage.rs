@@ -7,7 +7,8 @@ use serde::{Deserialize, Serialize};
 use crate::embedding::voyage::VoyageAIClient;
 use crate::http_client::HttpClient;
 use crate::llm::errors::LLMError;
-use crate::reranking::common::Rerank;
+use crate::pricing::BilledUsage;
+use crate::reranking::common::{Rerank, Reranked};
 
 #[derive(Serialize, Debug)]
 struct VoyageAIRerankRequest<'a> {
@@ -24,6 +25,12 @@ struct VoyageAIRerankedDoc {
 #[derive(Deserialize)]
 struct VoyageAIRerankSuccess {
     data: Vec<VoyageAIRerankedDoc>,
+    usage: VoyageAIRerankUsage,
+}
+
+#[derive(Deserialize)]
+struct VoyageAIRerankUsage {
+    total_tokens: u32,
 }
 
 #[derive(Deserialize)]
@@ -43,7 +50,7 @@ impl<T: HttpClient> Rerank for VoyageAIClient<T> {
         &'a self,
         items: &'a [&str],
         query: &'a str,
-    ) -> Pin<Box<dyn Future<Output = Result<Vec<usize>, LLMError>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<Reranked, LLMError>> + Send + 'a>> {
         Box::pin(async move {
             const RERANK_API_URL: &str = "https://api.voyageai.com/v1/rerank";
 
@@ -84,15 +91,10 @@ impl<T: HttpClient> Rerank for VoyageAIClient<T> {
                 })?;
 
             match voyage_response {
-                VoyageAIRerankResponse::Success(success) => {
-                    let res = success
-                        .data
-                        .iter()
-                        .map(|result| result.index)
-                        .collect::<Vec<_>>();
-
-                    Ok(res)
-                }
+                VoyageAIRerankResponse::Success(success) => Ok(Reranked {
+                    indices: success.data.iter().map(|result| result.index).collect(),
+                    usage: Some(BilledUsage::InputTokens(success.usage.total_tokens)),
+                }),
                 VoyageAIRerankResponse::Error(err) => Err(LLMError::HttpStatusError(err.detail)),
             }
         })
@@ -108,6 +110,7 @@ mod tests {
     use crate::config::VoyageAIConfig;
     use crate::http_client::{ReqwestClient, SequentialMockHttpClient};
     use crate::llm::errors::LLMError;
+    use crate::pricing::BilledUsage;
     use crate::reranking::common::Rerank;
 
     #[tokio::test]
@@ -137,6 +140,29 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn test_rerank_reads_usage() {
+        let client = VoyageAIClient {
+            client: SequentialMockHttpClient::from_bodies([serde_json::json!({
+                "data": [{"index": 1}, {"index": 0}],
+                "usage": {"total_tokens": 12}
+            })
+            .to_string()]),
+            config: VoyageAIConfig {
+                api_key: "test-key".into(),
+                embedding_model: String::new(),
+                embedding_dims: 0,
+                reranker: "test-reranker".into(),
+                max_concurrent_requests: crate::constants::DEFAULT_MAX_CONCURRENT_REQUESTS,
+                max_retries: crate::constants::DEFAULT_MAX_RETRIES,
+            },
+        };
+
+        let reranked = client.rerank(&["a", "b"], "a query").await.unwrap();
+        test_eq!(reranked.indices, vec![1, 0]);
+        test_eq!(reranked.usage, Some(BilledUsage::InputTokens(12)));
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn test_rerank() {
         dotenv().ok();
@@ -151,6 +177,10 @@ mod tests {
         test_ok!(reranked);
 
         let reranked = reranked.unwrap();
-        test_eq!(reranked.len(), array.len());
+        test_eq!(reranked.indices.len(), array.len());
+        assert!(matches!(
+            reranked.usage,
+            Some(BilledUsage::InputTokens(tokens)) if tokens > 0
+        ));
     }
 }
