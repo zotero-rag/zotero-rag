@@ -9,7 +9,7 @@ use lancedb::embeddings::EmbeddingFunction;
 use serde::{Deserialize, Serialize};
 
 use crate::clients::gemini::GeminiClient;
-use crate::embedding::common::{Embed, QueryEmbedding};
+use crate::embedding::common::{DocumentEmbeddings, Embed, QueryEmbedding};
 use crate::http_client::HttpClient;
 use crate::llm::errors::LLMError;
 use crate::requests::request_with_backoff;
@@ -35,6 +35,7 @@ where
         tokio::task::block_in_place(|| {
             tokio::runtime::Handle::current().block_on(self.compute_embeddings_async(source))
         })
+        .map(|embeddings| embeddings.embeddings)
     }
 
     /// Compute embeddings asynchronously using the Gemini API.
@@ -45,11 +46,12 @@ where
     ///
     /// # Returns
     ///
-    /// If successful, an Arrow array containing the embeddings for each source text.
+    /// If successful, the embeddings for each source text, and the prompt tokens Gemini reported
+    /// for them, or `None` if any response left its usage out.
     pub(crate) async fn compute_embeddings_async(
         &self,
         source: Arc<dyn arrow_array::Array>,
-    ) -> Result<Arc<dyn arrow_array::Array>, LLMError> {
+    ) -> Result<DocumentEmbeddings, LLMError> {
         let source_array = arrow_array::cast::as_string_array(&source);
         let texts: Vec<String> = source_array
             .iter()
@@ -58,7 +60,7 @@ where
         let config = &self.config;
         let embedding_dim = config.embedding_dims;
 
-        let embeddings: Vec<Vec<f32>> = if texts.is_empty() {
+        let embeddings: Vec<QueryEmbedding> = if texts.is_empty() {
             Vec::new()
         } else {
             let model = format!("models/{}", config.embedding_model);
@@ -86,14 +88,18 @@ where
                 .collect::<Vec<_>>()
                 .await;
 
-            results
-                .into_iter()
-                .map(|result| result.map(|embedding| embedding.embedding))
-                .collect::<Result<_, _>>()?
+            results.into_iter().collect::<Result<_, _>>()?
         };
 
+        let input_tokens = embeddings.iter().try_fold(0_u32, |total, embedding| {
+            Some(total.saturating_add(embedding.input_tokens?))
+        });
+
         // Convert to Arrow FixedSizeListArray
-        let flattened: Vec<f32> = embeddings.iter().flatten().copied().collect();
+        let flattened: Vec<f32> = embeddings
+            .iter()
+            .flat_map(|embedding| embedding.embedding.iter().copied())
+            .collect();
         let values = arrow_array::Float32Array::from(flattened);
 
         let list_array = arrow_array::FixedSizeListArray::try_new(
@@ -108,7 +114,10 @@ where
             ))
         })?;
 
-        Ok(Arc::new(list_array) as Arc<dyn arrow_array::Array>)
+        Ok(DocumentEmbeddings {
+            embeddings: Arc::new(list_array),
+            input_tokens,
+        })
     }
 }
 
@@ -137,6 +146,13 @@ impl<T: HttpClient + std::fmt::Debug> Embed for GeminiClient<T> {
             )
             .await
         })
+    }
+
+    fn embed_documents(
+        &self,
+        texts: Arc<dyn arrow_array::Array>,
+    ) -> Pin<Box<dyn Future<Output = Result<DocumentEmbeddings, LLMError>> + Send + '_>> {
+        Box::pin(self.compute_embeddings_async(texts))
     }
 }
 
@@ -331,6 +347,8 @@ impl<T: HttpClient + std::fmt::Debug> EmbeddingFunction for GeminiClient<T> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use serde_json::json;
     use zqa_macros::test_eq;
 
@@ -369,5 +387,45 @@ mod tests {
 
         let unreported = client.embed_query("a query").await.unwrap();
         test_eq!(unreported.input_tokens, None);
+    }
+
+    #[tokio::test]
+    async fn test_embed_documents_sums_usage_metadata() {
+        let config = GeminiConfig {
+            api_key: "test-key".into(),
+            model: String::new(),
+            embedding_model: "gemini-embedding-2".into(),
+            embedding_dims: 4,
+            reasoning_effort: None,
+            max_retries: 0,
+            max_concurrent_requests: 1,
+        };
+        let response = |tokens: Option<u32>| {
+            let mut body = json!({"embedding": {"values": [0.5, 0.5, 0.5, 0.5]}});
+            if let Some(tokens) = tokens {
+                body["usageMetadata"] = json!({"promptTokenCount": tokens});
+            }
+            body.to_string()
+        };
+        let client = GeminiClient {
+            client: SequentialMockHttpClient::from_bodies([
+                response(Some(3)),
+                response(Some(4)),
+                response(Some(3)),
+                response(None),
+            ]),
+            config,
+        };
+        let texts = || -> Arc<dyn arrow_array::Array> {
+            Arc::new(arrow_array::StringArray::from(vec!["a", "b"]))
+        };
+
+        let reported = client.embed_documents(texts()).await.unwrap();
+        test_eq!(reported.embeddings.len(), 2);
+        test_eq!(reported.input_tokens, Some(7));
+
+        // One response without usage makes the total unknown, so callers fall back to an estimate.
+        let partly_reported = client.embed_documents(texts()).await.unwrap();
+        test_eq!(partly_reported.input_tokens, None);
     }
 }

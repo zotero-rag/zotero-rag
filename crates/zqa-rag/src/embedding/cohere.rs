@@ -9,7 +9,9 @@ use arrow_schema::{DataType, Field};
 use lancedb::embeddings::EmbeddingFunction;
 use serde::{Deserialize, Serialize};
 
-use super::common::{Embed, EmbeddingApiResponse, QueryEmbedding, embed_query_async};
+use super::common::{
+    DocumentEmbeddings, Embed, EmbeddingApiResponse, QueryEmbedding, embed_query_async,
+};
 use crate::capabilities::EmbeddingProvider;
 use crate::embedding::common::compute_embeddings_async;
 use crate::http_client::{HttpClient, ReqwestClient};
@@ -70,11 +72,18 @@ impl<T: HttpClient + Clone> CohereClient<T> {
         }
     }
 
-    fn compute_embeddings_internal(
+    /// Embed `source` as `input_type` ("search_document" or "search_query"), with the usage
+    /// Cohere reported.
+    ///
+    /// # Errors
+    ///
+    /// * `LLMError::GenericLLMError` - If a fixed-width model is configured with other dimensions
+    /// * Any error from [`compute_embeddings_async`]
+    async fn embed_texts(
         &self,
         source: Arc<dyn arrow_array::Array>,
         input_type: &'static str,
-    ) -> Result<Arc<dyn arrow_array::Array>, LLMError> {
+    ) -> Result<DocumentEmbeddings, LLMError> {
         // For a non-trial API key, Cohere's RPM is 2000 and the Embed model has a 128k context
         // window. It does not appear that there is a TPM limit. In theory, we could therefore send
         // 2000 requests spread over 1 minute (so 30 requests/second), each with one input.
@@ -85,32 +94,43 @@ impl<T: HttpClient + Clone> CohereClient<T> {
         let model = config.embedding_model.as_str();
         let output_dimension = self.output_dimension()?;
 
+        compute_embeddings_async::<CohereEmbedRequest, CohereAIResponse, _>(
+            source,
+            COHERE_EMBEDDING_URL,
+            &config.api_key,
+            self.client.clone(),
+            |texts| CohereEmbedRequest {
+                texts,
+                model: model.to_string(),
+                input_type: input_type.into(),
+                output_dimension,
+                // Requesting float vectors explicitly for newer APIs; ignored by older
+                embedding_types: Some(vec!["float".into()]),
+            },
+            EmbeddingProvider::Cohere.as_str().to_string(),
+            BATCH_SIZE,
+            WAIT_AFTER_REQUEST_S,
+            config.embedding_dims,
+            config.max_concurrent_requests,
+            config.max_retries,
+        )
+        .await
+    }
+
+    /// Embed `source` synchronously, for LanceDB's [`EmbeddingFunction`].
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::embed_texts`].
+    fn compute_embeddings_internal(
+        &self,
+        source: Arc<dyn arrow_array::Array>,
+        input_type: &'static str,
+    ) -> Result<Arc<dyn arrow_array::Array>, LLMError> {
         tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(compute_embeddings_async::<
-                CohereEmbedRequest,
-                CohereAIResponse,
-                _,
-            >(
-                source,
-                COHERE_EMBEDDING_URL,
-                &config.api_key,
-                self.client.clone(),
-                |texts| CohereEmbedRequest {
-                    texts,
-                    model: model.to_string(),
-                    input_type: input_type.into(),
-                    output_dimension,
-                    // Requesting float vectors explicitly for newer APIs; ignored by older
-                    embedding_types: Some(vec!["float".into()]),
-                },
-                EmbeddingProvider::Cohere.as_str().to_string(),
-                BATCH_SIZE,
-                WAIT_AFTER_REQUEST_S,
-                config.embedding_dims,
-                config.max_concurrent_requests,
-                config.max_retries,
-            ))
+            tokio::runtime::Handle::current().block_on(self.embed_texts(source, input_type))
         })
+        .map(|embeddings| embeddings.embeddings)
     }
 }
 
@@ -137,6 +157,13 @@ impl<T: HttpClient + Clone + std::fmt::Debug> Embed for CohereClient<T> {
             )
             .await
         })
+    }
+
+    fn embed_documents(
+        &self,
+        texts: Arc<dyn arrow_array::Array>,
+    ) -> Pin<Box<dyn Future<Output = Result<DocumentEmbeddings, LLMError>> + Send + '_>> {
+        Box::pin(self.embed_texts(texts, "search_document"))
     }
 }
 
@@ -356,6 +383,36 @@ mod tests {
         let result = client.compute_embeddings_internal(input, "search_document");
         assert!(matches!(result, Err(LLMError::CredentialError(_))));
         test_eq!(http_client.requests().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_embed_documents_reads_billed_units() {
+        let config = CohereConfig {
+            api_key: "test-key".into(),
+            embedding_model: "embed-v4.0".into(),
+            embedding_dims: 4,
+            reranker: String::new(),
+            max_concurrent_requests: crate::constants::DEFAULT_MAX_CONCURRENT_REQUESTS,
+            max_retries: crate::constants::DEFAULT_MAX_RETRIES,
+        };
+        let embeddings = json!({"float": [vec![0.5; 4], vec![0.5; 4]]});
+        let client = CohereClient {
+            client: RecordingSequentialMockHttpClient::new([
+                json!({"embeddings": embeddings, "meta": {"billed_units": {"input_tokens": 5}}}),
+                json!({"embeddings": embeddings}),
+            ]),
+            config,
+        };
+        let texts = || -> Arc<dyn arrow_array::Array> {
+            Arc::new(arrow_array::StringArray::from(vec!["a", "b"]))
+        };
+
+        let reported = client.embed_documents(texts()).await.unwrap();
+        test_eq!(reported.embeddings.len(), 2);
+        test_eq!(reported.input_tokens, Some(5));
+
+        let unreported = client.embed_documents(texts()).await.unwrap();
+        test_eq!(unreported.input_tokens, None);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]

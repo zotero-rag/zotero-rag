@@ -10,7 +10,8 @@ use serde::{Deserialize, Serialize};
 use crate::capabilities::EmbeddingProvider;
 use crate::clients::ollama::OllamaClient;
 use crate::embedding::common::{
-    Embed, EmbeddingApiResponse, QueryEmbedding, compute_embeddings_async, embed_query_async,
+    DocumentEmbeddings, Embed, EmbeddingApiResponse, QueryEmbedding, compute_embeddings_async,
+    embed_query_async,
 };
 use crate::http_client::HttpClient;
 use crate::llm::errors::LLMError;
@@ -72,7 +73,7 @@ impl EmbeddingApiResponse for OllamaEmbeddingResponse {
 }
 
 impl<T: HttpClient + Debug + Default + Clone> OllamaClient<T> {
-    /// Internal method to compute embeddings
+    /// Embed `source`, with the usage Ollama reported.
     ///
     /// # Errors
     ///
@@ -81,38 +82,48 @@ impl<T: HttpClient + Debug + Default + Clone> OllamaClient<T> {
     /// * `LLMError::NetworkError` - If a network connectivity error occurs
     /// * `LLMError::DeserializationError` - If the API response cannot be parsed
     /// * `LLMError::GenericLLMError` - If other HTTP errors occur or Arrow array creation fails
-    pub fn compute_embeddings_internal(
+    pub async fn embed_texts(
         &self,
         source: Arc<dyn arrow_array::Array>,
-    ) -> Result<Arc<dyn arrow_array::Array>, LLMError> {
+    ) -> Result<DocumentEmbeddings, LLMError> {
         const BATCH_SIZE: usize = 32;
         const WAIT_AFTER_REQUEST_S: u64 = 0;
 
         let config = &self.config;
         let url = format!("{}/api/embed", config.base_url.trim_end_matches('/'));
 
+        compute_embeddings_async::<OllamaEmbeddingRequest, OllamaEmbeddingResponse, _>(
+            source,
+            &url,
+            "",
+            self.client.clone(),
+            |input| OllamaEmbeddingRequest {
+                model: config.embedding_model.clone(),
+                input,
+            },
+            EmbeddingProvider::Ollama.as_str().to_string(),
+            BATCH_SIZE,
+            WAIT_AFTER_REQUEST_S,
+            config.embedding_dims,
+            config.max_concurrent_requests,
+            config.max_retries,
+        )
+        .await
+    }
+
+    /// Embed `source` synchronously, for LanceDB's [`EmbeddingFunction`].
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::embed_texts`].
+    pub fn compute_embeddings_internal(
+        &self,
+        source: Arc<dyn arrow_array::Array>,
+    ) -> Result<Arc<dyn arrow_array::Array>, LLMError> {
         tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(compute_embeddings_async::<
-                OllamaEmbeddingRequest,
-                OllamaEmbeddingResponse,
-                _,
-            >(
-                source,
-                &url,
-                "",
-                self.client.clone(),
-                |input| OllamaEmbeddingRequest {
-                    model: config.embedding_model.clone(),
-                    input,
-                },
-                EmbeddingProvider::Ollama.as_str().to_string(),
-                BATCH_SIZE,
-                WAIT_AFTER_REQUEST_S,
-                config.embedding_dims,
-                config.max_concurrent_requests,
-                config.max_retries,
-            ))
+            tokio::runtime::Handle::current().block_on(self.embed_texts(source))
         })
+        .map(|embeddings| embeddings.embeddings)
     }
 }
 
@@ -138,6 +149,13 @@ impl<T: HttpClient + Debug + Default + Clone> Embed for OllamaClient<T> {
             )
             .await
         })
+    }
+
+    fn embed_documents(
+        &self,
+        texts: Arc<dyn arrow_array::Array>,
+    ) -> Pin<Box<dyn Future<Output = Result<DocumentEmbeddings, LLMError>> + Send + '_>> {
+        Box::pin(self.embed_texts(texts))
     }
 }
 

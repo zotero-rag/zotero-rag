@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use crate::capabilities::RerankerProvider;
 use crate::llm::errors::LLMError;
+use crate::pricing::BilledUsage;
 use crate::providers::ProviderId;
 use crate::providers::registry::provider_registry;
 
@@ -19,12 +20,21 @@ pub trait Rerank: Send + Sync {
     ///
     /// # Returns
     ///
-    /// A vector of indices of the items reranked using the provider.
+    /// The indices of the items in reranked order, with the usage the provider reported.
     fn rerank<'a>(
         &'a self,
         items: &'a [&str],
         query: &'a str,
-    ) -> Pin<Box<dyn Future<Output = Result<Vec<usize>, LLMError>> + Send + 'a>>;
+    ) -> Pin<Box<dyn Future<Output = Result<Reranked, LLMError>> + Send + 'a>>;
+}
+
+/// The result of a rerank request.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Reranked {
+    /// Indices of the reranked items, most relevant first.
+    pub indices: Vec<usize>,
+    /// The usage the provider reported, or `None` if the response did not include it.
+    pub usage: Option<BilledUsage>,
 }
 
 /// Gets a reranking provider with configuration
