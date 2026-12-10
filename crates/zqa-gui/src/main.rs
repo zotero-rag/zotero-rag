@@ -342,7 +342,8 @@ impl ZqaApp {
                         UiEvent::Started => {
                             app.clear_prompts();
                             app.progress.clear();
-                            app.settings.update(cx, |pane, cx| pane.sync_from_disk(cx));
+                            app.settings
+                                .update(cx, |pane, cx| pane.reconcile_after_engine_start(cx));
                             Self::focus_input(&app.input_state, window, cx);
 
                             if app.phase == Phase::Starting {
@@ -1259,7 +1260,7 @@ impl ZqaApp {
                 })
                 .child(self.render_dock(cx))
                 .into_any_element(),
-            Pane::Settings => self.render_settings(cx),
+            Pane::Settings => self.settings.clone().into_any_element(),
         };
 
         v_flex()
@@ -1271,11 +1272,6 @@ impl ZqaApp {
             .child(self.render_header(cx))
             .child(body)
             .into_any_element()
-    }
-
-    /// Render the settings pane backed by `config.toml`.
-    fn render_settings(&self, _cx: &Context<Self>) -> AnyElement {
-        self.settings.clone().into_any_element()
     }
 
     /// Render the main pane's draggable header: engine phase on the left, theme
@@ -2110,9 +2106,16 @@ mod tests {
             config_path: std::path::PathBuf,
             cx: &mut TestAppContext,
         ) -> (Self, &mut VisualTestContext) {
-            let (harness, cx) = Self::starting_with_config_path(Some(config_path), cx);
+            let (mut harness, cx) = Self::starting_with_config_path(Some(config_path), cx);
             harness.events.unbounded_send(UiEvent::Started).unwrap();
             cx.run_until_parked();
+
+            // Startup reconciles the newly started engine with the on-disk config even if the
+            // pane's own snapshot has not changed since construction.
+            assert!(matches!(
+                harness.commands.try_recv(),
+                Ok(EngineCommand::ReloadConfig(_))
+            ));
 
             (harness, cx)
         }
@@ -2527,6 +2530,11 @@ mod tests {
             assert!(settings.is_dirty());
         });
 
+        let stale_bytes = std::fs::read(&config_path).unwrap();
+        let stale_generation = harness.app.read_with(cx, |app, cx| {
+            app.settings.read(cx).disk_generation_for_test()
+        });
+
         cx.update(|window, cx| window.click("settings-save", cx));
         cx.run_until_parked();
 
@@ -2541,6 +2549,20 @@ mod tests {
             panic!("expected ReloadConfig command after save");
         };
         test_eq!(reloaded.currency, "EUR");
+
+        // A stale background poll read captured before Save must be dropped instead of reverting
+        // the saved draft or sending the pre-save config back to the engine.
+        harness.app.update(cx, |app, cx| {
+            app.settings.update(cx, |pane, cx| {
+                pane.apply_polled_bytes_for_test(Some(stale_bytes), stale_generation, cx);
+            });
+        });
+        cx.run_until_parked();
+        harness.app.read_with(cx, |app, cx| {
+            test_eq!(app.settings.read(cx).draft().currency, "EUR");
+            assert!(!app.settings.read(cx).is_dirty());
+        });
+        assert!(harness.commands.try_recv().is_err());
 
         // Engine reload errors surface as a warning banner and clear on the next success.
         harness
@@ -2663,16 +2685,31 @@ mod tests {
             .write_to_file(&config_path)
             .unwrap();
 
-        let (mut harness, cx) = GuiHarness::with_config_path(config_path.clone(), cx);
+        let (mut harness, cx) =
+            GuiHarness::starting_with_config_path(Some(config_path.clone()), cx);
         cx.update(|window, cx| window.click("sb-settings", cx));
         cx.run_until_parked();
 
-        // Stage a local edit, then modify config.toml externally.
+        // Stage a local edit while starting; when the engine starts, it reconciles with disk
+        // without clobbering the dirty draft.
         harness.app.update(cx, |app, cx| {
             app.settings.update(cx, |pane, cx| {
                 pane.set_draft_for_test(|cfg| cfg.currency = "EUR".into(), cx);
             });
         });
+        harness.events.unbounded_send(UiEvent::Started).unwrap();
+        cx.run_until_parked();
+
+        let EngineCommand::ReloadConfig(started_cfg) = harness.commands.try_recv().unwrap() else {
+            panic!("expected startup ReloadConfig command");
+        };
+        test_eq!(started_cfg.currency, "USD");
+        harness.app.read_with(cx, |app, cx| {
+            test_eq!(app.settings.read(cx).draft().currency, "EUR");
+            assert!(app.settings.read(cx).is_dirty());
+        });
+
+        // Modify config.toml externally while the draft is dirty.
         let external = zqa::config::Config {
             currency: "AUD".into(),
             ..Default::default()

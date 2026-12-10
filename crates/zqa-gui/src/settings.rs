@@ -77,7 +77,7 @@ struct KeyedInputState {
 /// Identifying metadata and layout options for a custom settings input field.
 struct FieldMeta {
     id: &'static str,
-    aria_label: &'static str,
+    aria_label: SharedString,
     placeholder: SharedString,
     masked: bool,
     compact: bool,
@@ -94,6 +94,9 @@ pub(crate) struct SettingsPane {
     draft: Config,
     /// Raw bytes of `config.toml` from the last read or write; `None` if the file did not exist.
     last_disk_bytes: Option<Vec<u8>>,
+    /// Monotonic counter bumped whenever the pane saves, reloads, or syncs disk state synchronously,
+    /// so an older in-flight background poll read is dropped instead of reverting a newer save.
+    disk_generation: u64,
     /// Raw text for optional numeric inputs that currently fail parsing, keyed by field ID.
     invalid_numeric_inputs: HashMap<&'static str, String>,
     /// External disk change detected while the user had unsaved edits.
@@ -142,6 +145,9 @@ impl SettingsPane {
                 loop {
                     cx.background_executor().timer(SYNC_POLL_INTERVAL).await;
 
+                    let Ok(generation) = this.read_with(cx, |pane, _| pane.disk_generation) else {
+                        break;
+                    };
                     let poll_path = path.clone();
                     let read_result = cx
                         .background_executor()
@@ -149,7 +155,7 @@ impl SettingsPane {
                         .await;
 
                     let alive = this.update(cx, |pane, cx| {
-                        pane.apply_polled_bytes(read_result, cx);
+                        pane.apply_polled_bytes(read_result, Some(generation), cx);
                     });
                     if alive.is_err() {
                         break;
@@ -164,6 +170,7 @@ impl SettingsPane {
             saved_config,
             draft,
             last_disk_bytes,
+            disk_generation: 0,
             invalid_numeric_inputs: HashMap::new(),
             external_conflict: None,
             acknowledged_conflict_bytes: None,
@@ -194,6 +201,21 @@ impl SettingsPane {
         self.update_draft(mutate, cx);
     }
 
+    #[cfg(test)]
+    pub(crate) fn disk_generation_for_test(&self) -> u64 {
+        self.disk_generation
+    }
+
+    #[cfg(test)]
+    pub(crate) fn apply_polled_bytes_for_test(
+        &mut self,
+        bytes: Option<Vec<u8>>,
+        expected_generation: u64,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_polled_bytes(Ok(bytes), Some(expected_generation), cx);
+    }
+
     /// Whether any field currently has a validation error that blocks saving.
     fn has_validation_errors(&self) -> bool {
         !self.invalid_numeric_inputs.is_empty() || !is_valid_currency(&self.draft.currency)
@@ -214,20 +236,58 @@ impl SettingsPane {
     /// Clean drafts reload automatically and notify the engine. Dirty drafts keep the user's
     /// edits and surface a conflict banner until the user reloads or chooses to overwrite.
     pub(crate) fn sync_from_disk(&mut self, cx: &mut Context<Self>) {
-        let Some(path) = self.config_path.as_ref() else {
+        self.sync_from_disk_inner(cx);
+    }
+
+    /// Reconcile the newly started engine with `config.toml` without clobbering any dirty draft.
+    ///
+    /// If the engine loaded an older snapshot before `SettingsPane::new` read `config.toml`,
+    /// `sync_from_disk` alone sees unchanged pane bytes and sends nothing. Pushing the latest
+    /// valid on-disk config ensures the engine matches what the pane displays (or the latest disk
+    /// conflict snapshot if the user already has unsaved edits).
+    pub(crate) fn reconcile_after_engine_start(&mut self, cx: &mut Context<Self>) {
+        if self.config_path.is_none() {
             return;
+        }
+
+        let reloaded_engine = self.sync_from_disk_inner(cx);
+
+        if !reloaded_engine && self.disk_error.is_none() {
+            let disk_config = self
+                .external_conflict
+                .as_ref()
+                .map_or(&self.saved_config, |conflict| &conflict.config)
+                .clone();
+            self.notify_engine_reload(disk_config);
+            cx.notify();
+        }
+    }
+
+    /// Read `config.toml` synchronously and reconcile it, returning `true` if the engine was
+    /// notified of a new snapshot.
+    fn sync_from_disk_inner(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(path) = self.config_path.as_ref() else {
+            return false;
         };
 
+        self.disk_generation = self.disk_generation.wrapping_add(1);
         let raw_bytes = read_raw_bytes(path);
-        self.apply_polled_bytes(raw_bytes, cx);
+        self.apply_polled_bytes(raw_bytes, None, cx)
     }
 
     /// Reconcile bytes read from `config.toml` against the pane's last known disk snapshot.
+    ///
+    /// Returns `true` when a new snapshot was adopted and pushed to the engine.
     fn apply_polled_bytes(
         &mut self,
         read_result: Result<Option<Vec<u8>>, SharedString>,
+        expected_generation: Option<u64>,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
+        if expected_generation.is_some_and(|generation| generation != self.disk_generation) {
+            return false;
+        }
+
         let raw_bytes = match read_result {
             Ok(bytes) => bytes,
             Err(error) => {
@@ -236,7 +296,7 @@ impl SettingsPane {
                     cx.notify();
                 }
 
-                return;
+                return false;
             }
         };
 
@@ -247,7 +307,7 @@ impl SettingsPane {
                 cx.notify();
             }
 
-            return;
+            return false;
         }
 
         let snapshot = match parse_disk_snapshot(raw_bytes) {
@@ -258,7 +318,7 @@ impl SettingsPane {
                     cx.notify();
                 }
 
-                return;
+                return false;
             }
         };
 
@@ -267,6 +327,7 @@ impl SettingsPane {
         // Advance the fingerprint silently for comment-only or whitespace edits.
         if snapshot.config == self.saved_config {
             self.last_disk_bytes = snapshot.bytes;
+            self.disk_generation = self.disk_generation.wrapping_add(1);
             self.external_conflict = None;
             self.acknowledged_conflict_bytes = None;
 
@@ -274,12 +335,12 @@ impl SettingsPane {
                 cx.notify();
             }
 
-            return;
+            return false;
         }
 
         if !self.is_dirty() {
             self.apply_disk_snapshot(snapshot, Some("Reloaded from config.toml"), cx);
-            return;
+            return true;
         }
 
         if self.acknowledged_conflict_bytes.as_ref() == Some(&snapshot.bytes) {
@@ -287,7 +348,7 @@ impl SettingsPane {
                 cx.notify();
             }
 
-            return;
+            return false;
         }
 
         let changed_conflict = self.external_conflict.as_ref() != Some(&snapshot);
@@ -297,6 +358,8 @@ impl SettingsPane {
         if changed_conflict || cleared_error {
             cx.notify();
         }
+
+        false
     }
 
     /// Validate and save the current draft to `config.toml`, prompting if the file changed
@@ -469,6 +532,7 @@ impl SettingsPane {
         self.saved_config = snapshot.config.clone();
         self.draft = snapshot.config.clone();
         self.last_disk_bytes = snapshot.bytes;
+        self.disk_generation = self.disk_generation.wrapping_add(1);
         self.invalid_numeric_inputs.clear();
         self.external_conflict = None;
         self.acknowledged_conflict_bytes = None;
@@ -507,6 +571,7 @@ impl SettingsPane {
 
         self.saved_config = self.draft.clone();
         self.last_disk_bytes = written_bytes;
+        self.disk_generation = self.disk_generation.wrapping_add(1);
         self.external_conflict = None;
         self.acknowledged_conflict_bytes = None;
         self.disk_error = None;
@@ -688,7 +753,7 @@ impl SettingsPane {
                     entity,
                     FieldMeta {
                         id: "settings-currency",
-                        aria_label: "Currency",
+                        aria_label: "Currency".into(),
                         placeholder: "USD".into(),
                         masked: false,
                         compact: false,
@@ -710,7 +775,7 @@ impl SettingsPane {
                 )
             })
             .description(
-                "ISO 4217 code used to display cost estimates (falls back to USD if unsupported).",
+                "ISO 4217 code used to display cost estimates in the CLI (falls back to USD if unsupported).",
             )
             .keywords(["currency", "cost", "usd", "eur"]),
         ]);
@@ -1447,7 +1512,8 @@ impl ReasoningEffortSlot for Option<ReasoningEffort> {
 
 impl ReasoningEffortSlot for Option<String> {
     fn as_dropdown_value(&self) -> SharedString {
-        self.clone().unwrap_or_default().into()
+        self.as_deref()
+            .map_or_else(SharedString::default, SharedString::new)
     }
 
     fn set_from_dropdown(&mut self, value: &str) {
@@ -1531,7 +1597,7 @@ impl<P: Default + 'static> ProviderFields<P> {
             self.opt_string_field(
                 FieldMeta {
                     id,
-                    aria_label: self.name,
+                    aria_label: format!("{} API key", self.name).into(),
                     placeholder: placeholder.into(),
                     masked: true,
                     compact: false,
@@ -1561,7 +1627,7 @@ impl<P: Default + 'static> ProviderFields<P> {
             self.opt_string_field(
                 FieldMeta {
                     id: spec.id,
-                    aria_label: spec.title,
+                    aria_label: format!("{} {}", self.name, spec.title.to_lowercase()).into(),
                     placeholder: default.into(),
                     masked: false,
                     compact: false,
@@ -1793,7 +1859,7 @@ impl<P: Default + 'static> ProviderFields<P> {
                 &self.entity,
                 FieldMeta {
                     id: spec.id,
-                    aria_label: spec.title,
+                    aria_label: format!("{} {}", self.name, spec.title.to_lowercase()).into(),
                     placeholder: spec.placeholder,
                     masked: false,
                     compact: true,
@@ -1960,7 +2026,7 @@ fn keyed_input_field(
         let input_entity = state_entity.read(cx).input.clone();
         let mut input = Input::new(&input_entity)
             .id(id)
-            .aria_label(aria_label)
+            .aria_label(aria_label.clone())
             .disabled(options.is_disabled())
             .with_size(options.size())
             .when(masked, Input::mask_toggle);
