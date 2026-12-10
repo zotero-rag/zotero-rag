@@ -1,5 +1,8 @@
 # Update Log
 
+## 2026-12-10
+* **Update**: Absorbed 250+ commits: EngineEvent architecture and Session API, native replay and AgentEvent in zqa-rag, GUI history/settings/prompts, pricing tiers, config env handling moved to zqa, PDF math-rule and Type 3 fixes, dist profile and CI changes
+
 ## 2026-08-26
 * **Update**: Documented reasoning ContentType, OpenRouter reasoning replay, asymmetric embedding input_type, and OpenAI embedding_dims config
 * **Creation**: Added zqa-gui concept for the new GPUI desktop front-end

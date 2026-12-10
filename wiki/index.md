@@ -1,6 +1,6 @@
 ---
 okf_version: "0.1"
-source_commit: 30d16b9bac74f8d8469d233ed1f6c83bc34b0e02
+source_commit: 0bdab818108ee26c5be6e69157c3ca0f8bb8e14a
 ---
 
 # Zotero RAG QA System

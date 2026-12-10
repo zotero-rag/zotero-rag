@@ -3,7 +3,7 @@ type: Crate
 title: zqa-pdftools
 description: The academic-PDF parser that extracts structured text, detects sections, and produces retrieval chunks.
 tags: [pdf, parsing, chunking]
-timestamp: 2026-08-26T00:59:13-04:00
+timestamp: 2026-12-10T17:51:50-05:00
 ---
 
 # Purpose
@@ -30,7 +30,9 @@ arrived as a literal or hex token. Word boundaries are derived from each
 font's own space width (scaled by a fixed fraction, with a fallback default)
 rather than a global threshold, and space widths are cached per page and font.
 Literal-string escapes, octal escapes, and unmapped simple-font codes are
-preserved rather than dropped.
+preserved rather than dropped. Type 3 fonts are treated as simple fonts, and a
+`Tf` that selects a font without a `BaseFont` still replaces the current font
+instead of inheriting the previous font's encoding or math transform.
 
 For supported Computer Modern fonts, math mappings convert selected symbols to
 LaTeX; the transform table covers a broad range of CM fonts and symbols.
@@ -55,7 +57,11 @@ session-imported PDFs for [zqa-rag](/rag.md).
 # Heuristics and limits
 
 Table detection relies on text-position operators and alignment thresholds, so
-unusual tables or multi-column layouts can be misclassified. Font and CMap
+unusual tables or multi-column layouts can be misclassified. To keep prose
+that follows math rules (radicals, fraction bars), `get_table_bounds` treats a
+matched `BT`...`ET` block as a paragraph when it has at least three vertical
+`Td` moves averaging at least 4.5 characters per move; the table then ends
+before that block. Font and CMap
 coverage varies by PDF; fonts without a usable ToUnicode CMap (including
 fonts whose CMap cannot be parsed) are marked unmappable and their text is
 skipped rather than misdecoded. CMaps are capped at 8192
@@ -73,6 +79,10 @@ properties and CMaps, or show content around anchor text. Run one with:
 ```sh
 cargo test -p zqa-pdftools <test_name> -- --ignored --nocapture
 ```
+
+`extract_text` and `Chunker::chunk` log page progress, extraction summaries,
+and chunk counts at debug level. Regression fixtures for math paragraphs and
+Type 3 fonts live in `crates/zqa-pdftools/assets/`.
 
 The crate also has Criterion benchmarks for parsing throughput. See
 [development workflow](/development.md) for the standard benchmark command and
