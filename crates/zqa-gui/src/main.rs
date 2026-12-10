@@ -2690,20 +2690,38 @@ mod tests {
         cx.update(|window, cx| window.click("sb-settings", cx));
         cx.run_until_parked();
 
-        // Stage a local edit while starting; when the engine starts, it reconciles with disk
-        // without clobbering the dirty draft.
+        // Stage a local edit while starting, acknowledge an external disk change via "Keep my
+        // edits", then let the engine finish starting: startup reconciliation must send the
+        // acknowledged on-disk config (not the stale pre-change `saved_config`) while keeping the
+        // dirty draft intact.
         harness.app.update(cx, |app, cx| {
             app.settings.update(cx, |pane, cx| {
                 pane.set_draft_for_test(|cfg| cfg.currency = "EUR".into(), cx);
             });
         });
+        let kept_disk = zqa::config::Config {
+            currency: "CAD".into(),
+            ..Default::default()
+        };
+        kept_disk.write_to_file(&config_path).unwrap();
+        harness.app.update(cx, |app, cx| {
+            app.settings.update(cx, |pane, cx| pane.sync_from_disk(cx));
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("settings-conflict-banner").is_some());
+            window.click("settings-conflict-keep", cx);
+        });
+        cx.run_until_parked();
+
         harness.events.unbounded_send(UiEvent::Started).unwrap();
         cx.run_until_parked();
 
         let EngineCommand::ReloadConfig(started_cfg) = harness.commands.try_recv().unwrap() else {
             panic!("expected startup ReloadConfig command");
         };
-        test_eq!(started_cfg.currency, "USD");
+        test_eq!(started_cfg.currency, "CAD");
         harness.app.read_with(cx, |app, cx| {
             test_eq!(app.settings.read(cx).draft().currency, "EUR");
             assert!(app.settings.read(cx).is_dirty());

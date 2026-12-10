@@ -101,9 +101,10 @@ pub(crate) struct SettingsPane {
     invalid_numeric_inputs: HashMap<&'static str, String>,
     /// External disk change detected while the user had unsaved edits.
     external_conflict: Option<DiskSnapshot>,
-    /// Disk bytes the user chose to overwrite via "Keep my edits", so the same disk state does
-    /// not re-trigger the conflict banner or confirmation prompt.
-    acknowledged_conflict_bytes: Option<Option<Vec<u8>>>,
+    /// Disk snapshot the user chose to overwrite via "Keep my edits", so the same disk state does
+    /// not re-trigger the conflict banner or confirmation prompt while remaining available for
+    /// startup engine reconciliation.
+    acknowledged_conflict: Option<DiskSnapshot>,
     /// Error reading, parsing, or writing `config.toml`.
     disk_error: Option<SharedString>,
     /// Error reported by the engine when applying the updated config.
@@ -173,7 +174,7 @@ impl SettingsPane {
             disk_generation: 0,
             invalid_numeric_inputs: HashMap::new(),
             external_conflict: None,
-            acknowledged_conflict_bytes: None,
+            acknowledged_conflict: None,
             disk_error,
             engine_error: None,
             status_note: None,
@@ -235,37 +236,11 @@ impl SettingsPane {
     ///
     /// Clean drafts reload automatically and notify the engine. Dirty drafts keep the user's
     /// edits and surface a conflict banner until the user reloads or chooses to overwrite.
-    pub(crate) fn sync_from_disk(&mut self, cx: &mut Context<Self>) {
-        self.sync_from_disk_inner(cx);
-    }
-
-    /// Reconcile the newly started engine with `config.toml` without clobbering any dirty draft.
     ///
-    /// If the engine loaded an older snapshot before `SettingsPane::new` read `config.toml`,
-    /// `sync_from_disk` alone sees unchanged pane bytes and sends nothing. Pushing the latest
-    /// valid on-disk config ensures the engine matches what the pane displays (or the latest disk
-    /// conflict snapshot if the user already has unsaved edits).
-    pub(crate) fn reconcile_after_engine_start(&mut self, cx: &mut Context<Self>) {
-        if self.config_path.is_none() {
-            return;
-        }
-
-        let reloaded_engine = self.sync_from_disk_inner(cx);
-
-        if !reloaded_engine && self.disk_error.is_none() {
-            let disk_config = self
-                .external_conflict
-                .as_ref()
-                .map_or(&self.saved_config, |conflict| &conflict.config)
-                .clone();
-            self.notify_engine_reload(disk_config);
-            cx.notify();
-        }
-    }
-
-    /// Read `config.toml` synchronously and reconcile it, returning `true` if the engine was
-    /// notified of a new snapshot.
-    fn sync_from_disk_inner(&mut self, cx: &mut Context<Self>) -> bool {
+    /// # Returns
+    ///
+    /// `true` when a new disk snapshot was adopted and pushed to the engine.
+    pub(crate) fn sync_from_disk(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(path) = self.config_path.as_ref() else {
             return false;
         };
@@ -273,6 +248,31 @@ impl SettingsPane {
         self.disk_generation = self.disk_generation.wrapping_add(1);
         let raw_bytes = read_raw_bytes(path);
         self.apply_polled_bytes(raw_bytes, None, cx)
+    }
+
+    /// Reconcile the newly started engine with `config.toml` without clobbering any dirty draft.
+    ///
+    /// If the engine loaded an older snapshot before `SettingsPane::new` read `config.toml`,
+    /// `sync_from_disk` alone sees unchanged pane bytes and sends nothing. Pushing the latest
+    /// valid on-disk config ensures the engine matches what is on disk (including an active or
+    /// acknowledged conflict snapshot when the user already has unsaved edits).
+    pub(crate) fn reconcile_after_engine_start(&mut self, cx: &mut Context<Self>) {
+        if self.config_path.is_none() {
+            return;
+        }
+
+        let reloaded_engine = self.sync_from_disk(cx);
+
+        if !reloaded_engine && self.disk_error.is_none() {
+            let disk_config = self
+                .external_conflict
+                .as_ref()
+                .or(self.acknowledged_conflict.as_ref())
+                .map_or(&self.saved_config, |snapshot| &snapshot.config)
+                .clone();
+            self.notify_engine_reload(disk_config);
+            cx.notify();
+        }
     }
 
     /// Reconcile bytes read from `config.toml` against the pane's last known disk snapshot.
@@ -301,9 +301,14 @@ impl SettingsPane {
         };
 
         if raw_bytes == self.last_disk_bytes {
-            if self.disk_error.is_some() || self.external_conflict.is_some() {
+            let had_state = self.disk_error.is_some()
+                || self.external_conflict.is_some()
+                || self.acknowledged_conflict.is_some();
+
+            if had_state {
                 self.disk_error = None;
                 self.external_conflict = None;
+                self.acknowledged_conflict = None;
                 cx.notify();
             }
 
@@ -329,7 +334,7 @@ impl SettingsPane {
             self.last_disk_bytes = snapshot.bytes;
             self.disk_generation = self.disk_generation.wrapping_add(1);
             self.external_conflict = None;
-            self.acknowledged_conflict_bytes = None;
+            self.acknowledged_conflict = None;
 
             if cleared_error {
                 cx.notify();
@@ -343,7 +348,11 @@ impl SettingsPane {
             return true;
         }
 
-        if self.acknowledged_conflict_bytes.as_ref() == Some(&snapshot.bytes) {
+        if self
+            .acknowledged_conflict
+            .as_ref()
+            .is_some_and(|acknowledged| acknowledged.bytes == snapshot.bytes)
+        {
             if cleared_error {
                 cx.notify();
             }
@@ -353,7 +362,7 @@ impl SettingsPane {
 
         let changed_conflict = self.external_conflict.as_ref() != Some(&snapshot);
         self.external_conflict = Some(snapshot);
-        self.acknowledged_conflict_bytes = None;
+        self.acknowledged_conflict = None;
 
         if changed_conflict || cleared_error {
             cx.notify();
@@ -385,7 +394,10 @@ impl SettingsPane {
         };
 
         let disk_changed = disk_bytes != self.last_disk_bytes
-            && self.acknowledged_conflict_bytes.as_ref() != Some(&disk_bytes);
+            && !self
+                .acknowledged_conflict
+                .as_ref()
+                .is_some_and(|acknowledged| acknowledged.bytes == disk_bytes);
 
         if disk_changed {
             self.confirmation_open = true;
@@ -411,7 +423,9 @@ impl SettingsPane {
                     match answer {
                         Ok(1) => pane.reload_from_disk_now(cx),
                         Ok(2) => pane.write_draft_to_disk(cx),
-                        _ => pane.sync_from_disk(cx),
+                        _ => {
+                            pane.sync_from_disk(cx);
+                        }
                     }
 
                     cx.notify();
@@ -468,10 +482,13 @@ impl SettingsPane {
     fn discard_changes(&mut self, cx: &mut Context<Self>) {
         self.draft = self.saved_config.clone();
         self.invalid_numeric_inputs.clear();
-        self.acknowledged_conflict_bytes = None;
         self.status_note = None;
 
-        if let Some(conflict) = self.external_conflict.take() {
+        if let Some(conflict) = self
+            .external_conflict
+            .take()
+            .or_else(|| self.acknowledged_conflict.take())
+        {
             self.apply_disk_snapshot(conflict, Some("Reloaded from config.toml"), cx);
             return;
         }
@@ -482,7 +499,7 @@ impl SettingsPane {
     /// Keep local unsaved edits and suppress the conflict banner for the current disk snapshot.
     fn keep_local_edits(&mut self, cx: &mut Context<Self>) {
         if let Some(conflict) = self.external_conflict.take() {
-            self.acknowledged_conflict_bytes = Some(conflict.bytes);
+            self.acknowledged_conflict = Some(conflict);
             self.status_note = Some("Keeping local edits (Save to overwrite config.toml)".into());
             cx.notify();
         }
@@ -535,7 +552,7 @@ impl SettingsPane {
         self.disk_generation = self.disk_generation.wrapping_add(1);
         self.invalid_numeric_inputs.clear();
         self.external_conflict = None;
-        self.acknowledged_conflict_bytes = None;
+        self.acknowledged_conflict = None;
         self.disk_error = None;
         self.status_note = note.map(SharedString::from);
 
@@ -573,7 +590,7 @@ impl SettingsPane {
         self.last_disk_bytes = written_bytes;
         self.disk_generation = self.disk_generation.wrapping_add(1);
         self.external_conflict = None;
-        self.acknowledged_conflict_bytes = None;
+        self.acknowledged_conflict = None;
         self.disk_error = None;
         self.status_note = Some("Saved to config.toml".into());
 
@@ -1627,7 +1644,7 @@ impl<P: Default + 'static> ProviderFields<P> {
             self.opt_string_field(
                 FieldMeta {
                     id: spec.id,
-                    aria_label: format!("{} {}", self.name, spec.title.to_lowercase()).into(),
+                    aria_label: provider_aria_label(self.name, spec.title),
                     placeholder: default.into(),
                     masked: false,
                     compact: false,
@@ -1859,7 +1876,7 @@ impl<P: Default + 'static> ProviderFields<P> {
                 &self.entity,
                 FieldMeta {
                     id: spec.id,
-                    aria_label: format!("{} {}", self.name, spec.title.to_lowercase()).into(),
+                    aria_label: provider_aria_label(self.name, spec.title),
                     placeholder: spec.placeholder,
                     masked: false,
                     compact: true,
@@ -1904,6 +1921,16 @@ impl<P: Default + 'static> ProviderFields<P> {
         )
         .description(description)
         .keywords(self.keywords(&["reasoning_effort", "reasoning", "thinking"]))
+    }
+}
+
+/// Build a provider-qualified accessible label, lowercasing only the leading character of `title`
+/// so acronyms such as `"Base URL"` stay intact.
+fn provider_aria_label(provider: &str, title: &str) -> SharedString {
+    let mut chars = title.chars();
+    match chars.next() {
+        Some(first) => format!("{provider} {}{}", first.to_lowercase(), chars.as_str()).into(),
+        None => SharedString::new(provider),
     }
 }
 
