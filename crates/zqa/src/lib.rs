@@ -119,6 +119,9 @@ pub fn set_default_lancedb_uri() {
 /// # Returns
 ///
 /// The `Warning` and `Error` events to show, in role order. Empty if every key is set.
+///
+/// NOTE: For maintainers: keep these per-provider API key checks in sync with
+/// `Session::validate_provider_role` in `crates/zqa/src/session.rs` when adding a new provider.
 fn missing_api_key_events(config: &Config) -> Vec<EngineEvent> {
     let mut events = Vec::new();
 

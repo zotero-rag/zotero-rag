@@ -173,6 +173,11 @@ impl Session {
     ///   active provider lacks a required section or API key.
     pub fn reload_config(&mut self, mut config: Config) -> Result<(), CLIError> {
         config.read_env()?;
+
+        if config == self.ctx.config {
+            return Ok(());
+        }
+
         Self::validate_active_providers(&config)?;
 
         let db_uri = self.ctx.store.db_uri();
@@ -210,6 +215,9 @@ impl Session {
     }
 
     /// Verify that `provider` has a config section and, unless it is keyless, an API key.
+    ///
+    /// NOTE: For maintainers: keep this per-provider API key mapping in sync with
+    /// `missing_api_key_events` in `crates/zqa/src/lib.rs` when adding a new provider.
     fn validate_provider_role(
         config: &Config,
         role: &str,

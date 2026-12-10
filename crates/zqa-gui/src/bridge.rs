@@ -416,13 +416,20 @@ mod tests {
 
     #[test]
     fn apply_reload_reports_success_and_validation_errors() {
-        let mut session = Session::new(Config::default(), None);
+        let initial = Config {
+            model_provider: ModelProvider::Ollama,
+            embedding_provider: EmbeddingProvider::Ollama,
+            reranker_provider: None,
+            ..Default::default()
+        };
+        let mut session = Session::new(initial, None);
         let (event_tx, mut event_rx) = futures::channel::mpsc::unbounded();
 
         let valid = Config {
             model_provider: ModelProvider::Ollama,
             embedding_provider: EmbeddingProvider::Ollama,
             reranker_provider: None,
+            currency: "EUR".into(),
             ..Default::default()
         };
         apply_reload(&mut session, valid, &event_tx);
