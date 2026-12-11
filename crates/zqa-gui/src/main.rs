@@ -2883,11 +2883,13 @@ mod tests {
         cx.run_until_parked();
         assert!(dir.path().join("config.toml").exists());
 
-        // Changing the embedding model asks for confirmation before saving.
+        // Changing the embedding width asks for confirmation before saving. CI pins the Voyage
+        // model through `VOYAGE_AI_MODEL`, which overrides file edits, so the width (which has no
+        // environment override) is the field that reliably changes the vectors here.
         harness.app.update(cx, |app, cx| {
             app.settings.update(cx, |pane, cx| {
                 pane.set_draft_for_test(
-                    |cfg| cfg.voyageai.as_mut().unwrap().embedding_model = Some("voyage-4".into()),
+                    |cfg| cfg.voyageai.as_mut().unwrap().embedding_dims = Some(512),
                     cx,
                 );
             });
@@ -2902,8 +2904,8 @@ mod tests {
                 .unwrap()
                 .voyageai
                 .unwrap()
-                .embedding_model,
-            None
+                .embedding_dims,
+            Some(zqa_rag::constants::DEFAULT_VOYAGE_EMBEDDING_DIM as usize)
         );
 
         cx.update(|window, cx| window.click("settings-save", cx));
@@ -2911,10 +2913,7 @@ mod tests {
         cx.simulate_prompt_answer("Save anyway");
         cx.run_until_parked();
         let saved = zqa::config::Config::from_file(dir.path().join("config.toml")).unwrap();
-        test_eq!(
-            saved.voyageai.as_ref().unwrap().embedding_model.as_deref(),
-            Some("voyage-4")
-        );
+        test_eq!(saved.voyageai.as_ref().unwrap().embedding_dims, Some(512));
 
         // The Voyage AI page now differs from its defaults, so it offers a reset. Leaving settings
         // and coming back reopens the same page.
@@ -2940,8 +2939,8 @@ mod tests {
         harness.app.read_with(cx, |app, cx| {
             let draft = app.settings.read(cx).draft();
             test_eq!(
-                draft.voyageai.as_ref().unwrap().embedding_model.as_deref(),
-                Some(zqa_rag::constants::DEFAULT_VOYAGE_EMBEDDING_MODEL)
+                draft.voyageai.as_ref().unwrap().embedding_dims,
+                Some(zqa_rag::constants::DEFAULT_VOYAGE_EMBEDDING_DIM as usize)
             );
         });
     }
