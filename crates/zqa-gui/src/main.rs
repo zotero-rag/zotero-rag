@@ -2864,14 +2864,30 @@ mod tests {
         cx.run_until_parked();
         assert!(!dir.path().join("config.toml").exists());
 
-        // Changing the embedding model asks for confirmation before saving.
+        // Clearing the embedding model leaves the engine on the same default, so it saves without
+        // asking.
         harness.app.update(cx, |app, cx| {
             app.settings.update(cx, |pane, cx| {
                 pane.set_draft_for_test(
                     |cfg| {
                         cfg.currency = "USD".into();
-                        cfg.voyageai.as_mut().unwrap().embedding_model = Some("voyage-4".into());
+                        cfg.voyageai.as_mut().unwrap().embedding_model = None;
                     },
+                    cx,
+                );
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.click("settings-save", cx));
+        assert!(!cx.has_pending_prompt());
+        cx.run_until_parked();
+        assert!(dir.path().join("config.toml").exists());
+
+        // Changing the embedding model asks for confirmation before saving.
+        harness.app.update(cx, |app, cx| {
+            app.settings.update(cx, |pane, cx| {
+                pane.set_draft_for_test(
+                    |cfg| cfg.voyageai.as_mut().unwrap().embedding_model = Some("voyage-4".into()),
                     cx,
                 );
             });
@@ -2881,7 +2897,14 @@ mod tests {
         assert!(cx.has_pending_prompt());
         cx.simulate_prompt_answer("Cancel");
         cx.run_until_parked();
-        assert!(!dir.path().join("config.toml").exists());
+        test_eq!(
+            zqa::config::Config::from_file(dir.path().join("config.toml"))
+                .unwrap()
+                .voyageai
+                .unwrap()
+                .embedding_model,
+            None
+        );
 
         cx.update(|window, cx| window.click("settings-save", cx));
         assert!(cx.has_pending_prompt());
