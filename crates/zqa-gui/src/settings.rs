@@ -10,6 +10,7 @@
 //! automatically when the draft is clean; when the draft has unsaved changes, a conflict banner
 //! and a save-time confirmation prompt let the user reload from disk or overwrite it.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -20,15 +21,16 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::group_box::GroupBoxVariant;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::setting::{
-    NumberFieldOptions, SettingField, SettingGroup, SettingItem, SettingPage, Settings,
+    NumberFieldOptions, SelectIndex, SettingField, SettingGroup, SettingItem, SettingPage, Settings,
 };
 use gpui_kit::component::{
     ActiveTheme as _, AxisExt as _, Disableable as _, Icon, IconName, Sizable as _, h_flex, v_flex,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    Context, Entity, PromptButton, PromptLevel, Render, SharedString, Subscription,
-    TestSupportExt as _, Window, div, px,
+    AnyElement, App, Bounds, Context, Element, ElementId, Entity, GlobalElementId,
+    InspectorElementId, LayoutId, Pixels, PromptButton, PromptLevel, Render, SharedString,
+    Subscription, TestSupportExt as _, Window, div, px,
 };
 use tokio::sync::mpsc::UnboundedSender;
 use zqa::config::{
@@ -55,6 +57,14 @@ use crate::bridge::EngineCommand;
 
 /// How often the settings pane checks `config.toml` for external edits.
 pub(crate) const SYNC_POLL_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Rem size for the settings subtree. gpui-kit sizes setting labels at `0.875rem`, so this puts
+/// them at the 13px the rest of the app uses for body text.
+const SETTINGS_REM_SIZE: Pixels = px(15.);
+
+/// Description for groups holding settings that decide the vectors stored for the library.
+const EMBEDDING_GROUP_NOTE: &str = "These settings decide the vectors stored for your library. \
+     Changing them means re-embedding it, so saving a change asks for confirmation first.";
 
 /// Snapshot of `config.toml` read from disk.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -113,6 +123,9 @@ pub(crate) struct SettingsPane {
     status_note: Option<SharedString>,
     /// Prevents stacking multiple save/reload confirmation prompts.
     confirmation_open: bool,
+    /// Index of the settings page last shown. gpui-kit drops its own selection state when the pane
+    /// is hidden, so this restores the page when the pane opens again.
+    active_page: Rc<Cell<usize>>,
     /// Channel used to notify the engine when settings are saved or reloaded from disk.
     cmd_tx: UnboundedSender<EngineCommand>,
 }
@@ -179,6 +192,7 @@ impl SettingsPane {
             engine_error: None,
             status_note: None,
             confirmation_open: false,
+            active_page: Rc::new(Cell::new(0)),
             cmd_tx,
         }
     }
@@ -200,6 +214,11 @@ impl SettingsPane {
         cx: &mut Context<Self>,
     ) {
         self.update_draft(mutate, cx);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_page(&self) -> usize {
+        self.active_page.get()
     }
 
     #[cfg(test)]
@@ -371,13 +390,55 @@ impl SettingsPane {
         false
     }
 
-    /// Validate and save the current draft to `config.toml`, prompting if the file changed
-    /// externally since it was loaded.
+    /// Validate and save the current draft to `config.toml`.
+    ///
+    /// A draft that changes the embedding provider, model, or dimensions asks for confirmation
+    /// first, since the vectors already stored for the library no longer match. Saving then goes
+    /// through [`Self::save_after_embedding_check`], which may prompt again if the file changed on
+    /// disk.
     pub(crate) fn request_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.is_dirty() || self.has_validation_errors() || self.confirmation_open {
             return;
         }
 
+        if embedding_identity(&self.draft) == embedding_identity(&self.saved_config) {
+            self.save_after_embedding_check(window, cx);
+            return;
+        }
+
+        self.confirmation_open = true;
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            "Change embedding settings?",
+            Some(
+                "Your library is stored as vectors from the current embedding model. After this \
+                 change, searches fail or return poor matches until the library is re-embedded, \
+                 which means clearing the vector database and running /process again.",
+            ),
+            &[
+                PromptButton::cancel("Cancel"),
+                PromptButton::new("Save anyway"),
+            ],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            let answer = answer.await;
+            let _ = this.update_in(cx, |pane, window, cx| {
+                pane.confirmation_open = false;
+
+                if answer == Ok(1) {
+                    pane.save_after_embedding_check(window, cx);
+                }
+
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Save the current draft to `config.toml`, prompting if the file changed externally since it
+    /// was loaded. Callers have already validated the draft and confirmed any embedding change.
+    fn save_after_embedding_check(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(path) = self.config_path.clone() else {
             self.disk_error = Some("Could not determine the config.toml path.".into());
             cx.notify();
@@ -605,20 +666,11 @@ impl SettingsPane {
         cx.notify();
     }
 
-    /// Format the configured path for display, collapsing the user's home directory to `~`.
-    fn display_path(&self) -> SharedString {
-        let Some(path) = self.config_path.as_ref() else {
-            return "config.toml (in memory)".into();
-        };
-
-        zqa::config::shorten_home_path(path).into()
-    }
-
     /// Build all settings pages covering every configurable option in `config.toml`.
     fn build_pages(&self, cx: &Context<Self>) -> Vec<SettingPage> {
         let entity = cx.entity();
 
-        vec![
+        [
             Self::general_page(&entity),
             Self::anthropic_page(&entity),
             Self::openai_page(&entity),
@@ -628,18 +680,18 @@ impl SettingsPane {
             Self::voyageai_page(&entity),
             Self::cohere_page(&entity),
         ]
+        .into_iter()
+        .enumerate()
+        .map(|(page_ix, page)| page.build(page_ix, &self.active_page))
+        .collect()
     }
 
-    fn general_page(entity: &Entity<Self>) -> SettingPage {
+    fn general_page(entity: &Entity<Self>) -> PageBuilder {
         let active_providers = SettingGroup::new()
             .title("Active providers")
-            .description("Select which provider handles each stage of the pipeline.")
-            .footer(|_, _| {
-                "Changing the embedding provider, model, or dimensions changes vector outputs; \
-                 rebuild your LanceDB index if they no longer match."
-            })
-            .items([
-                SettingItem::new(
+            .description("Select which provider handles each stage of the pipeline.");
+        let active_provider_items = vec![
+            SettingItem::new(
                     "Generation provider",
                     dropdown_field(
                         entity,
@@ -663,29 +715,6 @@ impl SettingsPane {
                 .description("LLM provider used to answer questions.")
                 .keywords(["model_provider", "llm", "generation"]),
                 SettingItem::new(
-                    "Embedding provider",
-                    dropdown_field(
-                        entity,
-                        &[
-                            ("voyageai", "Voyage AI"),
-                            ("openai", "OpenAI"),
-                            ("gemini", "Gemini"),
-                            ("cohere", "Cohere"),
-                            ("ollama", "Ollama"),
-                        ],
-                        "voyageai",
-                        |cfg| cfg.embedding_provider.as_str().into(),
-                        |cfg, value| {
-                            if let Some(provider) = parse_embedding_provider(value) {
-                                cfg.embedding_provider = provider;
-                                ensure_provider_section(cfg, ProviderId::from(&provider));
-                            }
-                        },
-                    ),
-                )
-                .description("Provider used to embed library papers and queries.")
-                .keywords(["embedding_provider", "vectors", "lancedb"]),
-                SettingItem::new(
                     "Reranker provider",
                     dropdown_field(
                         entity,
@@ -708,9 +737,10 @@ impl SettingsPane {
                     "Cross-encoder provider used to rerank search hits. Choose Disabled to skip reranking.",
                 )
                 .keywords(["reranker_provider", "rerank"]),
-            ]);
+            ];
 
-        let requests_and_costs = SettingGroup::new().title("Requests & costs").items([
+        let requests_and_costs = SettingGroup::new().title("Requests & costs");
+        let requests_and_costs_items = vec![
             SettingItem::new(
                 "Max concurrent requests",
                 number_field(
@@ -795,16 +825,48 @@ impl SettingsPane {
                 "ISO 4217 code used to display cost estimates in the CLI (falls back to USD if unsupported).",
             )
             .keywords(["currency", "cost", "usd", "eur"]),
-        ]);
+        ];
 
-        SettingPage::new("General")
-            .icon(IconName::Settings2)
-            .description("Active pipeline providers, concurrency limits, and cost display.")
-            .default_open(true)
-            .groups([active_providers, requests_and_costs])
+        let advanced = SettingGroup::new()
+            .title("Advanced")
+            .description(EMBEDDING_GROUP_NOTE);
+        let advanced_items = vec![
+            SettingItem::new(
+                "Embedding provider",
+                dropdown_field(
+                    entity,
+                    &[
+                        ("voyageai", "Voyage AI"),
+                        ("openai", "OpenAI"),
+                        ("gemini", "Gemini"),
+                        ("cohere", "Cohere"),
+                        ("ollama", "Ollama"),
+                    ],
+                    "voyageai",
+                    |cfg| cfg.embedding_provider.as_str().into(),
+                    |cfg, value| {
+                        if let Some(provider) = parse_embedding_provider(value) {
+                            cfg.embedding_provider = provider;
+                            ensure_provider_section(cfg, ProviderId::from(&provider));
+                        }
+                    },
+                ),
+            )
+            .description("Provider used to embed library papers and queries.")
+            .keywords(["embedding_provider", "vectors", "embeddings"]),
+        ];
+
+        PageBuilder::new(
+            "General",
+            IconName::Settings2,
+            "Active pipeline providers, concurrency limits, and cost display.",
+        )
+        .group(active_providers, active_provider_items)
+        .group(requests_and_costs, requests_and_costs_items)
+        .group(advanced, advanced_items)
     }
 
-    fn anthropic_page(entity: &Entity<Self>) -> SettingPage {
+    fn anthropic_page(entity: &Entity<Self>) -> PageBuilder {
         let f = ProviderFields::new(
             entity,
             "Anthropic",
@@ -813,7 +875,8 @@ impl SettingsPane {
             |c| &mut c.anthropic,
         );
 
-        let models = SettingGroup::new().title("Models & authentication").items([
+        let models = SettingGroup::new().title("Models & authentication");
+        let models_items = vec![
             f.api_key(
                 "settings-anthropic-api-key",
                 &["ANTHROPIC_API_KEY"],
@@ -839,9 +902,10 @@ impl SettingsPane {
                 |c| c.max_tokens,
                 |c| &mut c.max_tokens,
             ),
-        ]);
+        ];
 
-        let reasoning = SettingGroup::new().title("Reasoning").items([
+        let reasoning = SettingGroup::new().title("Reasoning");
+        let reasoning_items = vec![
             f.reasoning_effort(
                 "Adaptive thinking effort for Claude Opus 4.6+ and Claude 5 models.",
                 |c| &c.reasoning_effort,
@@ -853,15 +917,18 @@ impl SettingsPane {
                 |c| c.reasoning_budget,
                 |c| &mut c.reasoning_budget,
             ),
-        ]);
+        ];
 
-        SettingPage::new("Anthropic")
-            .icon(IconName::Bot)
-            .description("Claude generation models, API key, and thinking settings ([anthropic]).")
-            .groups([models, reasoning])
+        PageBuilder::new(
+            "Anthropic",
+            Icon::default().data(include_bytes!("../assets/providers/anthropic.svg")),
+            "Claude generation models, API key, and thinking settings ([anthropic]).",
+        )
+        .group(models, models_items)
+        .group(reasoning, reasoning_items)
     }
 
-    fn openai_page(entity: &Entity<Self>) -> SettingPage {
+    fn openai_page(entity: &Entity<Self>) -> PageBuilder {
         let f = ProviderFields::new(
             entity,
             "OpenAI",
@@ -870,37 +937,39 @@ impl SettingsPane {
             |c| &mut c.openai,
         );
 
-        let generation = SettingGroup::new()
-            .title("Generation & authentication")
-            .items([
-                f.api_key(
-                    "settings-openai-api-key",
-                    &["OPENAI_API_KEY"],
-                    |c| &c.api_key,
-                    |c| &mut c.api_key,
-                ),
-                f.model(
-                    "settings-openai-model",
-                    &["OPENAI_MODEL"],
-                    DEFAULT_OPENAI_MODEL,
-                    |c| &c.model,
-                    |c| &mut c.model,
-                ),
-                f.model_small(
-                    "settings-openai-model-small",
-                    &["OPENAI_MODEL_SMALL"],
-                    DEFAULT_OPENAI_MODEL_SMALL,
-                    |c| &c.model_small,
-                    |c| &mut c.model_small,
-                ),
-                f.max_tokens_u32(
-                    DEFAULT_OPENAI_MAX_TOKENS,
-                    |c| c.max_tokens,
-                    |c| &mut c.max_tokens,
-                ),
-            ]);
+        let generation = SettingGroup::new().title("Generation & authentication");
+        let generation_items = vec![
+            f.api_key(
+                "settings-openai-api-key",
+                &["OPENAI_API_KEY"],
+                |c| &c.api_key,
+                |c| &mut c.api_key,
+            ),
+            f.model(
+                "settings-openai-model",
+                &["OPENAI_MODEL"],
+                DEFAULT_OPENAI_MODEL,
+                |c| &c.model,
+                |c| &mut c.model,
+            ),
+            f.model_small(
+                "settings-openai-model-small",
+                &["OPENAI_MODEL_SMALL"],
+                DEFAULT_OPENAI_MODEL_SMALL,
+                |c| &c.model_small,
+                |c| &mut c.model_small,
+            ),
+            f.max_tokens_u32(
+                DEFAULT_OPENAI_MAX_TOKENS,
+                |c| c.max_tokens,
+                |c| &mut c.max_tokens,
+            ),
+        ];
 
-        let embeddings = SettingGroup::new().title("Embeddings").items([
+        let embeddings = SettingGroup::new()
+            .title("Embeddings")
+            .description(EMBEDDING_GROUP_NOTE);
+        let embeddings_items = vec![
             f.embedding_model(
                 "settings-openai-embedding-model",
                 &["OPENAI_EMBEDDING_MODEL"],
@@ -915,23 +984,26 @@ impl SettingsPane {
                 |c| c.embedding_dims,
                 |c| &mut c.embedding_dims,
             ),
-        ]);
+        ];
 
-        let reasoning = SettingGroup::new()
-            .title("Reasoning")
-            .items([f.reasoning_effort(
-                "Reasoning effort sent to OpenAI reasoning models.",
-                |c| &c.reasoning_effort,
-                |c| &mut c.reasoning_effort,
-            )]);
+        let reasoning = SettingGroup::new().title("Reasoning");
+        let reasoning_items = vec![f.reasoning_effort(
+            "Reasoning effort sent to OpenAI reasoning models.",
+            |c| &c.reasoning_effort,
+            |c| &mut c.reasoning_effort,
+        )];
 
-        SettingPage::new("OpenAI")
-            .icon(IconName::Cpu)
-            .description("OpenAI generation, embeddings, and reasoning settings ([openai]).")
-            .groups([generation, embeddings, reasoning])
+        PageBuilder::new(
+            "OpenAI",
+            Icon::default().data(include_bytes!("../assets/providers/openai.svg")),
+            "OpenAI generation, embeddings, and reasoning settings ([openai]).",
+        )
+        .group(generation, generation_items)
+        .group(embeddings, embeddings_items)
+        .group(reasoning, reasoning_items)
     }
 
-    fn gemini_page(entity: &Entity<Self>) -> SettingPage {
+    fn gemini_page(entity: &Entity<Self>) -> PageBuilder {
         let f = ProviderFields::new(
             entity,
             "Gemini",
@@ -940,32 +1012,34 @@ impl SettingsPane {
             |c| &mut c.gemini,
         );
 
-        let generation = SettingGroup::new()
-            .title("Generation & authentication")
-            .items([
-                f.api_key(
-                    "settings-gemini-api-key",
-                    &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
-                    |c| &c.api_key,
-                    |c| &mut c.api_key,
-                ),
-                f.model(
-                    "settings-gemini-model",
-                    &["GEMINI_MODEL"],
-                    DEFAULT_GEMINI_MODEL,
-                    |c| &c.model,
-                    |c| &mut c.model,
-                ),
-                f.model_small(
-                    "settings-gemini-model-small",
-                    &["GEMINI_MODEL_SMALL"],
-                    DEFAULT_GEMINI_MODEL_SMALL,
-                    |c| &c.model_small,
-                    |c| &mut c.model_small,
-                ),
-            ]);
+        let generation = SettingGroup::new().title("Generation & authentication");
+        let generation_items = vec![
+            f.api_key(
+                "settings-gemini-api-key",
+                &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
+                |c| &c.api_key,
+                |c| &mut c.api_key,
+            ),
+            f.model(
+                "settings-gemini-model",
+                &["GEMINI_MODEL"],
+                DEFAULT_GEMINI_MODEL,
+                |c| &c.model,
+                |c| &mut c.model,
+            ),
+            f.model_small(
+                "settings-gemini-model-small",
+                &["GEMINI_MODEL_SMALL"],
+                DEFAULT_GEMINI_MODEL_SMALL,
+                |c| &c.model_small,
+                |c| &mut c.model_small,
+            ),
+        ];
 
-        let embeddings = SettingGroup::new().title("Embeddings").items([
+        let embeddings = SettingGroup::new()
+            .title("Embeddings")
+            .description(EMBEDDING_GROUP_NOTE);
+        let embeddings_items = vec![
             f.embedding_model(
                 "settings-gemini-embedding-model",
                 &["GEMINI_EMBEDDING_MODEL"],
@@ -980,23 +1054,26 @@ impl SettingsPane {
                 |c| c.embedding_dims,
                 |c| &mut c.embedding_dims,
             ),
-        ]);
+        ];
 
-        let reasoning = SettingGroup::new()
-            .title("Reasoning")
-            .items([f.reasoning_effort(
-                "Mapped to a Gemini thinking level.",
-                |c| &c.reasoning_effort,
-                |c| &mut c.reasoning_effort,
-            )]);
+        let reasoning = SettingGroup::new().title("Reasoning");
+        let reasoning_items = vec![f.reasoning_effort(
+            "Mapped to a Gemini thinking level.",
+            |c| &c.reasoning_effort,
+            |c| &mut c.reasoning_effort,
+        )];
 
-        SettingPage::new("Gemini")
-            .icon(IconName::Globe)
-            .description("Google Gemini generation, embeddings, and thinking settings ([gemini]).")
-            .groups([generation, embeddings, reasoning])
+        PageBuilder::new(
+            "Gemini",
+            Icon::default().data(include_bytes!("../assets/providers/gemini.svg")),
+            "Google Gemini generation, embeddings, and thinking settings ([gemini]).",
+        )
+        .group(generation, generation_items)
+        .group(embeddings, embeddings_items)
+        .group(reasoning, reasoning_items)
     }
 
-    fn ollama_page(entity: &Entity<Self>) -> SettingPage {
+    fn ollama_page(entity: &Entity<Self>) -> PageBuilder {
         let f = ProviderFields::new(
             entity,
             "Ollama",
@@ -1005,7 +1082,8 @@ impl SettingsPane {
             |c| &mut c.ollama,
         );
 
-        let server_and_generation = SettingGroup::new().title("Server & generation").items([
+        let server_and_generation = SettingGroup::new().title("Server & generation");
+        let server_and_generation_items = vec![
             f.opt_text(
                 TextFieldSpec {
                     id: "settings-ollama-base-url",
@@ -1039,9 +1117,12 @@ impl SettingsPane {
                 |c| c.max_tokens,
                 |c| &mut c.max_tokens,
             ),
-        ]);
+        ];
 
-        let embeddings = SettingGroup::new().title("Embeddings").items([
+        let embeddings = SettingGroup::new()
+            .title("Embeddings")
+            .description(EMBEDDING_GROUP_NOTE);
+        let embeddings_items = vec![
             f.embedding_model(
                 "settings-ollama-embedding-model",
                 &["OLLAMA_EMBEDDING_MODEL"],
@@ -1056,24 +1137,27 @@ impl SettingsPane {
                 |c| c.embedding_dims,
                 |c| &mut c.embedding_dims,
             ),
-        ]);
+        ];
 
-        let reasoning = SettingGroup::new()
-            .title("Reasoning")
-            .items([f.reasoning_budget(
-                "settings-ollama-reasoning-budget",
-                "Token budget for extended thinking. Leave blank to disable.",
-                |c| c.reasoning_budget,
-                |c| &mut c.reasoning_budget,
-            )]);
+        let reasoning = SettingGroup::new().title("Reasoning");
+        let reasoning_items = vec![f.reasoning_budget(
+            "settings-ollama-reasoning-budget",
+            "Token budget for extended thinking. Leave blank to disable.",
+            |c| c.reasoning_budget,
+            |c| &mut c.reasoning_budget,
+        )];
 
-        SettingPage::new("Ollama")
-            .icon(IconName::SquareTerminal)
-            .description("Local Ollama and LM Studio server settings ([ollama]).")
-            .groups([server_and_generation, embeddings, reasoning])
+        PageBuilder::new(
+            "Ollama",
+            Icon::default().data(include_bytes!("../assets/providers/ollama.svg")),
+            "Local Ollama and LM Studio server settings ([ollama]).",
+        )
+        .group(server_and_generation, server_and_generation_items)
+        .group(embeddings, embeddings_items)
+        .group(reasoning, reasoning_items)
     }
 
-    fn openrouter_page(entity: &Entity<Self>) -> SettingPage {
+    fn openrouter_page(entity: &Entity<Self>) -> PageBuilder {
         let f = ProviderFields::new(
             entity,
             "OpenRouter",
@@ -1082,7 +1166,8 @@ impl SettingsPane {
             |c| &mut c.openrouter,
         );
 
-        let models = SettingGroup::new().title("Models & authentication").items([
+        let models = SettingGroup::new().title("Models & authentication");
+        let models_items = vec![
             f.api_key(
                 "settings-openrouter-api-key",
                 &["OPENROUTER_API_KEY"],
@@ -1110,9 +1195,10 @@ impl SettingsPane {
                 |c| c.max_tokens,
                 |c| &mut c.max_tokens,
             ),
-        ]);
+        ];
 
-        let reasoning = SettingGroup::new().title("Reasoning").items([
+        let reasoning = SettingGroup::new().title("Reasoning");
+        let reasoning_items = vec![
             f.reasoning_effort(
                 "Reasoning effort passed to OpenRouter.",
                 |c| &c.reasoning_effort,
@@ -1124,15 +1210,18 @@ impl SettingsPane {
                 |c| c.reasoning_budget,
                 |c| &mut c.reasoning_budget,
             ),
-        ]);
+        ];
 
-        SettingPage::new("OpenRouter")
-            .icon(IconName::Network)
-            .description("OpenRouter routed models and reasoning settings ([openrouter]).")
-            .groups([models, reasoning])
+        PageBuilder::new(
+            "OpenRouter",
+            Icon::default().data(include_bytes!("../assets/providers/openrouter.svg")),
+            "OpenRouter routed models and reasoning settings ([openrouter]).",
+        )
+        .group(models, models_items)
+        .group(reasoning, reasoning_items)
     }
 
-    fn voyageai_page(entity: &Entity<Self>) -> SettingPage {
+    fn voyageai_page(entity: &Entity<Self>) -> PageBuilder {
         let f = ProviderFields::new(
             entity,
             "Voyage AI",
@@ -1141,7 +1230,10 @@ impl SettingsPane {
             |c| &mut c.voyageai,
         );
 
-        let group = SettingGroup::new().title("Embeddings & reranking").items([
+        let group = SettingGroup::new()
+            .title("Embeddings & reranking")
+            .description(EMBEDDING_GROUP_NOTE);
+        let group_items = vec![
             f.api_key(
                 "settings-voyageai-api-key",
                 &["VOYAGE_AI_API_KEY"],
@@ -1169,15 +1261,17 @@ impl SettingsPane {
                 |c| &c.reranker,
                 |c| &mut c.reranker,
             ),
-        ]);
+        ];
 
-        SettingPage::new("Voyage AI")
-            .icon(IconName::BookOpen)
-            .description("Voyage AI embedding and reranking settings ([voyageai]).")
-            .group(group)
+        PageBuilder::new(
+            "Voyage AI",
+            Icon::default().data(include_bytes!("../assets/providers/voyage.svg")),
+            "Voyage AI embedding and reranking settings ([voyageai]).",
+        )
+        .group(group, group_items)
     }
 
-    fn cohere_page(entity: &Entity<Self>) -> SettingPage {
+    fn cohere_page(entity: &Entity<Self>) -> PageBuilder {
         let f = ProviderFields::new(
             entity,
             "Cohere",
@@ -1186,7 +1280,10 @@ impl SettingsPane {
             |c| &mut c.cohere,
         );
 
-        let group = SettingGroup::new().title("Embeddings & reranking").items([
+        let group = SettingGroup::new()
+            .title("Embeddings & reranking")
+            .description(EMBEDDING_GROUP_NOTE);
+        let group_items = vec![
             f.api_key(
                 "settings-cohere-api-key",
                 &["COHERE_API_KEY"],
@@ -1214,12 +1311,14 @@ impl SettingsPane {
                 |c| &c.reranker,
                 |c| &mut c.reranker,
             ),
-        ]);
+        ];
 
-        SettingPage::new("Cohere")
-            .icon(IconName::GalleryVerticalEnd)
-            .description("Cohere embedding and reranking settings ([cohere]).")
-            .group(group)
+        PageBuilder::new(
+            "Cohere",
+            Icon::default().data(include_bytes!("../assets/providers/cohere.svg")),
+            "Cohere embedding and reranking settings ([cohere]).",
+        )
+        .group(group, group_items)
     }
 
     /// Render any active conflict, disk error, or engine reload warning banners.
@@ -1328,20 +1427,23 @@ impl SettingsPane {
         container
     }
 
-    /// Render the bottom bar with file path, sync status, and Reload / Discard / Save actions.
+    /// Render the bottom bar with the save status and Reload / Discard / Save actions.
+    ///
+    /// The status is empty while the draft matches disk with nothing new to report, so the bar
+    /// shows text only for unsaved edits, invalid fields, or the result of the last save or reload.
     fn render_footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let dirty = self.is_dirty();
         let has_errors = self.has_validation_errors();
         let can_save = dirty && !has_errors && self.config_path.is_some();
 
-        let (status_color, status_text): (_, SharedString) = if has_errors {
-            (cx.theme().danger, "Fix invalid fields before saving".into())
+        let status = if has_errors {
+            Some((cx.theme().danger, "Fix invalid fields before saving".into()))
         } else if dirty {
-            (cx.theme().warning, "Unsaved changes".into())
-        } else if let Some(note) = &self.status_note {
-            (cx.theme().success, note.clone())
+            Some((cx.theme().warning, "Unsaved changes".into()))
         } else {
-            (cx.theme().muted_foreground, "Synced with disk".into())
+            self.status_note
+                .clone()
+                .map(|note: SharedString| (cx.theme().success, note))
         };
 
         h_flex()
@@ -1357,33 +1459,15 @@ impl SettingsPane {
             .border_t_1()
             .border_color(cx.theme().border)
             .child(
-                h_flex()
+                div()
+                    .id("settings-status")
                     .flex_1()
                     .min_w_0()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .font_family(cx.theme().mono_font_family.clone())
-                            .text_color(cx.theme().muted_foreground)
-                            .truncate()
-                            .child(self.display_path()),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(cx.theme().muted_foreground)
-                            .child("|"),
-                    )
-                    .child(
-                        div()
-                            .id("settings-status")
-                            .text_size(px(11.))
-                            .text_color(status_color)
-                            .truncate()
-                            .child(status_text),
-                    ),
+                    .text_size(px(12.))
+                    .truncate()
+                    .when_some(status, |this, (color, text)| {
+                        this.text_color(color).child(text)
+                    }),
             )
             .child(
                 h_flex()
@@ -1444,15 +1528,231 @@ impl Render for SettingsPane {
             .border_color(cx.theme().border)
             .child(self.render_banners(cx))
             .child(
-                div().flex_1().min_h_0().w_full().child(
+                div().flex_1().min_h_0().w_full().child(RemScope::new(
+                    SETTINGS_REM_SIZE,
                     Settings::new("zqa-settings")
                         .with_group_variant(GroupBoxVariant::Outline)
-                        .sidebar_width(px(176.))
-                        .sidebar_size_range(px(140.)..px(230.))
+                        .sidebar_width(px(200.))
+                        .sidebar_size_range(px(160.)..px(260.))
+                        .default_selected_index(SelectIndex {
+                            page_ix: self.active_page.get(),
+                            group_ix: None,
+                        })
                         .pages(pages),
-                ),
+                )),
             )
             .child(self.render_footer(cx))
+    }
+}
+
+/// A settings page assembled before it is handed to gpui-kit.
+///
+/// gpui-kit's own "Reset all" control is a small ghost icon. This builder turns it off and renders
+/// a red "Reset to defaults" button in the page header instead, which resets the same fields. It
+/// also records which page is on screen, since gpui-kit exposes no getter for its selection.
+struct PageBuilder {
+    title: &'static str,
+    /// Sidebar icon. Provider pages use the monochrome logos in `assets/providers/`, which draw
+    /// with `currentColor` so they follow the sidebar text color in both themes.
+    icon: Icon,
+    description: &'static str,
+    groups: Vec<(SettingGroup, Vec<SettingItem>)>,
+}
+
+impl PageBuilder {
+    fn new(title: &'static str, icon: impl Into<Icon>, description: &'static str) -> Self {
+        Self {
+            title,
+            icon: icon.into(),
+            description,
+            groups: Vec::new(),
+        }
+    }
+
+    fn group(mut self, group: SettingGroup, items: Vec<SettingItem>) -> Self {
+        self.groups.push((group, items));
+        self
+    }
+
+    /// Build the gpui-kit page.
+    ///
+    /// # Arguments
+    ///
+    /// * `page_ix` - Position of this page in the settings sidebar.
+    /// * `active_page` - Updated to `page_ix` whenever this page renders, which gpui-kit does only
+    ///   for the selected page.
+    ///
+    /// # Returns
+    ///
+    /// The page, with the reset button in its title row.
+    fn build(self, page_ix: usize, active_page: &Rc<Cell<usize>>) -> SettingPage {
+        let resettable: Rc<[SettingItem]> = self
+            .groups
+            .iter()
+            .flat_map(|(_, items)| items.iter().cloned())
+            .collect();
+        let active_page = active_page.clone();
+
+        SettingPage::new(self.title)
+            .icon(self.icon)
+            .description(self.description)
+            .resettable(false)
+            .title_suffix(move |_, cx| {
+                active_page.set(page_ix);
+                let any_dirty = resettable.iter().any(|item| item_is_resettable(item, cx));
+                let items = resettable.clone();
+
+                div().ml_2().when(any_dirty, |this| {
+                    this.child(
+                        Button::new("settings-reset-page")
+                            .danger()
+                            .outline()
+                            .xsmall()
+                            .icon(IconName::Undo2)
+                            .label("Reset to defaults")
+                            .on_click(move |_, window, cx| {
+                                for item in items.iter() {
+                                    reset_item(item, window, cx);
+                                }
+                            }),
+                    )
+                })
+            })
+            .groups(
+                self.groups
+                    .into_iter()
+                    .map(|(group, items)| group.items(items)),
+            )
+    }
+}
+
+/// Whether resetting `item` would change it. gpui-kit keeps this check crate-private, so it is
+/// rebuilt here from the public field trait.
+fn item_is_resettable(item: &SettingItem, cx: &App) -> bool {
+    match item {
+        SettingItem::Item { field, .. } => field.is_resettable(cx),
+        SettingItem::Element { .. } => false,
+    }
+}
+
+/// Reset `item` to its default. Fields without a default, such as API keys, are left alone.
+fn reset_item(item: &SettingItem, window: &mut Window, cx: &mut App) {
+    if let SettingItem::Item { field, .. } = item {
+        field.reset(window, cx);
+    }
+}
+
+/// The active embedding provider, model, and output dimensions, after applying the same defaults
+/// the engine uses. Two configs that agree here produce compatible vectors.
+fn embedding_identity(config: &Config) -> (EmbeddingProvider, Option<String>, Option<usize>) {
+    let (model, dims) = match config.embedding_provider {
+        EmbeddingProvider::VoyageAI => config.voyageai.as_ref().map_or((None, None), |c| {
+            (c.embedding_model.clone(), c.embedding_dims)
+        }),
+        EmbeddingProvider::OpenAI => config.openai.as_ref().map_or((None, None), |c| {
+            (c.embedding_model.clone(), c.embedding_dims)
+        }),
+        EmbeddingProvider::Gemini => config.gemini.as_ref().map_or((None, None), |c| {
+            (c.embedding_model.clone(), c.embedding_dims)
+        }),
+        EmbeddingProvider::Cohere => config.cohere.as_ref().map_or((None, None), |c| {
+            (c.embedding_model.clone(), c.embedding_dims)
+        }),
+        EmbeddingProvider::Ollama => config.ollama.as_ref().map_or((None, None), |c| {
+            (c.embedding_model.clone(), c.embedding_dims)
+        }),
+        _ => (None, None),
+    };
+
+    (
+        config.embedding_provider,
+        model.map(|m| m.trim().to_owned()).filter(|m| !m.is_empty()),
+        dims,
+    )
+}
+
+/// Lays out and paints its child with a different rem size.
+///
+/// gpui-kit components size their text and spacing in rems, and the window's rem is the theme's
+/// 16px font size. The rest of zqa-gui uses fixed pixel sizes tuned to a smaller scale, so the
+/// settings page wraps itself in this element to match without changing the global theme. The
+/// override has to cover both layout and paint: text is measured during layout, and some
+/// components (such as the settings page list) lay out their children during prepaint.
+struct RemScope {
+    rem_size: Pixels,
+    child: AnyElement,
+}
+
+impl RemScope {
+    fn new(rem_size: Pixels, child: impl IntoElement) -> Self {
+        Self {
+            rem_size,
+            child: child.into_any_element(),
+        }
+    }
+}
+
+impl IntoElement for RemScope {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl Element for RemScope {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let layout_id = window.with_rem_size(Some(self.rem_size), |window| {
+            self.child.request_layout(window, cx)
+        });
+
+        (layout_id, ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        window.with_rem_size(Some(self.rem_size), |window| {
+            self.child.prepaint(window, cx);
+        });
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        _prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        window.with_rem_size(Some(self.rem_size), |window| {
+            self.child.paint(window, cx);
+        });
     }
 }
 
@@ -1602,10 +1902,8 @@ impl<P: Default + 'static> ProviderFields<P> {
         get: fn(&P) -> &Option<String>,
         get_mut: fn(&mut P) -> &mut Option<String>,
     ) -> SettingItem {
-        let placeholder = active_env_var(env_vars).map_or(
-            "Not set (uses env var if set)",
-            |_| "Using value from environment",
-        );
+        let placeholder = active_env_var(env_vars)
+            .map_or_else(|| "Not set".to_owned(), |var| format!("Using {var}"));
         let env_list = env_vars.join(" or ");
         let desc = append_env_hint(&format!("Leave blank to read from {env_list}."), env_vars);
 
@@ -1972,6 +2270,8 @@ fn number_field(
     let entity_get = entity.clone();
     let entity_set = entity.clone();
 
+    // gpui-kit's stepper is `w_32` (128px) in horizontal layouts, which cuts off five-digit values
+    // such as 64000 once the step buttons take their share.
     SettingField::number_input(
         options,
         move |cx| get(&entity_get.read(cx).draft),
@@ -1981,6 +2281,7 @@ fn number_field(
             });
         },
     )
+    .min_w_40()
     .default_value(default_value)
 }
 
@@ -2050,13 +2351,15 @@ fn keyed_input_field(
             }
         });
 
+        // An empty secret field shows a placeholder, such as the environment variable the key comes
+        // from; a reveal toggle there suggests a hidden value the user cannot see.
         let input_entity = state_entity.read(cx).input.clone();
         let mut input = Input::new(&input_entity)
             .id(id)
             .aria_label(aria_label.clone())
             .disabled(options.is_disabled())
             .with_size(options.size())
-            .when(masked, Input::mask_toggle);
+            .when(masked && !current.is_empty(), Input::mask_toggle);
 
         if error.is_some() {
             input = input.border_color(cx.theme().danger);
@@ -2065,8 +2368,8 @@ fn keyed_input_field(
         v_flex()
             .gap_1()
             .map(|this| match (options.layout().is_horizontal(), compact) {
-                (true, true) => this.w_32(),
-                (true, false) => this.w_56(),
+                (true, true) => this.w_40(),
+                (true, false) => this.w_64(),
                 (false, _) => this.w_full(),
             })
             .child(input)

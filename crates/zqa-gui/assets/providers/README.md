@@ -1,0 +1,1 @@
+Monochrome provider logos from [`@lobehub/icons-static-svg`](https://github.com/lobehub/lobe-icons) 1.107.0, MIT licensed. The `style`, `width`, `height`, and `<title>` attributes were removed so the settings sidebar can size and color them. The logos are trademarks of their respective owners.
