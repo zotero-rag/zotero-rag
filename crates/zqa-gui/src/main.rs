@@ -998,13 +998,6 @@ impl ZqaApp {
                         SidebarAction::Run("/new"),
                         cx,
                     ))
-                    .child(self.sidebar_item(
-                        "sb-help",
-                        Some(IconName::Info),
-                        "Help",
-                        SidebarAction::Run("/help"),
-                        cx,
-                    ))
                     .child(
                         div()
                             .px_2()
@@ -1099,10 +1092,10 @@ impl ZqaApp {
             .px_2()
             .py_1()
             .text_size(px(13.))
-            .when(selected, |this| this.bg(cx.theme().accent))
+            .when(selected, |this| this.bg(cx.theme().sidebar_accent))
             .when(enabled, |this| {
                 this.text_color(cx.theme().foreground)
-                    .hover(|style| style.bg(cx.theme().accent))
+                    .hover(|style| style.bg(cx.theme().sidebar_accent))
             })
             .when(!enabled, |this| {
                 this.text_color(cx.theme().muted_foreground).opacity(0.6)
@@ -1213,7 +1206,7 @@ impl ZqaApp {
             .px_2()
             .py_1()
             .text_color(cx.theme().foreground)
-            .hover(|style| style.bg(cx.theme().accent))
+            .hover(|style| style.bg(cx.theme().sidebar_accent))
             .child(
                 v_flex()
                     .w_full()
@@ -1241,7 +1234,7 @@ impl ZqaApp {
     }
 
     /// Render the main pane: header plus the active pane's body.
-    fn render_main(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_main(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let body = match self.pane {
             Pane::Chat => v_flex()
                 .flex_1()
@@ -1269,21 +1262,35 @@ impl ZqaApp {
             .h_full()
             // Opaque over the window vibrancy; only the sidebar is translucent.
             .bg(cx.theme().background)
-            .child(self.render_header(cx))
+            .child(self.render_header(window, cx))
             .child(body)
             .into_any_element()
     }
 
     /// Render the main pane's draggable header: engine phase on the left, theme
     /// toggle on the right.
-    fn render_header(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let lead = if self.pane == Pane::Settings {
+    ///
+    /// The settings pane hides the app sidebar, so its header takes over the sidebar's
+    /// title-bar duties: it clears the macOS traffic lights and draws the Linux window controls.
+    fn render_header(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let in_settings = self.pane == Pane::Settings;
+        let lead = if in_settings {
             let dirty = self.settings.read(cx).is_dirty();
 
             // A pane title instead of engine state while settings are up.
             h_flex()
                 .gap_2()
                 .items_center()
+                .child(
+                    Button::new("settings-back")
+                        .ghost()
+                        .small()
+                        .icon(IconName::ChevronLeft)
+                        .label("Back")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.execute_sidebar_action(&SidebarAction::ToggleSettings, cx);
+                        })),
+                )
                 .child(
                     div()
                         .text_size(px(13.))
@@ -1349,13 +1356,20 @@ impl ZqaApp {
             .justify_between()
             .h(TITLE_BAR_HEIGHT)
             .px_3()
+            .when(in_settings && cfg!(target_os = "macos"), |this| {
+                this.pl(TRAFFIC_LIGHT_INSET)
+            })
             .flex_shrink_0()
             .child(lead)
             // Clicks on the toggle must not start a window drag.
             .child(
-                div()
+                h_flex()
+                    .items_center()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(toggle),
+                    .child(toggle)
+                    .when(in_settings, |this| {
+                        this.child(Self::render_window_controls(window))
+                    }),
             );
 
         self.make_draggable(header, cx).into_any_element()
@@ -1974,8 +1988,10 @@ impl Render for ZqaApp {
             }))
             .size_full()
             .text_color(cx.theme().foreground)
-            .child(self.render_sidebar(window, cx))
-            .child(self.render_main(cx))
+            .when(self.pane == Pane::Chat, |this| {
+                this.child(self.render_sidebar(window, cx))
+            })
+            .child(self.render_main(window, cx))
     }
 }
 
@@ -2818,6 +2834,9 @@ mod tests {
             cx.update(|window, cx| {
                 window.render_frame(cx);
 
+                // Settings takes over the whole window; the app sidebar is hidden.
+                assert!(window.try_find("sb-settings").is_none());
+
                 for id in [
                     "settings-pane",
                     "settings-footer",
@@ -2826,7 +2845,7 @@ mod tests {
                     "settings-save",
                 ] {
                     let bounds = window.find(id).bounds();
-                    assert!(bounds.left() >= super::SIDEBAR_WIDTH);
+                    assert!(bounds.left() >= px(0.));
                     assert!(bounds.right() <= px(width));
                     assert!(bounds.top() >= px(0.));
                     assert!(bounds.bottom() <= px(height));
@@ -2844,6 +2863,64 @@ mod tests {
         cx.update(|window, cx| window.click("settings-save", cx));
         cx.run_until_parked();
         assert!(!dir.path().join("config.toml").exists());
+
+        // Changing the embedding model asks for confirmation before saving.
+        harness.app.update(cx, |app, cx| {
+            app.settings.update(cx, |pane, cx| {
+                pane.set_draft_for_test(
+                    |cfg| {
+                        cfg.currency = "USD".into();
+                        cfg.voyageai.as_mut().unwrap().embedding_model = Some("voyage-4".into());
+                    },
+                    cx,
+                );
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.click("settings-save", cx));
+        assert!(cx.has_pending_prompt());
+        cx.simulate_prompt_answer("Cancel");
+        cx.run_until_parked();
+        assert!(!dir.path().join("config.toml").exists());
+
+        cx.update(|window, cx| window.click("settings-save", cx));
+        assert!(cx.has_pending_prompt());
+        cx.simulate_prompt_answer("Save anyway");
+        cx.run_until_parked();
+        let saved = zqa::config::Config::from_file(dir.path().join("config.toml")).unwrap();
+        test_eq!(
+            saved.voyageai.as_ref().unwrap().embedding_model.as_deref(),
+            Some("voyage-4")
+        );
+
+        // The Voyage AI page now differs from its defaults, so it offers a reset. Leaving settings
+        // and coming back reopens the same page.
+        cx.update(|window, cx| window.click("0-6", cx));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("settings-reset-page").is_some());
+            window.click("settings-back", cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            assert!(window.try_find("settings-pane").is_none());
+            window.click("sb-settings", cx);
+        });
+        cx.run_until_parked();
+        harness.app.read_with(cx, |app, cx| {
+            test_eq!(app.settings.read(cx).active_page(), 6);
+        });
+
+        cx.update(|window, cx| window.click("settings-reset-page", cx));
+        cx.run_until_parked();
+        harness.app.read_with(cx, |app, cx| {
+            let draft = app.settings.read(cx).draft();
+            test_eq!(
+                draft.voyageai.as_ref().unwrap().embedding_model.as_deref(),
+                Some(zqa_rag::constants::DEFAULT_VOYAGE_EMBEDDING_MODEL)
+            );
+        });
     }
 
     /// The text of the trailing answer row, for assertions.
