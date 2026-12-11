@@ -1543,15 +1543,3 @@ pub fn get_config_dir() -> Result<PathBuf, BaseDirError> {
 pub fn get_config_path() -> Result<PathBuf, BaseDirError> {
     Ok(get_config_dir()?.join("config.toml"))
 }
-
-/// Format `path` for display, collapsing the user's home directory prefix to `~` when possible.
-#[must_use]
-pub fn shorten_home_path(path: &Path) -> String {
-    if let Some(user_dirs) = directories::UserDirs::new()
-        && let Ok(relative) = path.strip_prefix(user_dirs.home_dir())
-    {
-        return format!("~/{}", relative.display());
-    }
-
-    path.display().to_string()
-}

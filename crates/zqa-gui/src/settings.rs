@@ -1532,7 +1532,7 @@ impl Render for SettingsPane {
                     SETTINGS_REM_SIZE,
                     Settings::new("zqa-settings")
                         .with_group_variant(GroupBoxVariant::Outline)
-                        .sidebar_width(px(200.))
+                        .sidebar_width(px(220.))
                         .sidebar_size_range(px(160.)..px(260.))
                         .default_selected_index(SelectIndex {
                             page_ix: self.active_page.get(),
@@ -1642,32 +1642,81 @@ fn reset_item(item: &SettingItem, window: &mut Window, cx: &mut App) {
     }
 }
 
-/// The active embedding provider, model, and output dimensions, after applying the same defaults
-/// the engine uses. Two configs that agree here produce compatible vectors.
-fn embedding_identity(config: &Config) -> (EmbeddingProvider, Option<String>, Option<usize>) {
-    let (model, dims) = match config.embedding_provider {
-        EmbeddingProvider::VoyageAI => config.voyageai.as_ref().map_or((None, None), |c| {
-            (c.embedding_model.clone(), c.embedding_dims)
-        }),
-        EmbeddingProvider::OpenAI => config.openai.as_ref().map_or((None, None), |c| {
-            (c.embedding_model.clone(), c.embedding_dims)
-        }),
-        EmbeddingProvider::Gemini => config.gemini.as_ref().map_or((None, None), |c| {
-            (c.embedding_model.clone(), c.embedding_dims)
-        }),
-        EmbeddingProvider::Cohere => config.cohere.as_ref().map_or((None, None), |c| {
-            (c.embedding_model.clone(), c.embedding_dims)
-        }),
-        EmbeddingProvider::Ollama => config.ollama.as_ref().map_or((None, None), |c| {
-            (c.embedding_model.clone(), c.embedding_dims)
-        }),
-        _ => (None, None),
+/// The embedding provider, model, and output dimensions the engine would use for `config`. Two
+/// configs that agree here produce compatible vectors.
+///
+/// The values are resolved the way the engine resolves them: environment overrides apply first
+/// (on a copy, so `config` itself stays file-backed), then a missing or blank model or width falls
+/// back to the provider's default. A file value that only spells out the default, or that an
+/// environment variable overrides anyway, therefore compares equal to leaving it unset. If the
+/// environment holds an unparsable override, the file values are compared as they are; the engine
+/// reports that error when it reloads.
+fn embedding_identity(config: &Config) -> (EmbeddingProvider, String, usize) {
+    let mut effective = config.clone();
+    if effective.read_env().is_err() {
+        effective = config.clone();
+    }
+
+    // NOTE: Maintainers, add a new `EmbeddingProvider` variant here as well. Without an arm, the
+    // provider's model and dimensions are never compared, so changing them saves without asking.
+    let (model, dims, default_model, default_dims) = match effective.embedding_provider {
+        EmbeddingProvider::VoyageAI => {
+            let c = effective.voyageai.unwrap_or_default();
+            (
+                c.embedding_model,
+                c.embedding_dims,
+                DEFAULT_VOYAGE_EMBEDDING_MODEL,
+                DEFAULT_VOYAGE_EMBEDDING_DIM as usize,
+            )
+        }
+        EmbeddingProvider::OpenAI => {
+            let c = effective.openai.unwrap_or_default();
+            (
+                c.embedding_model,
+                c.embedding_dims,
+                DEFAULT_OPENAI_EMBEDDING_MODEL,
+                DEFAULT_OPENAI_EMBEDDING_DIM as usize,
+            )
+        }
+        EmbeddingProvider::Gemini => {
+            let c = effective.gemini.unwrap_or_default();
+            (
+                c.embedding_model,
+                c.embedding_dims,
+                DEFAULT_GEMINI_EMBEDDING_MODEL,
+                DEFAULT_GEMINI_EMBEDDING_DIM as usize,
+            )
+        }
+        EmbeddingProvider::Cohere => {
+            let c = effective.cohere.unwrap_or_default();
+            (
+                c.embedding_model,
+                c.embedding_dims,
+                DEFAULT_COHERE_EMBEDDING_MODEL,
+                DEFAULT_COHERE_EMBEDDING_DIM as usize,
+            )
+        }
+        EmbeddingProvider::Ollama => {
+            let c = effective.ollama.unwrap_or_default();
+            (
+                c.embedding_model,
+                c.embedding_dims,
+                DEFAULT_OLLAMA_EMBEDDING_MODEL,
+                DEFAULT_OLLAMA_EMBEDDING_DIM,
+            )
+        }
+        _ => (None, None, "", 0),
     };
 
+    let model = model
+        .map(|m| m.trim().to_owned())
+        .filter(|m| !m.is_empty())
+        .unwrap_or_else(|| default_model.to_owned());
+
     (
-        config.embedding_provider,
-        model.map(|m| m.trim().to_owned()).filter(|m| !m.is_empty()),
-        dims,
+        effective.embedding_provider,
+        model,
+        dims.unwrap_or(default_dims),
     )
 }
 
