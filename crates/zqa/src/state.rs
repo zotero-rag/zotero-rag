@@ -537,7 +537,7 @@ fn get_default_currency() -> String {
     // POSIX gives `LC_ALL` precedence over `LC_MONETARY`.
     let from_locale = ["LC_ALL", "LC_MONETARY"]
         .iter()
-        .find_map(|v| env::var(v).ok())
+        .find_map(|v| env::var(v).ok().filter(|s| !s.is_empty()))
         .as_deref()
         .and_then(currency_from_locale)
         .or_else(|| get_locale().as_deref().and_then(currency_from_locale));
