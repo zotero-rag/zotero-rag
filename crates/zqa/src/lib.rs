@@ -12,6 +12,7 @@ use clap::Parser;
 pub mod cli;
 pub mod common;
 pub mod config;
+mod currency_tables;
 pub mod io;
 pub mod session;
 pub mod state;
