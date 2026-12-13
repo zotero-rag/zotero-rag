@@ -480,13 +480,12 @@ impl Config {
         };
 
         if let Some(small_model_name) = small_model_name {
-            let small_model_name = small_model_name.to_owned();
             match &mut client_config {
-                LLMClientConfig::Anthropic(c) => c.model = small_model_name,
-                LLMClientConfig::Ollama(c) => c.model = small_model_name,
-                LLMClientConfig::OpenAI(c) => c.model = small_model_name,
-                LLMClientConfig::Gemini(c) => c.model = small_model_name,
-                LLMClientConfig::OpenRouter(c) => c.model = small_model_name,
+                LLMClientConfig::Anthropic(c) => small_model_name.clone_into(&mut c.model),
+                LLMClientConfig::Ollama(c) => small_model_name.clone_into(&mut c.model),
+                LLMClientConfig::OpenAI(c) => small_model_name.clone_into(&mut c.model),
+                LLMClientConfig::Gemini(c) => small_model_name.clone_into(&mut c.model),
+                LLMClientConfig::OpenRouter(c) => small_model_name.clone_into(&mut c.model),
                 _ => (),
             }
         }
