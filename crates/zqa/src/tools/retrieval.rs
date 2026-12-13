@@ -71,12 +71,14 @@ pub struct RetrievalToolInput {
     pub query: String,
     /// Number of papers to return. Use more for broad surveys of a topic, and fewer for targeted
     /// lookups.
-    #[serde(default = "default_retrieval_limit")]
+    // `Option` so that an explicit `null`, which models send for optional parameters, means the
+    // default instead of failing the call.
+    #[schemars(default = "default_retrieval_limit")]
     #[schemars(range(min = 1, max = MAX_RETRIEVAL_LIMIT))]
-    pub limit: usize,
+    pub limit: Option<usize>,
 }
 
-/// Serde default for [`RetrievalToolInput::limit`], which schemars also puts in the tool schema.
+/// Default for [`RetrievalToolInput::limit`] as advertised in the tool schema.
 fn default_retrieval_limit() -> usize {
     DEFAULT_RETRIEVAL_LIMIT
 }
@@ -128,7 +130,10 @@ where
         Box::pin(async move {
             let input: RetrievalToolInput =
                 serde_json::from_value(args).map_err(|e| format!("Invalid arguments: {e}"))?;
-            let limit = input.limit.clamp(1, MAX_RETRIEVAL_LIMIT);
+            let limit = input
+                .limit
+                .unwrap_or(DEFAULT_RETRIEVAL_LIMIT)
+                .clamp(1, MAX_RETRIEVAL_LIMIT);
             let (results, stats) = store
                 .vector_search(input.query, limit, reranker_config.as_ref())
                 .await
@@ -441,11 +446,16 @@ mod tests {
             // Embedding and reranking tokens are priced but not added to the displayed counts.
             assert_eq!(usage.input_tokens, 0);
 
-            // A missing limit uses the default, and a requested one is capped.
+            // A missing or null limit uses the default, and a requested one is capped.
             let _ = tool.call(json!({"query": "q", "limit": 500})).await;
+            let _ = tool.call(json!({"query": "q", "limit": null})).await;
             test_eq!(
                 *store.limits.lock().unwrap(),
-                [DEFAULT_RETRIEVAL_LIMIT, MAX_RETRIEVAL_LIMIT]
+                [
+                    DEFAULT_RETRIEVAL_LIMIT,
+                    MAX_RETRIEVAL_LIMIT,
+                    DEFAULT_RETRIEVAL_LIMIT
+                ]
             );
         })
         .await;
