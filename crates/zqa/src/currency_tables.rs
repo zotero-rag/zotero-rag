@@ -182,8 +182,11 @@ pub(crate) fn currency_from_region(region: &str) -> Option<&'static str> {
 /// Map an IANA timezone identifier to its ISO 3166-1 alpha-2 region code.
 ///
 /// Generated from IANA tzdb `zone.tab` plus slash-delimited legacy links in `backward` (such as
-/// `Asia/Calcutta` and `Europe/Kiev`) whose target appears in `zone.tab`. Generic offset/UTC
-/// zones return `None`.
+/// `Asia/Calcutta`, `Europe/Kiev`, and `Pacific/Truk`). Links with `#= TARGET1` comments
+/// resolve through `TARGET1` so flattened aliases keep their original country, and cross-border
+/// non-`zone.tab` links use their own country rather than the shared-clock target. Zones in
+/// regions without a legal-tender currency (such as `AQ`) and generic offset/UTC zones return
+/// `None`.
 ///
 /// # Arguments
 ///
@@ -295,6 +298,7 @@ pub(crate) fn region_from_timezone(timezone: &str) -> Option<&'static str> {
         "America/Atikokan"
         | "America/Blanc-Sablon"
         | "America/Cambridge_Bay"
+        | "America/Coral_Harbour"
         | "America/Creston"
         | "America/Dawson"
         | "America/Dawson_Creek"
@@ -334,7 +338,7 @@ pub(crate) fn region_from_timezone(timezone: &str) -> Option<&'static str> {
         "Africa/Bangui" => Some("CF"),
         "Africa/Brazzaville" => Some("CG"),
         "Europe/Zurich" => Some("CH"),
-        "Africa/Abidjan" | "Africa/Timbuktu" => Some("CI"),
+        "Africa/Abidjan" => Some("CI"),
         "Pacific/Rarotonga" => Some("CK"),
         "America/Coyhaique"
         | "America/Punta_Arenas"
@@ -353,7 +357,7 @@ pub(crate) fn region_from_timezone(timezone: &str) -> Option<&'static str> {
         "Indian/Christmas" => Some("CX"),
         "Asia/Famagusta" | "Asia/Nicosia" | "Europe/Nicosia" => Some("CY"),
         "Europe/Prague" => Some("CZ"),
-        "Atlantic/Jan_Mayen" | "Europe/Berlin" | "Europe/Busingen" => Some("DE"),
+        "Europe/Berlin" | "Europe/Busingen" => Some("DE"),
         "Africa/Djibouti" => Some("DJ"),
         "Europe/Copenhagen" => Some("DK"),
         "America/Dominica" => Some("DM"),
@@ -363,13 +367,14 @@ pub(crate) fn region_from_timezone(timezone: &str) -> Option<&'static str> {
         "Europe/Tallinn" => Some("EE"),
         "Africa/Cairo" => Some("EG"),
         "Africa/El_Aaiun" => Some("EH"),
-        "Africa/Asmara" => Some("ER"),
+        "Africa/Asmara" | "Africa/Asmera" => Some("ER"),
         "Africa/Ceuta" | "Atlantic/Canary" | "Europe/Madrid" => Some("ES"),
         "Africa/Addis_Ababa" => Some("ET"),
         "Europe/Helsinki" => Some("FI"),
         "Pacific/Fiji" => Some("FJ"),
         "Atlantic/Stanley" => Some("FK"),
-        "Pacific/Chuuk" | "Pacific/Kosrae" | "Pacific/Pohnpei" => Some("FM"),
+        "Pacific/Chuuk" | "Pacific/Kosrae" | "Pacific/Pohnpei" | "Pacific/Ponape"
+        | "Pacific/Truk" | "Pacific/Yap" => Some("FM"),
         "Atlantic/Faeroe" | "Atlantic/Faroe" => Some("FO"),
         "Europe/Paris" => Some("FR"),
         "Africa/Libreville" => Some("GA"),
@@ -415,7 +420,7 @@ pub(crate) fn region_from_timezone(timezone: &str) -> Option<&'static str> {
         "America/Jamaica" => Some("JM"),
         "Asia/Amman" => Some("JO"),
         "Asia/Tokyo" => Some("JP"),
-        "Africa/Asmera" | "Africa/Nairobi" => Some("KE"),
+        "Africa/Nairobi" => Some("KE"),
         "Asia/Bishkek" => Some("KG"),
         "Asia/Phnom_Penh" => Some("KH"),
         "Pacific/Enderbury" | "Pacific/Kanton" | "Pacific/Kiritimati" | "Pacific/Tarawa" => {
@@ -448,7 +453,7 @@ pub(crate) fn region_from_timezone(timezone: &str) -> Option<&'static str> {
         "Indian/Antananarivo" => Some("MG"),
         "Pacific/Kwajalein" | "Pacific/Majuro" => Some("MH"),
         "Europe/Skopje" => Some("MK"),
-        "Africa/Bamako" => Some("ML"),
+        "Africa/Bamako" | "Africa/Timbuktu" => Some("ML"),
         "Asia/Rangoon" | "Asia/Yangon" => Some("MM"),
         "Asia/Choibalsan" | "Asia/Hovd" | "Asia/Ulaanbaatar" | "Asia/Ulan_Bator" => Some("MN"),
         "Asia/Macao" | "Asia/Macau" => Some("MO"),
@@ -490,24 +495,18 @@ pub(crate) fn region_from_timezone(timezone: &str) -> Option<&'static str> {
         "Asia/Kathmandu" | "Asia/Katmandu" => Some("NP"),
         "Pacific/Nauru" => Some("NR"),
         "Pacific/Niue" => Some("NU"),
-        "Antarctica/McMurdo" | "Antarctica/South_Pole" | "Pacific/Auckland" | "Pacific/Chatham" => {
-            Some("NZ")
-        }
+        "Pacific/Auckland" | "Pacific/Chatham" => Some("NZ"),
         "Asia/Muscat" => Some("OM"),
-        "America/Coral_Harbour" | "America/Panama" => Some("PA"),
+        "America/Panama" => Some("PA"),
         "America/Lima" => Some("PE"),
         "Pacific/Gambier" | "Pacific/Marquesas" | "Pacific/Tahiti" => Some("PF"),
-        "Antarctica/DumontDUrville"
-        | "Pacific/Bougainville"
-        | "Pacific/Port_Moresby"
-        | "Pacific/Truk"
-        | "Pacific/Yap" => Some("PG"),
+        "Pacific/Bougainville" | "Pacific/Port_Moresby" => Some("PG"),
         "Asia/Manila" => Some("PH"),
         "Asia/Karachi" => Some("PK"),
         "Europe/Warsaw" => Some("PL"),
         "America/Miquelon" => Some("PM"),
         "Pacific/Pitcairn" => Some("PN"),
-        "America/Puerto_Rico" | "America/Virgin" => Some("PR"),
+        "America/Puerto_Rico" => Some("PR"),
         "Asia/Gaza" | "Asia/Hebron" => Some("PS"),
         "Atlantic/Azores" | "Atlantic/Madeira" | "Europe/Lisbon" => Some("PT"),
         "Pacific/Palau" => Some("PW"),
@@ -524,15 +523,15 @@ pub(crate) fn region_from_timezone(timezone: &str) -> Option<&'static str> {
         | "Europe/Moscow" | "Europe/Samara" | "Europe/Saratov" | "Europe/Ulyanovsk"
         | "Europe/Volgograd" => Some("RU"),
         "Africa/Kigali" => Some("RW"),
-        "Antarctica/Syowa" | "Asia/Riyadh" => Some("SA"),
-        "Pacific/Guadalcanal" | "Pacific/Ponape" => Some("SB"),
+        "Asia/Riyadh" => Some("SA"),
+        "Pacific/Guadalcanal" => Some("SB"),
         "Indian/Mahe" => Some("SC"),
         "Africa/Khartoum" => Some("SD"),
         "Europe/Stockholm" => Some("SE"),
         "Asia/Singapore" => Some("SG"),
         "Atlantic/St_Helena" => Some("SH"),
         "Europe/Ljubljana" => Some("SI"),
-        "Arctic/Longyearbyen" => Some("SJ"),
+        "Arctic/Longyearbyen" | "Atlantic/Jan_Mayen" => Some("SJ"),
         "Europe/Bratislava" => Some("SK"),
         "Africa/Freetown" => Some("SL"),
         "Europe/San_Marino" => Some("SM"),
@@ -618,7 +617,7 @@ pub(crate) fn region_from_timezone(timezone: &str) -> Option<&'static str> {
         "America/St_Vincent" => Some("VC"),
         "America/Caracas" => Some("VE"),
         "America/Tortola" => Some("VG"),
-        "America/St_Thomas" => Some("VI"),
+        "America/St_Thomas" | "America/Virgin" => Some("VI"),
         "Asia/Ho_Chi_Minh" | "Asia/Saigon" => Some("VN"),
         "Pacific/Efate" => Some("VU"),
         "Pacific/Wallis" => Some("WF"),
@@ -656,6 +655,21 @@ mod tests {
         test_eq!(region_from_timezone("America/Montreal"), Some("CA"));
         test_eq!(region_from_timezone("US/Eastern"), Some("US"));
 
+        // Flattened `#= TARGET1` aliases and cross-border links keep their own country rather than
+        // their shared-clock target's country.
+        test_eq!(region_from_timezone("Pacific/Truk"), Some("FM"));
+        test_eq!(region_from_timezone("Pacific/Ponape"), Some("FM"));
+        test_eq!(region_from_timezone("Pacific/Yap"), Some("FM"));
+        test_eq!(region_from_timezone("Africa/Asmera"), Some("ER"));
+        test_eq!(region_from_timezone("America/Virgin"), Some("VI"));
+        test_eq!(region_from_timezone("America/Coral_Harbour"), Some("CA"));
+        test_eq!(region_from_timezone("Atlantic/Jan_Mayen"), Some("SJ"));
+        test_eq!(region_from_timezone("Africa/Timbuktu"), Some("ML"));
+
+        test_eq!(region_from_timezone("Antarctica/McMurdo"), None);
+        test_eq!(region_from_timezone("Antarctica/South_Pole"), None);
+        test_eq!(region_from_timezone("Antarctica/DumontDUrville"), None);
+        test_eq!(region_from_timezone("Antarctica/Syowa"), None);
         test_eq!(region_from_timezone("UTC"), None);
         test_eq!(region_from_timezone("Etc/UTC"), None);
         test_eq!(region_from_timezone(""), None);
@@ -740,6 +754,16 @@ mod tests {
             .await
             .expect("failed to read IANA backward");
 
+        // Non-`zone.tab` links in `backward` whose shared-clock target lives in another country
+        // and that have no `#= TARGET1` annotation pointing to their own country.
+        let cross_border_overrides = HashMap::from([
+            ("Africa/Timbuktu", "ML"),
+            ("America/Coral_Harbour", "CA"),
+            ("Antarctica/South_Pole", "AQ"),
+            ("Atlantic/Jan_Mayen", "SJ"),
+            ("Pacific/Yap", "FM"),
+        ]);
+
         let mut expected_zones: HashMap<String, String> = HashMap::new();
 
         for line in zone_tab.lines() {
@@ -754,9 +778,9 @@ mod tests {
             let _coords = parts.next();
             let Some(tz) = parts.next() else { continue };
 
-            if currency_from_region(region).is_some() {
-                expected_zones.insert(tz.to_owned(), region.to_owned());
-            }
+            // Keep regions without a currency (such as `AQ`) here so `backward` does not
+            // overwrite them with another country's shared-clock target.
+            expected_zones.insert(tz.to_owned(), region.to_owned());
         }
 
         for line in backward.lines() {
@@ -771,10 +795,27 @@ mod tests {
             if parts.len() >= 3 && parts[0] == "Link" {
                 let (target, alias) = (parts[1], parts[2]);
 
-                if alias.contains('/')
-                    && !expected_zones.contains_key(alias)
-                    && let Some(region) = expected_zones.get(target).cloned()
+                if !alias.contains('/') || expected_zones.contains_key(alias) {
+                    continue;
+                }
+
+                if let Some(&region) = cross_border_overrides.get(alias) {
+                    expected_zones.insert(alias.to_owned(), region.to_owned());
+                    continue;
+                }
+
+                // Prefer `#= TARGET1` when present and in `zone.tab`, since `backward` flattens
+                // link-to-link entries to a shared-clock target that may be in another country.
+                let resolved_target = if parts.len() >= 5
+                    && parts[3] == "#="
+                    && expected_zones.contains_key(parts[4])
                 {
+                    parts[4]
+                } else {
+                    target
+                };
+
+                if let Some(region) = expected_zones.get(resolved_target).cloned() {
                     expected_zones.insert(alias.to_owned(), region);
                 }
             }
@@ -783,12 +824,11 @@ mod tests {
         let mut mismatches = Vec::new();
 
         for (tz, expected_region) in &expected_zones {
+            let expected = currency_from_region(expected_region).map(|_| expected_region.as_str());
             let actual = region_from_timezone(tz);
 
-            if actual != Some(expected_region.as_str()) {
-                mismatches.push(format!(
-                    "{tz}: expected Some({expected_region:?}), got {actual:?}"
-                ));
+            if actual != expected {
+                mismatches.push(format!("{tz}: expected {expected:?}, got {actual:?}"));
             }
         }
 
