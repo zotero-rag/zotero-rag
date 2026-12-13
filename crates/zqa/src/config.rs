@@ -443,33 +443,50 @@ impl Config {
         }
     }
 
-    /// Get the LLM client configuration using the small model variant. Falls back to the regular
-    /// model if no small model is configured.
+    /// Get the LLM client configuration using the small model variant. If no small model is
+    /// configured, uses the provider's default small model, except for Ollama, which falls back to
+    /// the regular model because its default small model may not be pulled locally.
     #[must_use]
     pub fn get_small_model_config(&self) -> Option<LLMClientConfig> {
         let mut client_config = self.get_generation_config()?;
 
         let small_model_name = match self.model_provider {
-            ModelProvider::Anthropic => {
-                self.anthropic.as_ref().and_then(|c| c.model_small.as_ref())
-            }
-            ModelProvider::Ollama => self.ollama.as_ref().and_then(|c| c.model_small.as_ref()),
-            ModelProvider::OpenAI => self.openai.as_ref().and_then(|c| c.model_small.as_ref()),
-            ModelProvider::Gemini => self.gemini.as_ref().and_then(|c| c.model_small.as_ref()),
-            ModelProvider::OpenRouter => self
-                .openrouter
-                .as_ref()
-                .and_then(|c| c.model_small.as_ref()),
+            ModelProvider::Anthropic => Some(
+                self.anthropic
+                    .as_ref()
+                    .and_then(|c| c.model_small.as_deref())
+                    .unwrap_or(DEFAULT_ANTHROPIC_MODEL_SMALL),
+            ),
+            ModelProvider::Ollama => self.ollama.as_ref().and_then(|c| c.model_small.as_deref()),
+            ModelProvider::OpenAI => Some(
+                self.openai
+                    .as_ref()
+                    .and_then(|c| c.model_small.as_deref())
+                    .unwrap_or(DEFAULT_OPENAI_MODEL_SMALL),
+            ),
+            ModelProvider::Gemini => Some(
+                self.gemini
+                    .as_ref()
+                    .and_then(|c| c.model_small.as_deref())
+                    .unwrap_or(DEFAULT_GEMINI_MODEL_SMALL),
+            ),
+            ModelProvider::OpenRouter => Some(
+                self.openrouter
+                    .as_ref()
+                    .and_then(|c| c.model_small.as_deref())
+                    .unwrap_or(DEFAULT_OPENROUTER_MODEL_SMALL),
+            ),
             _ => None,
         };
 
         if let Some(small_model_name) = small_model_name {
+            let small_model_name = small_model_name.to_owned();
             match &mut client_config {
-                LLMClientConfig::Anthropic(c) => c.model.clone_from(small_model_name),
-                LLMClientConfig::Ollama(c) => c.model.clone_from(small_model_name),
-                LLMClientConfig::OpenAI(c) => c.model.clone_from(small_model_name),
-                LLMClientConfig::Gemini(c) => c.model.clone_from(small_model_name),
-                LLMClientConfig::OpenRouter(c) => c.model.clone_from(small_model_name),
+                LLMClientConfig::Anthropic(c) => c.model = small_model_name,
+                LLMClientConfig::Ollama(c) => c.model = small_model_name,
+                LLMClientConfig::OpenAI(c) => c.model = small_model_name,
+                LLMClientConfig::Gemini(c) => c.model = small_model_name,
+                LLMClientConfig::OpenRouter(c) => c.model = small_model_name,
                 _ => (),
             }
         }
@@ -1272,6 +1289,24 @@ mod tests {
             test_eq!(max_concurrent_requests, 5);
             test_eq!(max_retries, 7);
         }
+
+        let small_model = |model_provider| match (Config {
+            model_provider,
+            ..config.clone()
+        })
+        .get_small_model_config()
+        {
+            Some(LLMClientConfig::Anthropic(c)) => c.model,
+            Some(LLMClientConfig::OpenAI(c)) => c.model,
+            Some(LLMClientConfig::Ollama(c)) => c.model,
+            _ => panic!("Expected a {model_provider:?} small model config"),
+        };
+        test_eq!(small_model(ModelProvider::Anthropic), "claude-sonnet-4");
+        test_eq!(
+            small_model(ModelProvider::OpenAI),
+            DEFAULT_OPENAI_MODEL_SMALL
+        );
+        test_eq!(small_model(ModelProvider::Ollama), DEFAULT_OLLAMA_MODEL);
 
         let anthropic = config.anthropic.unwrap();
         test_eq!(anthropic.model, Some("claude-sonnet-4-5".into()));
