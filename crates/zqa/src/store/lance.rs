@@ -24,10 +24,11 @@ use crate::store::common::{VectorSearchStats, ZoteroStore};
 use crate::utils::arrow::{DbFields, get_schema, library_to_arrow};
 use crate::utils::library::{ZoteroItem, ZoteroItemSet};
 
-/// Bytes of query and paper text sent to the reranker in one search, about 250K tokens at four
-/// bytes per token. Voyage's lite rerank models reject requests over 300K tokens, counting the
-/// query once per document, and rerank cost grows with the text sent.
-const RERANK_BYTE_BUDGET: usize = 1_000_000;
+/// Bytes of query and paper text sent to the reranker in one search. Voyage's lite rerank models
+/// reject requests over 300K tokens, counting the query once per document. PDF text with
+/// equations, references, and tables can tokenize at about 2 bytes per token, so this stays under
+/// that cap. Rerank cost also grows with the text sent.
+const RERANK_BYTE_BUDGET: usize = 600_000;
 
 /// Cut each paper's text to an equal share of [`RERANK_BYTE_BUDGET`], so that one rerank request
 /// stays within it however many papers the search returns.
