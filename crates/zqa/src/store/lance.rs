@@ -24,6 +24,30 @@ use crate::store::common::{VectorSearchStats, ZoteroStore};
 use crate::utils::arrow::{DbFields, get_schema, library_to_arrow};
 use crate::utils::library::{ZoteroItem, ZoteroItemSet};
 
+/// Bytes of query and paper text sent to the reranker in one search, about 250K tokens at four
+/// bytes per token. Voyage's lite rerank models reject requests over 300K tokens, counting the
+/// query once per document, and rerank cost grows with the text sent.
+const RERANK_BYTE_BUDGET: usize = 1_000_000;
+
+/// Cut each paper's text to an equal share of [`RERANK_BYTE_BUDGET`], so that one rerank request
+/// stays within it however many papers the search returns.
+///
+/// # Arguments
+///
+/// * `texts` - The full text of each paper.
+/// * `query_len` - Length of the query in bytes. Rerankers count the query once per document.
+///
+/// # Returns
+///
+/// A prefix of each text, cut at a char boundary.
+fn rerank_prefixes<'a>(texts: &[&'a str], query_len: usize) -> Vec<&'a str> {
+    let max_len = (RERANK_BYTE_BUDGET / texts.len().max(1)).saturating_sub(query_len);
+    texts
+        .iter()
+        .map(|text| &text[..text.floor_char_boundary(max_len)])
+        .collect()
+}
+
 /// Zotero-specific store backed by LanceDB.
 #[derive(Clone)]
 pub struct LanceZoteroStore {
@@ -211,10 +235,11 @@ impl ZoteroStore for LanceZoteroStore {
             reranker.model_name(),
             filtered_items.len()
         );
-        let item_strings = filtered_items
+        let full_texts = filtered_items
             .iter()
             .map(|f| f.text.as_str())
             .collect::<Vec<_>>();
+        let item_strings = rerank_prefixes(&full_texts, query.len());
 
         let rerank_result = rerank_provider.rerank(&item_strings, &query).await?;
         let rerank_usage = rerank_result.usage.unwrap_or_else(|| {
@@ -447,5 +472,29 @@ impl ZoteroStore for LanceZoteroStore {
             .dedup_rows(DbFields::Title.as_ref(), DbFields::LibraryKey.as_ref())
             .await
             .map_err(Into::into)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use zqa_macros::test_eq;
+
+    use super::*;
+
+    #[test]
+    fn test_rerank_prefixes_fit_budget() {
+        // Two-byte chars, so a cut at an odd byte index must back off to a char boundary.
+        let long = "é".repeat(RERANK_BYTE_BUDGET);
+        let query_len = 101;
+        let prefixes = rerank_prefixes(&[long.as_str(); 50], query_len);
+        let sent: usize = prefixes.iter().map(|p| p.len() + query_len).sum();
+        assert!(sent <= RERANK_BYTE_BUDGET, "sent {sent} bytes");
+        assert!(prefixes.iter().all(|p| !p.is_empty()));
+
+        // Short papers are sent whole.
+        test_eq!(
+            rerank_prefixes(&["short"; 10], query_len),
+            vec!["short"; 10]
+        );
     }
 }
