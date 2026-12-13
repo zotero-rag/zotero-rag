@@ -31,6 +31,8 @@ indicatif = "^0.18.4"
 lancedb = { version = "^0.27.0", default-features = false  }
 log = "0.4.27"
 nucleo-matcher = "0.3.1"
+quick-xml = { version = "0.42.0", features = ["serialize"] }
+reqwest = { version = "0.13.2", features = ["json", "query"] }
 rpassword = "7.4.0"
 rusqlite = "0.43.0"
 rustyline = "16.0.0"
@@ -52,7 +54,6 @@ name = "zqa"
 path = "src/main.rs"
 
 [dev-dependencies]
-reqwest = { version = "0.13.2", features = ["json"] }
 serial_test = "3.2.0"
 zqa-rag = { workspace = true, features = ["mock"] }
 zqa-macros.workspace = true
