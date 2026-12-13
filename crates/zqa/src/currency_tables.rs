@@ -1,14 +1,11 @@
 //! Generated ISO 3166-1 -> ISO 4217 and IANA timezone -> ISO 3166-1 lookup tables.
 //!
 //! Generated from Unicode CLDR 49 (`currencyData.json`) and IANA tzdb (`zone.tab` +
-//! `backward`). Run the ignored tests in this module to check for upstream updates.
+//! `backward`).
 
 /// Map an uppercase ISO 3166-1 alpha-2 region code to its primary ISO 4217 currency code.
 ///
 /// Generated from Unicode CLDR 49 `currencyData.json`.
-///
-/// Run `cargo test -p zqa test_cldr_currency_table_up_to_date -- --ignored`
-/// to check this table against live upstream CLDR data.
 ///
 /// # Arguments
 ///
@@ -186,8 +183,7 @@ pub(crate) fn currency_from_region(region: &str) -> Option<&'static str> {
 ///
 /// Generated from IANA tzdb `zone.tab` plus slash-delimited legacy links in `backward` (such as
 /// `Asia/Calcutta` and `Europe/Kiev`) whose target appears in `zone.tab`. Generic offset/UTC
-/// zones return `None`. Run `cargo test -p zqa test_iana_timezone_table_up_to_date -- --ignored`
-/// to check this table against live upstream tzdb data.
+/// zones return `None`.
 ///
 /// # Arguments
 ///
@@ -719,7 +715,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "Fetches live IANA tzdb zone.tab and backward from GitHub"]
     async fn test_iana_timezone_table_up_to_date() {
         let client = reqwest::Client::new();
 
