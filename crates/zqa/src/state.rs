@@ -3,10 +3,11 @@
 use std::cmp::Reverse;
 use std::ops::{Add, AddAssign};
 use std::path::PathBuf;
-use std::{fs, io};
+use std::{env, fs, io};
 
 use chrono::{DateTime, Local};
 use serde::{Deserialize, Serialize};
+use sys_locale::get_locale;
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot};
 use zqa_rag::capabilities::{EmbeddingProvider, ModelProvider, RerankerProvider};
@@ -16,6 +17,7 @@ use zqa_rag::providers::ProviderId;
 
 use crate::common::Context;
 use crate::config::{BaseDirError, Config, get_config_dir};
+use crate::currency_tables::{currency_from_region, region_from_timezone};
 use crate::io::{EngineEvent, StyledSpan, TextStyle};
 
 /// Errors that can occur when interacting with the state directory.
@@ -521,6 +523,59 @@ async fn ask_api_key(
     Ok(())
 }
 
+/// Detect a default ISO 4217 currency code from the user's locale and timezone.
+///
+/// Checks `LC_MONETARY` first so Unix users who run an English UI with a local monetary format get
+/// their local currency, then falls back to the OS locale from `sys_locale::get_locale`. Because
+/// many users outside the United States keep their OS locale on `en-US`, a `"USD"` or missing
+/// locale result falls through to the system IANA timezone before finally defaulting to `"USD"`.
+///
+/// # Returns
+///
+/// An uppercase three-letter ISO 4217 currency code.
+fn get_default_currency() -> String {
+    let from_locale = env::var("LC_MONETARY")
+        .ok()
+        .as_deref()
+        .and_then(currency_from_locale)
+        .or_else(|| get_locale().as_deref().and_then(currency_from_locale));
+
+    if let Some(currency) = from_locale
+        && currency != "USD"
+    {
+        return currency.into();
+    }
+
+    iana_time_zone::get_timezone()
+        .ok()
+        .as_deref()
+        .and_then(region_from_timezone)
+        .and_then(currency_from_region)
+        .unwrap_or("USD")
+        .into()
+}
+
+/// Extract the ISO 4217 currency code for a POSIX or BCP-47 locale tag.
+///
+/// Strips any encoding or modifier suffix (such as `.UTF-8` or `@euro`) and looks up the final
+/// `-`/`_`-delimited subtag in [`currency_from_region`], which only matches uppercase two-letter
+/// ISO 3166-1 region codes (`en-GB`, `de_DE.UTF-8`, `zh-Hans-SG`). Tags without a trailing
+/// uppercase region subtag return `None` so callers can fall through to timezone detection.
+///
+/// # Arguments
+///
+/// * `locale` - A BCP-47 or POSIX locale string.
+///
+/// # Returns
+///
+/// The region's ISO 4217 currency code, or `None` if no mapped trailing region subtag is present.
+fn currency_from_locale(locale: &str) -> Option<&'static str> {
+    let tag = locale.split(['.', '@']).next()?;
+    let (_, region) = tag.rsplit_once(['-', '_'])?;
+
+    currency_from_region(region)
+}
+
 /// Set up the out-of-box experience (OOBE) for the application.
 ///
 /// This function uses reasonable defaults for most config attributes. The goal here is not to be meticulous, but
@@ -668,6 +723,8 @@ pub(crate) async fn oobe(ctx: &Context) -> Result<(), StateError> {
         .await?;
     };
 
+    config.currency = get_default_currency();
+
     let config_dir = get_config_dir()?;
     let config_path = config_dir.join("config.toml");
     fs::create_dir_all(&config_dir)?;
@@ -698,14 +755,14 @@ mod tests {
     use chrono::{Duration, Local};
     use clap::builder::OsStr;
     use serial_test::serial;
-    use zqa_macros::test_ok;
+    use zqa_macros::{test_eq, test_ok};
     use zqa_rag::llm::base::{ChatHistoryContent, ChatHistoryItem, MessageRole};
 
     use crate::common::test_support::{create_test_context, respond_to_events};
     use crate::io::EngineEvent;
     use crate::state::{
-        SavedChatHistory, UsageMetadata, get_conversation_history, get_state_dir, oobe,
-        save_conversation,
+        SavedChatHistory, UsageMetadata, currency_from_locale, get_conversation_history,
+        get_state_dir, oobe, save_conversation,
     };
 
     #[test]
@@ -945,5 +1002,25 @@ mod tests {
         // Cleanup
         let _ = fs::remove_dir_all(temp_home);
         let _ = fs::remove_dir_all(temp_config);
+    }
+
+    #[test]
+    fn test_currency_from_locale() {
+        test_eq!(currency_from_locale("en-US"), Some("USD"));
+        test_eq!(currency_from_locale("en-GB"), Some("GBP"));
+        test_eq!(currency_from_locale("de_DE.UTF-8"), Some("EUR"));
+        test_eq!(currency_from_locale("bg_BG.UTF-8"), Some("EUR"));
+        test_eq!(currency_from_locale("fr_FR@euro"), Some("EUR"));
+        test_eq!(currency_from_locale("ar-AE"), Some("AED"));
+        test_eq!(currency_from_locale("zh-Hans-SG"), Some("SGD"));
+        test_eq!(currency_from_locale("sr-Latn-RS"), Some("RSD"));
+
+        test_eq!(currency_from_locale("en-gb"), None);
+        test_eq!(currency_from_locale("C"), None);
+        test_eq!(currency_from_locale("POSIX"), None);
+        test_eq!(currency_from_locale("en"), None);
+        test_eq!(currency_from_locale("es-419"), None);
+        test_eq!(currency_from_locale("en-u-ca-gregory"), None);
+        test_eq!(currency_from_locale(""), None);
     }
 }
