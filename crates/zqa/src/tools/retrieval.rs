@@ -69,9 +69,16 @@ where
 pub struct RetrievalToolInput {
     /// Search query into LanceDB
     pub query: String,
-    /// Number of papers to return, from 1 to 50. Defaults to 10. Use more for broad surveys of a
-    /// topic, and fewer for targeted lookups.
-    pub limit: Option<usize>,
+    /// Number of papers to return. Use more for broad surveys of a topic, and fewer for targeted
+    /// lookups.
+    #[serde(default = "default_retrieval_limit")]
+    #[schemars(range(min = 1, max = MAX_RETRIEVAL_LIMIT))]
+    pub limit: usize,
+}
+
+/// Serde default for [`RetrievalToolInput::limit`], which schemars also puts in the tool schema.
+fn default_retrieval_limit() -> usize {
+    DEFAULT_RETRIEVAL_LIMIT
 }
 
 impl<T> Tool for RetrievalTool<T>
@@ -121,10 +128,7 @@ where
         Box::pin(async move {
             let input: RetrievalToolInput =
                 serde_json::from_value(args).map_err(|e| format!("Invalid arguments: {e}"))?;
-            let limit = input
-                .limit
-                .unwrap_or(DEFAULT_RETRIEVAL_LIMIT)
-                .clamp(1, MAX_RETRIEVAL_LIMIT);
+            let limit = input.limit.clamp(1, MAX_RETRIEVAL_LIMIT);
             let (results, stats) = store
                 .vector_search(input.query, limit, reranker_config.as_ref())
                 .await
@@ -339,6 +343,10 @@ mod tests {
             properties.get("query").is_some(),
             "Expected 'query' in parameters schema, got: {schema_value}"
         );
+        let limit = &properties["limit"];
+        test_eq!(limit["minimum"], json!(1));
+        test_eq!(limit["maximum"], json!(MAX_RETRIEVAL_LIMIT));
+        test_eq!(limit["default"], json!(DEFAULT_RETRIEVAL_LIMIT));
     }
 
     #[tokio::test]
