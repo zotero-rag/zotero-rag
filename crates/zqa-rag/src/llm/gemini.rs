@@ -217,7 +217,9 @@ impl From<GeminiUsage> for ModelUsage {
             // The Gemini API doesn't distinguish between cache reads and writes, and only gives
             // us one number.
             input_cache_written: 0,
-            output_tokens: val.output,
+            // Gemini reports thought tokens separately from output tokens, but bills them at the
+            // output rate. Other providers already include reasoning in their output count.
+            output_tokens: val.output + val.thought,
             reasoning_tokens: val.thought,
         }
     }
@@ -583,7 +585,7 @@ mod tests {
         let mock_response: GeminiResponseBody = serde_json::from_value(serde_json::json!({
             "status": "completed",
             "steps": [{"type": "model_output", "content": [{"type": "text", "text": "Hello from Gemini!"}]}],
-            "usage": {"total_input_tokens": 7, "total_output_tokens": 11, "total_tokens": 18}
+            "usage": {"total_input_tokens": 7, "total_output_tokens": 11, "total_thought_tokens": 22, "total_tokens": 40}
         }))
         .unwrap();
 
@@ -617,7 +619,8 @@ mod tests {
             panic!("Expected Text content type");
         }
         test_eq!(res.total_usage().input_tokens, 7);
-        test_eq!(res.total_usage().output_tokens, 11);
+        test_eq!(res.total_usage().output_tokens, 11 + 22);
+        test_eq!(res.total_usage().reasoning_tokens, 22);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
@@ -1003,7 +1006,7 @@ mod tests {
 
         let usage = response.total_usage();
         test_eq!(usage.input_tokens, 10 + 20 + 2 * 121);
-        test_eq!(usage.output_tokens, 5 + 8);
+        test_eq!(usage.output_tokens, 5 + 8 + 2 * 103);
         test_eq!(usage.reasoning_tokens, 2 * 103);
         test_eq!(*call_count.lock().unwrap(), 1_usize);
         let requests = http_client.requests();
