@@ -18,6 +18,10 @@ use crate::tools::summarization::SUMMARIZATION_TOOL_NAME;
 use crate::utils::library::get_authors;
 
 pub(crate) const RETRIEVAL_TOOL_NAME: &str = "retrieval_tool";
+/// Number of papers returned when the model doesn't specify a limit.
+const DEFAULT_RETRIEVAL_LIMIT: usize = 10;
+/// Most papers one search may return. Reranking cost grows with the number of results.
+const MAX_RETRIEVAL_LIMIT: usize = 50;
 
 /// A tool to perform vector search and reranking.
 #[derive(Debug)]
@@ -65,6 +69,9 @@ where
 pub struct RetrievalToolInput {
     /// Search query into LanceDB
     pub query: String,
+    /// Number of papers to return, from 1 to 50. Defaults to 10. Use more for broad surveys of a
+    /// topic, and fewer for targeted lookups.
+    pub limit: Option<usize>,
 }
 
 impl<T> Tool for RetrievalTool<T>
@@ -77,9 +84,10 @@ where
 
     fn description(&self) -> String {
         format!(
-            "Searches the user's Zotero library and returns the top 10 matching papers as metadata only: \
-             title, authors, and paper ID. To retrieve paper passages, call `{SUMMARIZATION_TOOL_NAME}` \
-             with promising IDs."
+            "Searches the user's Zotero library and returns the top matching papers \
+             ({DEFAULT_RETRIEVAL_LIMIT} by default, up to {MAX_RETRIEVAL_LIMIT}) as metadata only: \
+             title, authors, and paper ID. To retrieve paper passages, call \
+             `{SUMMARIZATION_TOOL_NAME}` with promising IDs."
         )
     }
 
@@ -93,7 +101,8 @@ where
     /// # Arguments
     ///
     /// * `args` - A JSON value expected to deserialize into [`RetrievalToolInput`],
-    ///   containing a `query` string.
+    ///   containing a `query` string and an optional `limit`, which is clamped to
+    ///   `1..=MAX_RETRIEVAL_LIMIT`.
     ///
     /// # Returns
     ///
@@ -112,8 +121,12 @@ where
         Box::pin(async move {
             let input: RetrievalToolInput =
                 serde_json::from_value(args).map_err(|e| format!("Invalid arguments: {e}"))?;
+            let limit = input
+                .limit
+                .unwrap_or(DEFAULT_RETRIEVAL_LIMIT)
+                .clamp(1, MAX_RETRIEVAL_LIMIT);
             let (results, stats) = store
-                .vector_search(input.query, 10, reranker_config.as_ref())
+                .vector_search(input.query, limit, reranker_config.as_ref())
                 .await
                 .map_err(|e| format!("Search failed: {e}"))?;
 
@@ -184,6 +197,7 @@ mod tests {
     use std::sync::Arc;
 
     use serde_json::json;
+    use zqa_macros::test_eq;
     use zqa_rag::constants::{
         DEFAULT_VOYAGE_EMBEDDING_DIM, DEFAULT_VOYAGE_EMBEDDING_MODEL, DEFAULT_VOYAGE_RERANK_MODEL,
     };
@@ -199,7 +213,11 @@ mod tests {
     use crate::utils::library::{ZoteroItem, ZoteroItemMetadata};
 
     /// A store whose searches find nothing but report fixed usage, to test search pricing offline.
-    struct ReportedUsageStore;
+    /// It records the limit of each search.
+    #[derive(Default)]
+    struct ReportedUsageStore {
+        limits: std::sync::Mutex<Vec<usize>>,
+    }
 
     #[async_trait]
     impl ZoteroStore for ReportedUsageStore {
@@ -209,9 +227,10 @@ mod tests {
         async fn vector_search(
             &self,
             _query: String,
-            _limit: usize,
+            limit: usize,
             _reranker_config: Option<&RerankProviderConfig>,
         ) -> Result<(Vec<ZoteroItem>, VectorSearchStats), CLIError> {
+            self.limits.lock().unwrap().push(limit);
             Ok((
                 Vec::new(),
                 VectorSearchStats {
@@ -303,9 +322,9 @@ mod tests {
         assert_eq!(
             tool.description(),
             format!(
-                "Searches the user's Zotero library and returns the top 10 matching papers as metadata only: \
-                 title, authors, and paper ID. To retrieve paper passages, call `{SUMMARIZATION_TOOL_NAME}` \
-                 with promising IDs."
+                "Searches the user's Zotero library and returns the top matching papers \
+                 (10 by default, up to 50) as metadata only: title, authors, and paper ID. To \
+                 retrieve paper passages, call `{SUMMARIZATION_TOOL_NAME}` with promising IDs."
             )
         );
     }
@@ -362,8 +381,9 @@ mod tests {
                 max_retries: zqa_rag::constants::DEFAULT_MAX_RETRIES,
             });
             let (cost_tx, mut cost_rx) = tokio::sync::mpsc::unbounded_channel();
+            let store = Arc::new(ReportedUsageStore::default());
             let tool = RetrievalTool::new(
-                Arc::new(ReportedUsageStore),
+                Arc::clone(&store),
                 embedding_config,
                 Some(reranker_config),
                 Some(state_dir.path().to_path_buf()),
@@ -412,6 +432,13 @@ mod tests {
 
             // Embedding and reranking tokens are priced but not added to the displayed counts.
             assert_eq!(usage.input_tokens, 0);
+
+            // A missing limit uses the default, and a requested one is capped.
+            let _ = tool.call(json!({"query": "q", "limit": 500})).await;
+            test_eq!(
+                *store.limits.lock().unwrap(),
+                [DEFAULT_RETRIEVAL_LIMIT, MAX_RETRIEVAL_LIMIT]
+            );
         })
         .await;
     }
