@@ -525,17 +525,19 @@ async fn ask_api_key(
 
 /// Detect a default ISO 4217 currency code from the user's locale and timezone.
 ///
-/// Checks `LC_MONETARY` first so Unix users who run an English UI with a local monetary format get
-/// their local currency, then falls back to the OS locale from `sys_locale::get_locale`. Because
-/// many users outside the United States keep their OS locale on `en-US`, a `"USD"` or missing
+/// Checks `LC_ALL` and `LC_MONETARY` first so Unix users who run an English UI with a local monetary
+/// format get their local currency, then falls back to the OS locale from `sys_locale::get_locale`.
+/// Because many users outside the United States keep their OS locale on `en-US`, a `"USD"` or missing
 /// locale result falls through to the system IANA timezone before finally defaulting to `"USD"`.
 ///
 /// # Returns
 ///
 /// An uppercase three-letter ISO 4217 currency code.
 fn get_default_currency() -> String {
-    let from_locale = env::var("LC_MONETARY")
-        .ok()
+    // POSIX gives `LC_ALL` precedence over `LC_MONETARY`.
+    let from_locale = ["LC_ALL", "LC_MONETARY"]
+        .iter()
+        .find_map(|v| env::var(v).ok())
         .as_deref()
         .and_then(currency_from_locale)
         .or_else(|| get_locale().as_deref().and_then(currency_from_locale));
