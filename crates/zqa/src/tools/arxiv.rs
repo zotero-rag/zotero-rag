@@ -17,7 +17,7 @@ use zqa_rag::llm::tools::Tool;
 
 /// Default limit sent to the search endpoint
 const DEFAULT_ARXIV_LIMIT: usize = 10;
-/// Largest PDF [`fetch_paper`] downloads, in bytes.
+/// Largest PDF [`fetch_paper`] downloads (20 MiB), in bytes.
 const MAX_PDF_BYTES: usize = 20 * 1024 * 1024;
 /// Maximum placed on the `limit` parameter.
 const MAX_ARXIV_LIMIT: usize = 50;
@@ -302,6 +302,7 @@ impl ArxivSearchTool {
         let response = self
             .client
             .get("https://export.arxiv.org/api/query")
+            .header(USER_AGENT, concat!("zqa/", env!("CARGO_PKG_VERSION")))
             .query(params)
             .timeout(Duration::from_secs(30))
             .send()
@@ -393,7 +394,7 @@ impl Tool for ArxivSearchTool {
 /// Download the PDF of an arXiv paper and parse it with `zqa-pdftools`.
 ///
 /// `arxiv.org` asks automated clients to go easy, so callers should download papers one at a time.
-/// Downloads stop once the body passes 20 MiB. The PDF is written to a temporary file, which is
+/// Downloads stop once the body passes [`MAX_PDF_BYTES`]. The PDF is written to a temporary file, which is
 /// deleted after parsing, because `extract_text` reads from a path.
 ///
 /// # Arguments
@@ -408,7 +409,7 @@ impl Tool for ArxivSearchTool {
 /// # Errors
 ///
 /// * Returns an error message if the download fails or returns a non-success status, the PDF is
-///   larger than 20 MiB, or the PDF cannot be parsed.
+///   larger than [`MAX_PDF_BYTES`], or the PDF cannot be parsed.
 #[allow(dead_code)]
 pub(crate) async fn fetch_paper(
     client: &reqwest::Client,
@@ -417,6 +418,7 @@ pub(crate) async fn fetch_paper(
     let mut response = client
         .get(format!("https://arxiv.org/pdf/{id}"))
         .header(USER_AGENT, concat!("zqa/", env!("CARGO_PKG_VERSION")))
+        .timeout(Duration::from_secs(30))
         .send()
         .await
         .map_err(|e| format!("Could not download the PDF of {id}: {e}"))?;
@@ -430,11 +432,17 @@ pub(crate) async fn fetch_paper(
     if let Some(length) = content_length
         && length > MAX_PDF_BYTES as u64
     {
-        return Err(format!("The PDF of {id} is larger than 20 MiB"));
+        return Err(format!(
+            "The PDF of {id} is larger than {} MiB",
+            MAX_PDF_BYTES / (1024 * 1024)
+        ));
     }
 
-    #[allow(clippy::cast_possible_truncation)]
-    let capacity = content_length.unwrap_or(MAX_PDF_BYTES as u64) as usize;
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "preceding check caps length, which fits in `usize`"
+    )]
+    let capacity = content_length.unwrap_or(0) as usize;
     let mut bytes = Vec::with_capacity(capacity);
 
     while let Some(chunk) = response
@@ -443,7 +451,10 @@ pub(crate) async fn fetch_paper(
         .map_err(|e| format!("Could not download the PDF of {id}: {e}"))?
     {
         if bytes.len() + chunk.len() > MAX_PDF_BYTES {
-            return Err(format!("The PDF of {id} is larger than 20 MiB"));
+            return Err(format!(
+                "The PDF of {id} is larger than {} MiB",
+                MAX_PDF_BYTES / (1024 * 1024)
+            ));
         }
 
         bytes.extend_from_slice(&chunk);
