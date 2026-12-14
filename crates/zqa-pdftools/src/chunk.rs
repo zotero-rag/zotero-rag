@@ -10,6 +10,7 @@ use crate::parse::ExtractedContent;
 
 /// A single chunk in a document. It's unlikely you will want to use this directly; instead, you
 /// probably want to use the utilities here to get these chunks for you.
+#[derive(Clone, Debug)]
 pub struct DocumentChunk {
     /// The (1-indexed) serial number of the chunk in the document.
     pub chunk_id: usize,
