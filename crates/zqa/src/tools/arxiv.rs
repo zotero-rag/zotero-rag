@@ -418,7 +418,7 @@ pub(crate) async fn fetch_paper(
     let mut response = client
         .get(format!("https://arxiv.org/pdf/{id}"))
         .header(USER_AGENT, concat!("zqa/", env!("CARGO_PKG_VERSION")))
-        .timeout(Duration::from_secs(30))
+        .timeout(Duration::from_secs(120))
         .send()
         .await
         .map_err(|e| format!("Could not download the PDF of {id}: {e}"))?;
