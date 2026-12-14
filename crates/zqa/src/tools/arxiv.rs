@@ -288,6 +288,7 @@ impl ArxivSearchTool {
     /// # Returns
     ///
     /// The status and body of the response, or an error message if the request failed.
+    #[allow(dead_code)]
     async fn fetch(&self, params: &ArxivQueryParams) -> Result<(StatusCode, String), String> {
         /// arXiv asks API clients to wait at least this long between requests.
         const ARXIV_REQUEST_INTERVAL: Duration = Duration::from_secs(3);
@@ -302,6 +303,7 @@ impl ArxivSearchTool {
             .client
             .get("https://export.arxiv.org/api/query")
             .query(params)
+            .timeout(Duration::from_secs(30))
             .send()
             .await;
         *last_request = Some(Instant::now());
@@ -395,9 +397,13 @@ impl Tool for ArxivSearchTool {
 ///
 /// # Errors
 ///
-/// Returns an error message if the download fails or returns a non-success status, the PDF is
-/// larger than 20 MiB, or the PDF cannot be parsed.
-pub async fn fetch_paper(client: &reqwest::Client, id: &str) -> Result<ExtractedContent, String> {
+/// * Returns an error message if the download fails or returns a non-success status, the PDF is
+///   larger than 20 MiB, or the PDF cannot be parsed.
+#[allow(dead_code)]
+pub(crate) async fn fetch_paper(
+    client: &reqwest::Client,
+    id: &str,
+) -> Result<ExtractedContent, String> {
     let mut response = client
         .get(format!("https://arxiv.org/pdf/{id}"))
         .header(USER_AGENT, concat!("zqa/", env!("CARGO_PKG_VERSION")))
