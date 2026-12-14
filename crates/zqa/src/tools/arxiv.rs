@@ -355,6 +355,16 @@ impl Tool for ArxivSearchTool {
         Box::pin(async move {
             let input: ArxivSearchInput =
                 serde_json::from_value(args).map_err(|e| format!("Invalid arguments: {e}"))?;
+
+            // Rudimentary check for invalid categories
+            if let Some(cat) = input.category.as_deref() && // meow :3
+                cat.contains(|c| ['(', ')'].contains(&c) || c.is_whitespace())
+            {
+                return Err(format!(
+                    "Invalid category {cat}; use a single arXiv category such as `cs.LG` per query."
+                ));
+            }
+
             let search_query = input.search_query();
 
             if search_query.is_empty() {
@@ -423,6 +433,7 @@ pub(crate) async fn fetch_paper(
         return Err(format!("The PDF of {id} is larger than 20 MiB"));
     }
 
+    #[allow(clippy::cast_possible_truncation)]
     let capacity = content_length.unwrap_or(MAX_PDF_BYTES as u64) as usize;
     let mut bytes = Vec::with_capacity(capacity);
 

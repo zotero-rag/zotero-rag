@@ -22,7 +22,6 @@ use crate::common::Context;
 use crate::io::{EngineEvent, StyledSpan, TextStyle};
 use crate::state::UsageMetadata;
 use crate::store::common::ZoteroStore;
-use crate::tools::arxiv::ArxivSearchTool;
 use crate::tools::mixins::ToolExt;
 use crate::tools::retrieval::RetrievalTool;
 use crate::tools::summarization::SummarizationTool;
