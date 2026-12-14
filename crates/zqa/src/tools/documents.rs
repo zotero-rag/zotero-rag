@@ -1,6 +1,6 @@
 //! Tools for interacting with documents that are not from the user's Zotero library.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::{Arc, RwLock};
@@ -15,7 +15,7 @@ use serde::Deserialize;
 use serde_json::json;
 use thiserror::Error;
 use tokio::sync::mpsc::UnboundedSender;
-use zqa_pdftools::chunk::{Chunker, ChunkingStrategy};
+use zqa_pdftools::chunk::{Chunker, ChunkingStrategy, DocumentChunk};
 use zqa_pdftools::parse::{ExtractedContent, extract_text};
 use zqa_rag::embedding::common::{EmbeddingProviderConfig, get_embedding_provider_with_config};
 use zqa_rag::llm::base::ChatRequest;
@@ -354,7 +354,8 @@ async fn call_subagent(
 ///
 /// # Returns
 ///
-/// A list of chunks.
+/// The kept chunks, most relevant first when a reranker is configured and in document order
+/// otherwise. Each keeps its `byte_range` into `contents.text_content`.
 ///
 /// # Errors
 ///
@@ -370,7 +371,7 @@ async fn embedding_retrieval(
     embedding_config: &EmbeddingProviderConfig,
     reranker_config: Option<&RerankProviderConfig>,
     cost_tx: &UnboundedSender<UsageMetadata>,
-) -> Result<Vec<String>, DocumentError> {
+) -> Result<Vec<DocumentChunk>, DocumentError> {
     let chunker = Chunker::new(contents.clone(), ChunkingStrategy::SectionBased(2048));
     let chunks = chunker.chunk();
     log::debug!(
@@ -380,15 +381,11 @@ async fn embedding_retrieval(
         embedding_config.model_name()
     );
 
-    let chunk_texts: Vec<String> = chunks.into_iter().map(|c| c.content.clone()).collect();
-    let chunk_text_refs: Vec<&str> = chunk_texts
-        .iter()
-        .map(std::string::String::as_str)
-        .collect();
+    let chunk_texts: Vec<&str> = chunks.iter().map(|c| c.content.as_str()).collect();
 
     let provider = get_embedding_provider_with_config(embedding_config)?;
     let embedded = provider
-        .embed_documents(Arc::new(StringArray::from(chunk_text_refs)))
+        .embed_documents(Arc::new(StringArray::from(chunk_texts.clone())))
         .await?;
 
     let chunk_embeddings = embedded.embeddings.as_fixed_size_list();
@@ -408,7 +405,7 @@ async fn embedding_retrieval(
         embedding_config.provider_name(),
         embedding_config.model_name(),
         BilledUsage::InputTokens(embedded.input_tokens.unwrap_or_else(|| {
-            estimate_tokens(chunk_texts.iter().map(String::len).sum::<usize>())
+            estimate_tokens(chunk_texts.iter().map(|t| t.len()).sum::<usize>())
         })),
     )
     .await;
@@ -441,60 +438,61 @@ async fn embedding_retrieval(
         .map(|chunk| dot(chunk.iter(), query_normalized.iter()))
         .collect();
 
-    let mut kept_chunks: Vec<&str> = scores
+    let mut kept: Vec<usize> = scores
         .iter()
         .copied()
         .enumerate()
         .filter(|(_, v)| *v >= SCORE_THRESHOLD)
-        .map(|(i, _)| chunk_texts[i].as_str())
+        .map(|(i, _)| i)
         .collect();
 
     log::debug!(
         "Document retrieval: candidates={}, threshold={SCORE_THRESHOLD}, kept={}, preview={}",
         scores.len(),
-        kept_chunks.len(),
-        preview(format_args!("{kept_chunks:?}"))
+        kept.len(),
+        preview(format_args!(
+            "{:?}",
+            kept.iter().map(|&i| chunk_texts[i]).collect::<Vec<_>>()
+        ))
     );
 
-    if kept_chunks.is_empty() {
+    if kept.is_empty() {
         let mut scored_indices = scores.iter().copied().enumerate().collect::<Vec<_>>();
         scored_indices.sort_by(|a, b| b.1.total_cmp(&a.1));
 
-        kept_chunks = scored_indices
+        kept = scored_indices
             .into_iter()
             .take(FALLBACK_CHUNK_LIMIT)
-            .map(|(i, _)| chunk_texts[i].as_str())
+            .map(|(i, _)| i)
             .collect();
 
         log::debug!(
             "No chunks passed score threshold {}; falling back to top {} chunk(s) for query '{}'",
             SCORE_THRESHOLD,
-            kept_chunks.len(),
+            kept.len(),
             preview(query)
         );
     }
 
-    if kept_chunks.is_empty() {
+    if kept.is_empty() {
         return Ok(Vec::new());
     }
 
     let Some(reranker_config) = reranker_config else {
         log::debug!(
             "Document retrieval: reranking disabled, returning {} chunks",
-            kept_chunks.len()
+            kept.len()
         );
-        return Ok(kept_chunks
-            .iter()
-            .map(std::string::ToString::to_string)
-            .collect());
+        return Ok(kept.into_iter().map(|i| chunks[i].clone()).collect());
     };
 
+    let kept_texts: Vec<&str> = kept.iter().map(|&i| chunk_texts[i]).collect();
     let reranker = get_reranking_provider_with_config(reranker_config)?;
-    let rerank_result = reranker.rerank(&kept_chunks, query).await?;
+    let rerank_result = reranker.rerank(&kept_texts, query).await?;
 
     let rerank_usage = rerank_result.usage.unwrap_or_else(|| {
         BilledUsage::InputTokens(estimate_tokens(
-            kept_chunks.iter().map(|s| s.len()).sum::<usize>() + query.len(),
+            kept_texts.iter().map(|s| s.len()).sum::<usize>() + query.len(),
         ))
     });
     let usage = get_model_usage(
@@ -505,14 +503,14 @@ async fn embedding_retrieval(
     .await;
     let _ = cost_tx.send(usage);
 
-    let reranked_chunks: Vec<String> = rerank_result
+    let reranked_chunks: Vec<DocumentChunk> = rerank_result
         .indices
         .into_iter()
-        .map(|i| kept_chunks[i].to_string())
+        .map(|i| chunks[kept[i]].clone())
         .collect();
     log::debug!(
         "Document reranking: input_chunks={}, output_chunks={}",
-        kept_chunks.len(),
+        kept.len(),
         reranked_chunks.len()
     );
 
@@ -522,16 +520,15 @@ async fn embedding_retrieval(
 /// Retrieve relevant chunks from one document.
 ///
 /// It uses an embedding-based chunk retrieval from the user-provided file. To do so, it first
-/// chunks it into 2048-token chunks. From here, it uses `embedding_config` to generate embeddings
-/// for the query and the chunks, and performs a cosine similarity to prune chunks to those whose
-/// similarity scores are greater than `SCORE_THRESHOLD` (currently: 0.7). It then uses the
-/// `reranker_config` to perform reranking of the retrieved chunks.
+/// splits each section into chunks of at most 2048 characters. From here, it uses
+/// `embedding_config` to generate embeddings for the query and the chunks, and performs a cosine
+/// similarity to prune chunks to those whose similarity scores are at least `SCORE_THRESHOLD`
+/// (currently: 0.7). It then uses the `reranker_config` to perform reranking of the retrieved
+/// chunks.
 ///
-/// For [`QueryMethod::Hybrid`], this function prepares to pass the chunks to an agent by aiming to
-/// provide more context. In particular, it finds "hot zones" in the user document (sections that
-/// have at least the ratio `ZOOM_OUT_THRESHOLD` (currently: 0.25) of the pruned chunks. In these
-/// hot zones, it uses the parent pointer in [`zqa_pdftools::parse::SectionBoundary`] to show the
-/// parent section instead.
+/// For [`QueryMethod::Hybrid`], this function gives an agent whole sections around the retrieved
+/// chunks instead of the chunks themselves, so it has more context; see [`expand_sections`] for
+/// how the sections are chosen.
 ///
 /// # Arguments
 ///
@@ -550,11 +547,10 @@ async fn embedding_retrieval(
 ///
 /// # Errors
 ///
-/// * `DocumentError::TextExtractionFailed` if [`zqa_pdftools::parse::extract_text`] returns an
-///   error.
 /// * `DocumentError::ApiError` if either the embedding or reranker provider could not be
 ///   obtained, or if the embeddings or reranked chunks could not be computed.
-#[allow(clippy::too_many_lines)]
+/// * `DocumentError::BadConfig` if `query_method` is [`QueryMethod::Hybrid`] and `client` is
+///   `None`.
 async fn process_document(
     document: &UserDocument,
     query: &str,
@@ -581,7 +577,13 @@ async fn process_document(
         "Retrieved {} chunks for {}: {}",
         reranked_chunks.len(),
         document.filename,
-        preview(format_args!("{reranked_chunks:?}"))
+        preview(format_args!(
+            "{:?}",
+            reranked_chunks
+                .iter()
+                .map(|c| c.content.as_str())
+                .collect::<Vec<_>>()
+        ))
     );
 
     if reranked_chunks.is_empty() {
@@ -601,48 +603,7 @@ async fn process_document(
             ));
         };
 
-        let sections = &document.contents.sections;
-        let text_content = &document.contents.text_content;
-        let mut returned_chunks = Vec::new();
-
-        let mut section_counts: HashMap<usize, usize> = HashMap::new();
-
-        for chunk in &reranked_chunks {
-            let Some(text_idx) = text_content.find(&**chunk) else {
-                continue;
-            };
-
-            // Which section does this chunk belong to?
-            // `contents.sections` is sorted.
-            let section_idx = sections
-                .partition_point(|sec| text_idx >= sec.byte_index)
-                .saturating_sub(1);
-            *section_counts.entry(section_idx).or_insert(0) += 1;
-        }
-
-        let total = section_counts.values().sum::<usize>() as f32;
-        for (section_idx, count) in &section_counts {
-            let pct = *count as f32 / total;
-            let effective_idx = if pct >= ZOOM_OUT_THRESHOLD {
-                // Zoom out to higher-level section, since this one seems
-                // important
-                sections
-                    .get(*section_idx)
-                    .and_then(|s| s.parent_idx)
-                    .unwrap_or(*section_idx)
-            } else {
-                *section_idx
-            };
-
-            // Handle the case for the last section
-            if sections.len() > effective_idx {
-                let end_byte = sections
-                    .get(effective_idx + 1)
-                    .map_or(text_content.len(), |s| s.byte_index);
-                returned_chunks
-                    .push(text_content[sections[effective_idx].byte_index..end_byte].to_string());
-            }
-        }
+        let returned_chunks = expand_sections(&document.contents, &reranked_chunks);
 
         if returned_chunks.is_empty() {
             log::debug!(
@@ -650,7 +611,7 @@ async fn process_document(
                 preview(query),
                 document.filename
             );
-            return Ok(reranked_chunks);
+            return Ok(reranked_chunks.into_iter().map(|c| c.content).collect());
         }
 
         log::debug!(
@@ -659,17 +620,8 @@ async fn process_document(
             reranked_chunks.len(),
             returned_chunks.len()
         );
-        let result = call_subagent(
-            query,
-            &returned_chunks
-                .iter()
-                .map(String::as_str)
-                .collect::<Vec<_>>(),
-            &document.summary,
-            client,
-            cost_tx,
-        )
-        .await?;
+        let result =
+            call_subagent(query, &returned_chunks, &document.summary, client, cost_tx).await?;
 
         // TODO: This is terribly hacky, and is just a stupid way to do this in general.
         // However, the right solution is to use structured outputs (see the other todo in this
@@ -687,8 +639,84 @@ async fn process_document(
 
         Ok(agent_chunks)
     } else {
-        Ok(reranked_chunks)
+        Ok(reranked_chunks.into_iter().map(|c| c.content).collect())
     }
+}
+
+/// Choose the sections of a document to give the hybrid agent, given the chunks retrieval kept.
+///
+/// Each chunk counts toward the section it starts in. A section holding at least
+/// `ZOOM_OUT_THRESHOLD` (currently: 0.25) of the chunks is replaced by its parent, so the agent
+/// sees the surrounding context. The document title (level 0) is never a zoom-out target, since
+/// its text is the whole document. A chosen section's text runs to the next section at the same
+/// level or higher, so it includes its subsections. A section whose ancestor is also chosen is
+/// skipped, because the ancestor's text already contains it.
+///
+/// `contents.sections` must be sorted by `byte_index`, as `extract_text` returns them.
+///
+/// # Arguments
+///
+/// * `contents` - The parsed document the chunks came from.
+/// * `chunks` - The chunks retrieval kept, in any order.
+///
+/// # Returns
+///
+/// The text of each chosen section, each once and in document order. The list is empty when
+/// `contents` has no sections.
+fn expand_sections<'a>(contents: &'a ExtractedContent, chunks: &[DocumentChunk]) -> Vec<&'a str> {
+    let sections = &contents.sections;
+    let text = &contents.text_content;
+
+    if sections.is_empty() {
+        return Vec::new();
+    }
+
+    let mut section_counts: HashMap<usize, usize> = HashMap::new();
+
+    for chunk in chunks {
+        let section_idx = sections
+            .partition_point(|sec| sec.byte_index <= chunk.byte_range.0)
+            .saturating_sub(1);
+        *section_counts.entry(section_idx).or_insert(0) += 1;
+    }
+
+    let total = chunks.len() as f32;
+    let chosen: BTreeSet<usize> = section_counts
+        .into_iter()
+        .map(|(idx, count)| {
+            let parent = sections[idx]
+                .parent_idx
+                .filter(|&parent| sections[parent].level > 0);
+
+            match parent {
+                Some(parent) if count as f32 / total >= ZOOM_OUT_THRESHOLD => parent,
+                _ => idx,
+            }
+        })
+        .collect();
+
+    let mut texts = Vec::new();
+    // Sections are visited in document order, so an ancestor is always visited before the
+    // sections inside it, and those start before the end of its text.
+    let mut covered_until = 0;
+
+    for idx in chosen {
+        let start = sections[idx].byte_index;
+
+        if start < covered_until {
+            continue;
+        }
+
+        let end = sections[idx + 1..]
+            .iter()
+            .find(|sec| sec.level <= sections[idx].level)
+            .map_or(text.len(), |sec| sec.byte_index);
+
+        texts.push(&text[start..end]);
+        covered_until = end;
+    }
+
+    texts
 }
 
 /// Result of the [`QueryDocumentsTool`].
@@ -1235,13 +1263,60 @@ mod tests {
         }
     }
 
-    fn make_section(byte_index: usize) -> SectionBoundary {
+    fn make_section(byte_index: usize, level: usize, parent_idx: Option<usize>) -> SectionBoundary {
         SectionBoundary {
             page_number: 0,
             byte_index,
-            level: 1,
-            parent_idx: None,
+            level,
+            parent_idx,
             font_size: 12.0,
+        }
+    }
+
+    #[test]
+    fn test_expand_sections() {
+        let contents = ExtractedContent {
+            text_content: "Title     1 Intro   2 Method  2.1 Data  2.2 Model 3 Results ".into(),
+            sections: vec![
+                make_section(0, 0, None),
+                make_section(10, 1, Some(0)),
+                make_section(20, 1, Some(0)),
+                make_section(30, 2, Some(2)),
+                make_section(40, 2, Some(2)),
+                make_section(50, 1, Some(0)),
+            ],
+            page_count: 1,
+        };
+        let chunk_at = |start: usize| DocumentChunk {
+            chunk_id: 1,
+            chunk_count: 1,
+            content: String::new(),
+            byte_range: (start, start + 5),
+            page_range: (1, 1),
+            strategy: ChunkingStrategy::SectionBased(2048),
+        };
+        let cases: [(&[usize], &[&str]); 4] = [
+            // A busy subsection zooms out to its parent, subsections included.
+            (&[30, 35], &["2 Method  2.1 Data  2.2 Model "]),
+            // Two subsections of one parent give one copy of the parent.
+            (&[30, 40], &["2 Method  2.1 Data  2.2 Model "]),
+            // A top-level section does not zoom out to the title.
+            (&[10, 15], &["1 Intro   "]),
+            // Below the threshold, sections stay as they are; "2.1" is skipped because "2" holds
+            // it, and the output is in document order.
+            (
+                &[50, 30, 20, 10, 10, 10, 10, 10],
+                &["1 Intro   ", "2 Method  2.1 Data  2.2 Model ", "3 Results "],
+            ),
+        ];
+
+        for (starts, expected) in cases {
+            let chunks: Vec<DocumentChunk> = starts.iter().map(|&start| chunk_at(start)).collect();
+            assert_eq!(
+                expand_sections(&contents, &chunks),
+                expected,
+                "chunks at {starts:?}"
+            );
         }
     }
 
@@ -1294,7 +1369,10 @@ mod tests {
         // "introduction" at 2000, beyond max_summary_sec_pos=1000
         // Section at byte 200, next section at byte 500 (diff=300 >= min_summary_sec_len=100)
         let text = format!("{}introduction", "x".repeat(2000));
-        let doc = make_doc(&text, vec![make_section(200), make_section(500)]);
+        let doc = make_doc(
+            &text,
+            vec![make_section(200, 1, None), make_section(500, 1, None)],
+        );
         let config = SummaryIndexConfig::default();
         let idx = get_summary_end_index(&doc.contents, config);
 
@@ -1305,7 +1383,10 @@ mod tests {
     #[test]
     fn test_summary_end_index_no_introduction_uses_sections() {
         let text = "x".repeat(2000);
-        let doc = make_doc(&text, vec![make_section(100), make_section(400)]);
+        let doc = make_doc(
+            &text,
+            vec![make_section(100, 1, None), make_section(400, 1, None)],
+        );
         let config = SummaryIndexConfig::default();
         let idx = get_summary_end_index(&doc.contents, config);
 
@@ -1316,7 +1397,10 @@ mod tests {
     fn test_summary_end_index_no_introduction_section_too_small() {
         // Section gap is 10 < min_summary_sec_len=100, so falls through to the default
         let text = "x".repeat(2000);
-        let doc = make_doc(&text, vec![make_section(100), make_section(110)]);
+        let doc = make_doc(
+            &text,
+            vec![make_section(100, 1, None), make_section(110, 1, None)],
+        );
         let config = SummaryIndexConfig::default();
         let idx = get_summary_end_index(&doc.contents, config);
 
@@ -1349,7 +1433,10 @@ mod tests {
     fn test_summary_end_index_section_beyond_threshold_skipped() {
         // Section starts at 1500, beyond max_summary_sec_pos=1000, so no valid pair found
         let text = "x".repeat(3000);
-        let doc = make_doc(&text, vec![make_section(1500), make_section(2000)]);
+        let doc = make_doc(
+            &text,
+            vec![make_section(1500, 1, None), make_section(2000, 1, None)],
+        );
         let config = SummaryIndexConfig::default();
         let idx = get_summary_end_index(&doc.contents, config);
 
