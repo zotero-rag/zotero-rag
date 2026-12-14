@@ -416,7 +416,15 @@ pub(crate) async fn fetch_paper(
         return Err(format!("arXiv returned {status} for the PDF of {id}"));
     }
 
-    let mut bytes = Vec::new();
+    let content_length = response.content_length();
+    if let Some(length) = content_length
+        && length > MAX_PDF_BYTES as u64
+    {
+        return Err(format!("The PDF of {id} is larger than 20 MiB"));
+    }
+
+    let capacity = content_length.unwrap_or(MAX_PDF_BYTES as u64) as usize;
+    let mut bytes = Vec::with_capacity(capacity);
 
     while let Some(chunk) = response
         .chunk()
