@@ -188,7 +188,7 @@ where
                         .map_or("Unknown".into(), |v| v.join(", "));
 
                     format!(
-                        "Title: {}\nAuthors: {}\nItem ID: {}\n",
+                        "Title: {}\nAuthors: {}\nItem ID: {}",
                         item.metadata.title, authors, item.metadata.library_key
                     )
                 })

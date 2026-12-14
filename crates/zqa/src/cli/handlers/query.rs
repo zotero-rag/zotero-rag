@@ -197,7 +197,6 @@ fn build_query_tools(
     let mut tools: Vec<Box<dyn Tool>> = vec![
         Box::new(retrieval_tool.timed(status_tx.clone())),
         Box::new(summarization_tool.timed(status_tx.clone())),
-        Box::new(ArxivSearchTool::default().timed(status_tx.clone())),
     ];
     let document_tools = get_user_document_tools(ctx, status_tx, cost_tx)?;
     tools.extend(document_tools);
