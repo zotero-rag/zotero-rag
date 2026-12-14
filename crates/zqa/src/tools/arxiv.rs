@@ -1,19 +1,24 @@
 //! Tool for searching and retrieving from arXiv.
 
 use std::future::Future;
+use std::io::Write;
 use std::pin::Pin;
 use std::time::Duration;
 
 use reqwest::StatusCode;
+use reqwest::header::USER_AGENT;
 use schemars::{JsonSchema, schema_for};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::Mutex;
 use tokio::time::Instant;
+use zqa_pdftools::parse::{ExtractedContent, extract_text};
 use zqa_rag::llm::tools::Tool;
 
 /// Default limit sent to the search endpoint
 const DEFAULT_ARXIV_LIMIT: usize = 10;
+/// Largest PDF [`fetch_paper`] downloads, in bytes.
+const MAX_PDF_BYTES: usize = 20 * 1024 * 1024;
 /// Maximum placed on the `limit` parameter.
 const MAX_ARXIV_LIMIT: usize = 50;
 
@@ -373,6 +378,73 @@ impl Tool for ArxivSearchTool {
     }
 }
 
+/// Download the PDF of an arXiv paper and parse it with `zqa-pdftools`.
+///
+/// `arxiv.org` asks automated clients to go easy, so callers should download papers one at a time.
+/// Downloads stop once the body passes 20 MiB. The PDF is written to a temporary file, which is
+/// deleted after parsing, because `extract_text` reads from a path.
+///
+/// # Arguments
+///
+/// * `client` - The HTTP client to download with.
+/// * `id` - The arXiv ID, with or without a version, e.g., `1706.03762v7` or `hep-th/9901001`.
+///
+/// # Returns
+///
+/// The parsed paper, with its text, section boundaries, and page count.
+///
+/// # Errors
+///
+/// Returns an error message if the download fails or returns a non-success status, the PDF is
+/// larger than 20 MiB, or the PDF cannot be parsed.
+pub async fn fetch_paper(client: &reqwest::Client, id: &str) -> Result<ExtractedContent, String> {
+    let mut response = client
+        .get(format!("https://arxiv.org/pdf/{id}"))
+        .header(USER_AGENT, concat!("zqa/", env!("CARGO_PKG_VERSION")))
+        .send()
+        .await
+        .map_err(|e| format!("Could not download the PDF of {id}: {e}"))?;
+    let status = response.status();
+
+    if !status.is_success() {
+        return Err(format!("arXiv returned {status} for the PDF of {id}"));
+    }
+
+    let mut bytes = Vec::new();
+
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|e| format!("Could not download the PDF of {id}: {e}"))?
+    {
+        if bytes.len() + chunk.len() > MAX_PDF_BYTES {
+            return Err(format!("The PDF of {id} is larger than 20 MiB"));
+        }
+
+        bytes.extend_from_slice(&chunk);
+    }
+
+    let id = id.to_string();
+
+    tokio::task::spawn_blocking(move || {
+        let mut file = tempfile::Builder::new()
+            .suffix(".pdf")
+            .tempfile()
+            .map_err(|e| format!("Could not create a temporary file for {id}: {e}"))?;
+        file.write_all(&bytes)
+            .map_err(|e| format!("Could not write the PDF of {id}: {e}"))?;
+
+        let path = file
+            .path()
+            .to_str()
+            .ok_or_else(|| format!("The temporary path for {id} is not valid UTF-8"))?;
+
+        extract_text(path).map_err(|e| format!("Could not parse the PDF of {id}: {e}"))
+    })
+    .await
+    .map_err(|e| format!("Parsing the PDF failed: {e}"))?
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -526,5 +598,11 @@ mod tests {
 
         assert_ne!(first["results"], json!([]));
         assert_eq!(first, second);
+
+        let id = first["results"][0]["id"].as_str().unwrap();
+        let paper = fetch_paper(&reqwest::Client::new(), id).await.unwrap();
+
+        assert!(paper.page_count > 0);
+        assert_ne!(paper.sections, vec![]);
     }
 }
