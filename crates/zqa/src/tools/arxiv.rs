@@ -359,7 +359,7 @@ impl Tool for ArxivSearchTool {
 
             // Rudimentary check for invalid categories
             if let Some(cat) = input.category.as_deref() && // meow :3
-                cat.contains(|c| ['(', ')'].contains(&c) || c.is_whitespace())
+                cat.trim().contains(|c| ['(', ')'].contains(&c) || c.is_whitespace())
             {
                 return Err(format!(
                     "Invalid category {cat}; use a single arXiv category such as `cs.LG` per query."
