@@ -647,10 +647,11 @@ async fn process_document(
 ///
 /// Each chunk counts toward every section it overlaps, since one chunk can hold several short
 /// sections. A section that at least `ZOOM_OUT_THRESHOLD` (currently: 0.25) of the chunks overlap
-/// is replaced by its parent, so the agent sees the surrounding context. The document title
-/// (level 0) is never a zoom-out target, since its text is the whole document. A chosen section's
-/// text runs to the next section at the same level or higher, so it includes its subsections. A
-/// section whose ancestor is also chosen is skipped, since the ancestor's text contains it.
+/// is replaced by its parent, so the agent sees the surrounding context. A chosen section's text
+/// runs to the next section at the same level or higher, so it includes its subsections. The document
+/// title (level 0) is the exception: its subsections are the whole document, so it is never a
+/// zoom-out target, and when chosen directly, its text ends at the next section. A section whose
+/// ancestor is also chosen is skipped, because the ancestor's text already contains it.
 ///
 /// `contents.sections` must be sorted by `byte_index`, as `extract_text` returns them.
 ///
@@ -714,10 +715,14 @@ fn expand_sections<'a>(contents: &'a ExtractedContent, chunks: &[DocumentChunk])
             continue;
         }
 
-        let end = sections[idx + 1..]
-            .iter()
-            .find(|sec| sec.level <= sections[idx].level)
-            .map_or(text.len(), |sec| sec.byte_index);
+        let level = sections[idx].level;
+        let rest = &sections[idx + 1..];
+        let next = if level == 0 {
+            rest.first()
+        } else {
+            rest.iter().find(|sec| sec.level <= level)
+        };
+        let end = next.map_or(text.len(), |sec| sec.byte_index);
 
         texts.push(&text[start..end]);
         covered_until = end;
@@ -1305,7 +1310,7 @@ mod tests {
             page_range: (1, 1),
             strategy: ChunkingStrategy::SectionBased(2048),
         };
-        let cases: [Case; 5] = [
+        let cases: [Case; 6] = [
             // A busy subsection zooms out to its parent, subsections included.
             (&[(30, 35), (35, 40)], &["2 Method  2.1 Data  2.2 Model "]),
             // Two subsections of one parent give one copy of the parent.
@@ -1332,6 +1337,8 @@ mod tests {
                 &[(45, 55)],
                 &["2 Method  2.1 Data  2.2 Model ", "3 Results "],
             ),
+            // A title chosen directly gives only its own text, not the whole document.
+            (&[(0, 5), (50, 55)], &["Title     ", "3 Results "]),
         ];
 
         for (ranges, expected) in cases {
