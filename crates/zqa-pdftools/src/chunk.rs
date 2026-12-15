@@ -34,9 +34,9 @@ pub enum ChunkingStrategy {
     /// Store the entire document in one chunk. This is the simplest strategy and works quite well
     /// with providers such as Voyage AI and Cohere that perform truncation for you.
     WholeDocument,
-    /// Chunk by sections, splitting a section into several chunks when it is longer than the
-    /// limit. Chunks never span two sections. Takes the maximum number of characters (Unicode
-    /// scalar values, not bytes or tokens) per chunk.
+    /// Chunk by sections. Adjacent sections that fit within the limit together share a chunk, and
+    /// a section longer than the limit is split into several chunks. Takes the maximum number of
+    /// characters (Unicode scalar values, not bytes or tokens) per chunk.
     SectionBased(usize),
 }
 
@@ -153,37 +153,58 @@ impl Chunker {
                     return chunks;
                 }
 
-                let mut running_count = 0;
-                let mut chunks: Vec<DocumentChunk> = sections
-                    .iter()
-                    .enumerate()
-                    .flat_map(|(i, sec)| {
-                        // Calculate the end byte: either the start of the next section, or end of text
-                        let byte_end = sections
-                            .get(i + 1)
-                            .map_or(text_len, |next_sec| next_sec.byte_index);
+                let text = &self.content.text_content;
+                let section_end =
+                    |i: usize| sections.get(i + 1).map_or(text_len, |next| next.byte_index);
 
-                        // Calculate the end page: either the page of the next section, or last page
+                // Group adjacent sections into runs that fit within `max_chars` together. A section
+                // longer than `max_chars` forms a run of its own, which `chunk_text` splits.
+                let mut runs = Vec::new();
+                let mut run_first = 0;
+                let mut run_chars = 0;
+
+                for (i, sec) in sections.iter().enumerate() {
+                    let chars = text[sec.byte_index..section_end(i)].chars().count();
+
+                    if i > run_first && run_chars + chars > *max_chars {
+                        runs.push((run_first, i - 1));
+                        run_first = i;
+                        run_chars = 0;
+                    }
+
+                    run_chars += chars;
+                }
+
+                runs.push((run_first, sections.len() - 1));
+
+                let mut running_count = 0;
+                let mut chunks: Vec<DocumentChunk> = runs
+                    .into_iter()
+                    .flat_map(|(first, last)| {
+                        let byte_start = sections[first].byte_index;
+
+                        // The run ends on the page before the next section starts, or on the last
+                        // page.
                         let page_end = sections
-                            .get(i + 1)
-                            .map_or(self.content.page_count, |next_sec| {
-                                next_sec.page_number.saturating_sub(1)
+                            .get(last + 1)
+                            .map_or(self.content.page_count, |next| {
+                                next.page_number.saturating_sub(1)
                             });
 
-                        let section_chunks = Chunker::chunk_text(
-                            &self.content.text_content[sec.byte_index..byte_end],
+                        let run_chunks = Chunker::chunk_text(
+                            &text[byte_start..section_end(last)],
                             *max_chars,
                             running_count + 1,
-                            sec.byte_index,
-                            (sec.page_number, page_end),
+                            byte_start,
+                            (sections[first].page_number, page_end),
                         );
-                        running_count += section_chunks.len();
+                        running_count += run_chunks.len();
 
-                        section_chunks
+                        run_chunks
                     })
                     .collect();
 
-                // chunk_text only knows the count within its own section; patch every chunk
+                // chunk_text only knows the count within its own run; patch every chunk
                 // with the true document-wide total now that we have it.
                 let total = chunks.len();
                 log::debug!("Section-based chunking produced {total} chunks");
@@ -317,11 +338,15 @@ mod tests {
         ];
 
         let content = create_content_with_sections(text, sections, 1);
-        let chunker = Chunker::new(content, ChunkingStrategy::SectionBased(100));
 
-        let chunks = chunker.chunk();
+        // With a large budget, both sections fit in one chunk
+        let chunks = Chunker::new(content.clone(), ChunkingStrategy::SectionBased(100)).chunk();
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].content, text);
+        assert_eq!(chunks[0].byte_range, (0, text.len()));
 
-        // With a large budget, each section should be its own chunk
+        // When they don't fit together, each section is its own chunk
+        let chunks = Chunker::new(content, ChunkingStrategy::SectionBased(30)).chunk();
         assert_eq!(chunks.len(), 2);
 
         // First section
@@ -461,9 +486,9 @@ mod tests {
         ];
 
         let content = create_content_with_sections(text, sections, 3);
-        let chunker = Chunker::new(content, ChunkingStrategy::SectionBased(100));
 
-        let chunks = chunker.chunk();
+        // Each section is 16 characters or fewer, so a budget of 16 keeps them apart
+        let chunks = Chunker::new(content.clone(), ChunkingStrategy::SectionBased(16)).chunk();
 
         assert_eq!(chunks.len(), 3);
 
@@ -471,6 +496,12 @@ mod tests {
         assert_eq!(chunks[0].page_range, (1, 1)); // Page 1, ends before page 2 section
         assert_eq!(chunks[1].page_range, (2, 2)); // Page 2, ends before page 3 section
         assert_eq!(chunks[2].page_range, (3, 3)); // Page 3, last section
+
+        // Merged sections span the pages of all of them
+        let chunks = Chunker::new(content, ChunkingStrategy::SectionBased(100)).chunk();
+
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].page_range, (1, 3));
     }
 
     #[test]
