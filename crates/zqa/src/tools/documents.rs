@@ -654,7 +654,9 @@ async fn process_document(
 /// zoom-out target, and when chosen directly, its text ends at the next section. A section whose
 /// ancestor is also chosen is skipped, because the ancestor's text already contains it.
 ///
-/// `contents.sections` must be sorted by `byte_index`, as `extract_text` returns them.
+/// Section 0 starts at byte 0, so text before the first heading, such as an abstract under an
+/// undetected title, belongs to it, as it does in the chunker. `contents.sections` must be sorted
+/// by `byte_index`, as `extract_text` returns them.
 ///
 /// # Arguments
 ///
@@ -677,12 +679,12 @@ fn expand_sections<'a>(contents: &'a ExtractedContent, chunks: &[DocumentChunk])
 
     for chunk in chunks {
         let (start, end) = chunk.byte_range;
-        // The sections from the one containing `start` to the last one starting before `end`. A
-        // chunk entirely before the first section overlaps none.
+        // The sections from the one containing `start` to the last one starting before `end`.
+        // Section 0 starts at byte 0, so every chunk overlaps at least one section.
         let first = sections
             .partition_point(|sec| sec.byte_index <= start)
             .saturating_sub(1);
-        let last = sections.partition_point(|sec| sec.byte_index < end);
+        let last = sections[1..].partition_point(|sec| sec.byte_index < end) + 1;
 
         for section_idx in first..last {
             *section_counts.entry(section_idx).or_insert(0) += 1;
@@ -710,7 +712,13 @@ fn expand_sections<'a>(contents: &'a ExtractedContent, chunks: &[DocumentChunk])
     let mut covered_until = 0;
 
     for idx in chosen {
-        let start = sections[idx].byte_index;
+        // NOTE: `Chunker::chunk` in `zqa-pdftools` also starts section 0 at byte 0, so text before
+        // the first heading is chunked with it. Maintainers should keep the two rules in step.
+        let start = if idx == 0 {
+            0
+        } else {
+            sections[idx].byte_index
+        };
 
         if start < covered_until {
             continue;
@@ -1350,6 +1358,19 @@ mod tests {
                 "chunks at {ranges:?}"
             );
         }
+
+        // Text before the first heading belongs to section 0, so a chunk there counts toward it
+        // and section 0's text includes it.
+        let contents = ExtractedContent {
+            text_content: "Abstract. 1 Intro   2 Method  ".into(),
+            sections: vec![make_section(10, 1, None), make_section(20, 1, None)],
+            page_count: 1,
+        };
+        let chunks = [chunk_at((0, 5)), chunk_at((20, 25))];
+        assert_eq!(
+            expand_sections(&contents, &chunks),
+            ["Abstract. 1 Intro   ", "2 Method  "]
+        );
     }
 
     #[test]
