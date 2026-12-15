@@ -34,8 +34,9 @@ pub enum ChunkingStrategy {
     /// Store the entire document in one chunk. This is the simplest strategy and works quite well
     /// with providers such as Voyage AI and Cohere that perform truncation for you.
     WholeDocument,
-    /// Chunk by sections, merging sections where possible and splitting sections where forced to.
-    /// Takes a `usize` describing the max token count per chunk.
+    /// Chunk by sections, splitting a section into several chunks when it is longer than the
+    /// limit. Chunks never span two sections. Takes the maximum number of characters (Unicode
+    /// scalar values, not bytes or tokens) per chunk.
     SectionBased(usize),
 }
 
@@ -130,17 +131,17 @@ impl Chunker {
                     strategy: ChunkingStrategy::WholeDocument,
                 }]
             }
-            ChunkingStrategy::SectionBased(max_tok) => {
+            ChunkingStrategy::SectionBased(max_chars) => {
                 let text_len = self.content.text_content.len();
                 let mut sections: Vec<_> = self.content.sections.iter().collect();
                 sections.sort_by_key(|s| s.byte_index);
                 let sections = sections;
 
                 if sections.is_empty() {
-                    // Treat entire doc as one section and chunk by `max_tok`.
+                    // Treat entire doc as one section and chunk by `max_chars`.
                     let chunks = Chunker::chunk_text(
                         &self.content.text_content,
-                        *max_tok,
+                        *max_chars,
                         1,
                         0,
                         (1, self.content.page_count),
@@ -171,7 +172,7 @@ impl Chunker {
 
                         let section_chunks = Chunker::chunk_text(
                             &self.content.text_content[sec.byte_index..byte_end],
-                            *max_tok,
+                            *max_chars,
                             running_count + 1,
                             sec.byte_index,
                             (sec.page_number, page_end),
