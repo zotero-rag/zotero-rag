@@ -187,6 +187,13 @@ impl Chunker {
                     .into_iter()
                     .flat_map(|(first, last)| {
                         let byte_start = section_start(first);
+                        // The first run starts at byte 0, so it starts on the first page, as the
+                        // no-sections fallback does.
+                        let page_start = if first == 0 {
+                            1
+                        } else {
+                            sections[first].page_number
+                        };
 
                         // The run ends on the page before the next section starts, or on the last
                         // page.
@@ -201,7 +208,7 @@ impl Chunker {
                             *max_chars,
                             running_count + 1,
                             byte_start,
-                            (sections[first].page_number, page_end),
+                            (page_start, page_end),
                         );
                         running_count += run_chunks.len();
 
@@ -522,6 +529,21 @@ mod tests {
 
         assert_eq!(chunks.len(), 1);
         assert_eq!(chunks[0].page_range, (1, 3));
+
+        // Text before a first section on page 2 makes the first chunk start on page 1
+        let text = "Front matter.   Section text.";
+        let sections = vec![SectionBoundary {
+            page_number: 2,
+            byte_index: 16,
+            level: 0,
+            parent_idx: None,
+            font_size: 14.0,
+        }];
+        let content = create_content_with_sections(text, sections, 2);
+        let chunks = Chunker::new(content, ChunkingStrategy::SectionBased(100)).chunk();
+
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].page_range, (1, 2));
     }
 
     #[test]
