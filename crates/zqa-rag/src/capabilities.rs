@@ -80,12 +80,14 @@ impl EmbeddingProvider {
             EmbeddingProvider::Cohere | EmbeddingProvider::VoyageAI => {
                 ChunkingStrategy::WholeDocument
             }
-            // include a buffer for approximation errors
-            EmbeddingProvider::OpenAI => ChunkingStrategy::SectionBased(7500),
-            // include a buffer for approximation errors; actual limit is 2048
-            // for local models, 2048 is a reasonable guess for *most* local embedding models
+            // `SectionBased` counts characters. PDF text with equations, references, and tables can
+            // tokenize at about 2 characters per token, so these stay under each provider's token
+            // limit with some margin. OpenAI's limit is 8191 tokens.
+            EmbeddingProvider::OpenAI => ChunkingStrategy::SectionBased(15_000),
+            // Gemini's limit is 2048 tokens, which is also a reasonable guess for *most* local
+            // embedding models.
             EmbeddingProvider::Gemini | EmbeddingProvider::Ollama => {
-                ChunkingStrategy::SectionBased(1500)
+                ChunkingStrategy::SectionBased(3_500)
             }
         }
     }
