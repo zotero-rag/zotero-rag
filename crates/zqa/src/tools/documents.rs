@@ -354,8 +354,9 @@ async fn call_subagent(
 ///
 /// # Returns
 ///
-/// The kept chunks, most relevant first when a reranker is configured and in document order
-/// otherwise. Each keeps its `byte_range` into `contents.text_content`.
+/// The kept chunks, most relevant first when a reranker is configured. Without a reranker, chunks
+/// are in document order when any pass the score threshold, and in descending similarity order
+/// when the fallback is used. Each keeps its `byte_range` into `contents.text_content`.
 ///
 /// # Errors
 ///
@@ -385,7 +386,7 @@ async fn embedding_retrieval(
 
     let provider = get_embedding_provider_with_config(embedding_config)?;
     let embedded = provider
-        .embed_documents(Arc::new(StringArray::from(chunk_texts.clone())))
+        .embed_documents(Arc::new(StringArray::from_iter_values(&chunk_texts)))
         .await?;
 
     let chunk_embeddings = embedded.embeddings.as_fixed_size_list();
