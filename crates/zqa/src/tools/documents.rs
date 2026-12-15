@@ -645,12 +645,12 @@ async fn process_document(
 
 /// Choose the sections of a document to give the hybrid agent, given the chunks retrieval kept.
 ///
-/// Each chunk counts toward the section it starts in. A section holding at least
-/// `ZOOM_OUT_THRESHOLD` (currently: 0.25) of the chunks is replaced by its parent, so the agent
-/// sees the surrounding context. The document title (level 0) is never a zoom-out target, since
-/// its text is the whole document. A chosen section's text runs to the next section at the same
-/// level or higher, so it includes its subsections. A section whose ancestor is also chosen is
-/// skipped, because the ancestor's text already contains it.
+/// Each chunk counts toward every section it overlaps, since one chunk can hold several short
+/// sections. A section that at least `ZOOM_OUT_THRESHOLD` (currently: 0.25) of the chunks overlap
+/// is replaced by its parent, so the agent sees the surrounding context. The document title
+/// (level 0) is never a zoom-out target, since its text is the whole document. A chosen section's
+/// text runs to the next section at the same level or higher, so it includes its subsections. A
+/// section whose ancestor is also chosen is skipped, since the ancestor's text contains it.
 ///
 /// `contents.sections` must be sorted by `byte_index`, as `extract_text` returns them.
 ///
@@ -674,10 +674,17 @@ fn expand_sections<'a>(contents: &'a ExtractedContent, chunks: &[DocumentChunk])
     let mut section_counts: HashMap<usize, usize> = HashMap::new();
 
     for chunk in chunks {
-        let section_idx = sections
-            .partition_point(|sec| sec.byte_index <= chunk.byte_range.0)
+        let (start, end) = chunk.byte_range;
+        // The sections from the one containing `start` to the last one starting before `end`. A
+        // chunk entirely before the first section overlaps none.
+        let first = sections
+            .partition_point(|sec| sec.byte_index <= start)
             .saturating_sub(1);
-        *section_counts.entry(section_idx).or_insert(0) += 1;
+        let last = sections.partition_point(|sec| sec.byte_index < end);
+
+        for section_idx in first..last {
+            *section_counts.entry(section_idx).or_insert(0) += 1;
+        }
     }
 
     let total = chunks.len() as f32;
@@ -1275,6 +1282,9 @@ mod tests {
 
     #[test]
     fn test_expand_sections() {
+        // The kept chunks' byte ranges, and the section texts expected for them.
+        type Case<'a> = (&'a [(usize, usize)], &'a [&'a str]);
+
         let contents = ExtractedContent {
             text_content: "Title     1 Intro   2 Method  2.1 Data  2.2 Model 3 Results ".into(),
             sections: vec![
@@ -1287,35 +1297,49 @@ mod tests {
             ],
             page_count: 1,
         };
-        let chunk_at = |start: usize| DocumentChunk {
+        let chunk_at = |byte_range: (usize, usize)| DocumentChunk {
             chunk_id: 1,
             chunk_count: 1,
             content: String::new(),
-            byte_range: (start, start + 5),
+            byte_range,
             page_range: (1, 1),
             strategy: ChunkingStrategy::SectionBased(2048),
         };
-        let cases: [(&[usize], &[&str]); 4] = [
+        let cases: [Case; 5] = [
             // A busy subsection zooms out to its parent, subsections included.
-            (&[30, 35], &["2 Method  2.1 Data  2.2 Model "]),
+            (&[(30, 35), (35, 40)], &["2 Method  2.1 Data  2.2 Model "]),
             // Two subsections of one parent give one copy of the parent.
-            (&[30, 40], &["2 Method  2.1 Data  2.2 Model "]),
+            (&[(30, 35), (40, 45)], &["2 Method  2.1 Data  2.2 Model "]),
             // A top-level section does not zoom out to the title.
-            (&[10, 15], &["1 Intro   "]),
+            (&[(10, 15), (15, 20)], &["1 Intro   "]),
             // Below the threshold, sections stay as they are; "2.1" is skipped because "2" holds
             // it, and the output is in document order.
             (
-                &[50, 30, 20, 10, 10, 10, 10, 10],
+                &[
+                    (50, 55),
+                    (30, 35),
+                    (20, 25),
+                    (10, 15),
+                    (10, 15),
+                    (10, 15),
+                    (10, 15),
+                    (10, 15),
+                ],
                 &["1 Intro   ", "2 Method  2.1 Data  2.2 Model ", "3 Results "],
+            ),
+            // A chunk spanning two sections counts toward both.
+            (
+                &[(45, 55)],
+                &["2 Method  2.1 Data  2.2 Model ", "3 Results "],
             ),
         ];
 
-        for (starts, expected) in cases {
-            let chunks: Vec<DocumentChunk> = starts.iter().map(|&start| chunk_at(start)).collect();
+        for (ranges, expected) in cases {
+            let chunks: Vec<DocumentChunk> = ranges.iter().map(|&range| chunk_at(range)).collect();
             assert_eq!(
                 expand_sections(&contents, &chunks),
                 expected,
-                "chunks at {starts:?}"
+                "chunks at {ranges:?}"
             );
         }
     }
