@@ -154,6 +154,9 @@ impl Chunker {
                 }
 
                 let text = &self.content.text_content;
+                // Text before the first detected heading, such as front matter or an abstract set
+                // in body font, belongs to the first section so that it is chunked too.
+                let section_start = |i: usize| if i == 0 { 0 } else { sections[i].byte_index };
                 let section_end =
                     |i: usize| sections.get(i + 1).map_or(text_len, |next| next.byte_index);
 
@@ -163,8 +166,8 @@ impl Chunker {
                 let mut run_first = 0;
                 let mut run_chars = 0;
 
-                for (i, sec) in sections.iter().enumerate() {
-                    let chars = text[sec.byte_index..section_end(i)].chars().count();
+                for i in 0..sections.len() {
+                    let chars = text[section_start(i)..section_end(i)].chars().count();
 
                     if i > run_first && run_chars + chars > *max_chars {
                         runs.push((run_first, i - 1));
@@ -181,7 +184,7 @@ impl Chunker {
                 let mut chunks: Vec<DocumentChunk> = runs
                     .into_iter()
                     .flat_map(|(first, last)| {
-                        let byte_start = sections[first].byte_index;
+                        let byte_start = section_start(first);
 
                         // The run ends on the page before the next section starts, or on the last
                         // page.
@@ -358,6 +361,21 @@ mod tests {
         assert_eq!(chunks[1].chunk_id, 2);
         assert_eq!(chunks[1].content, "Section 2 content here also.");
         assert_eq!(chunks[1].byte_range, (24, text.len()));
+
+        // Text before the first section is chunked with it
+        let text = "Abstract. Section 1 content.";
+        let sections = vec![SectionBoundary {
+            page_number: 1,
+            byte_index: 10,
+            level: 0,
+            parent_idx: None,
+            font_size: 14.0,
+        }];
+        let content = create_content_with_sections(text, sections, 1);
+        let chunks = Chunker::new(content, ChunkingStrategy::SectionBased(100)).chunk();
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].content, text);
+        assert_eq!(chunks[0].byte_range, (0, text.len()));
     }
 
     #[test]
