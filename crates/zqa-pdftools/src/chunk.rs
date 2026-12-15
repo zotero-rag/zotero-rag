@@ -156,6 +156,8 @@ impl Chunker {
                 let text = &self.content.text_content;
                 // Text before the first detected heading, such as front matter or an abstract set
                 // in body font, belongs to the first section so that it is chunked too.
+                // NOTE: `expand_sections` in `crates/zqa/src/tools/documents.rs` also starts
+                // section 0 at byte 0. Maintainers should keep the two rules in step.
                 let section_start = |i: usize| if i == 0 { 0 } else { sections[i].byte_index };
                 let section_end =
                     |i: usize| sections.get(i + 1).map_or(text_len, |next| next.byte_index);
