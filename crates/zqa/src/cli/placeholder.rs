@@ -1,5 +1,8 @@
+//! Command and PDF completions shared by the chat composer and the readline helper.
+
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::{Arc, RwLock};
 
 use nucleo_matcher::pattern;
@@ -45,33 +48,64 @@ impl PlaceholderText {
     }
 }
 
+/// The part of a PDF reference between the `@` and the caret.
 #[derive(Clone, Copy)]
-struct MentionSpan<'a> {
-    start: usize,
-    query: &'a str,
-    force_quotes: bool,
+pub struct MentionSpan<'a> {
+    /// UTF-8 byte offset immediately after the `@`, before any opening quote.
+    pub start: usize,
+    /// Filename fragment without the opening quote.
+    pub query: &'a str,
+    /// Whether the user started a quoted path.
+    pub force_quotes: bool,
 }
 
-const SLASH_COMMANDS: &[&str] = &[
-    "/batch check",
-    "/batch create",
-    "/checkhealth",
-    "/config",
-    "/docs clear",
-    "/docs list",
-    "/docs remove",
-    "/dedup",
-    "/doctor",
-    "/exit",
-    "/help",
-    "/index",
-    "/new",
-    "/process",
-    "/quit",
-    "/resume",
-    "/search",
-    "/stats",
+/// Command spellings to insert and the descriptions shown alongside them.
+pub const SLASH_COMMANDS: &[(&str, &str)] = &[
+    ("/batch check", "Check the status of submitted batches"),
+    (
+        "/batch create",
+        "Embed your Zotero library using the batch API",
+    ),
+    ("/batch cancel", "Cancel a pending batch by ID"),
+    ("/checkhealth", "Check the health of your LanceDB database"),
+    ("/config", "Show the current configuration"),
+    ("/docs clear", "Remove all documents from this session"),
+    ("/docs list", "List the documents in this session"),
+    ("/docs remove", "Remove a document from this session by key"),
+    ("/dedup", "Remove duplicate items from the database"),
+    ("/doctor", "Explain health check issues and how to fix them"),
+    ("/exit", "Save the conversation and exit"),
+    ("/help", "Show available commands and usage"),
+    ("/index", "Create or update database indices"),
+    ("/new", "Save this conversation and start a new one"),
+    ("/process", "Update the database from your Zotero library"),
+    ("/quit", "Save the conversation and exit"),
+    ("/resume", "Resume a saved conversation"),
+    ("/search", "Search for papers without summarizing them"),
+    ("/stats", "Show database table statistics"),
 ];
+
+/// List PDF filenames in `directory` in a stable order for completion.
+///
+/// # Errors
+///
+/// * `std::io::Error` if the directory cannot be opened. Unreadable entries and names that
+///   cannot be represented in the input are skipped.
+pub fn pdf_filenames(directory: &Path) -> std::io::Result<Vec<String>> {
+    let mut names = std::fs::read_dir(directory)?
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            let path = entry.path();
+            path.extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
+                && path.is_file()
+        })
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .collect::<Vec<_>>();
+
+    names.sort_unstable();
+    Ok(names)
+}
 
 /// Returns the name of the best-match PDF file in the current directory, if any exist.
 /// Matching is performed between `query` and files in the current directory using a fuzzy matcher.
@@ -84,37 +118,20 @@ const SLASH_COMMANDS: &[&str] = &[
 ///
 /// If matches are found, returns the best match; otherwise, returns `None`.
 fn get_best_file_match(query: &str, matcher: &mut nucleo_matcher::Matcher) -> Option<String> {
-    let cwd = std::env::current_dir().ok()?;
-    let files = std::fs::read_dir(&cwd).ok()?;
-
-    let filenames = files
-        .filter_map(std::result::Result::ok)
-        .filter(|f| {
-            f.path()
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
-        })
-        .filter_map(|f| Some(f.path().to_str()?.to_string()))
-        .collect::<Vec<_>>();
-
-    let file_matches = pattern::Pattern::parse(
+    pattern::Pattern::parse(
         query,
         pattern::CaseMatching::Smart,
         pattern::Normalization::Smart,
     )
-    .match_list(filenames, matcher);
-
-    let best = file_matches.first()?.0.clone();
-    let prefix_len = cwd.to_str()?.len() + 1;
-
-    if best.starts_with(cwd.to_str()?) && best.len() >= prefix_len {
-        Some(best[prefix_len..].to_string())
-    } else {
-        Some(best)
-    }
+    .match_list(pdf_filenames(Path::new(".")).ok()?, matcher)
+    .into_iter()
+    .next()
+    .map(|(name, _)| name)
 }
 
-fn format_mention_completion(path: &str, force_quotes: bool) -> String {
+/// Quote a filename when required by the document parser or requested by the user.
+#[must_use]
+pub fn format_mention_completion(path: &str, force_quotes: bool) -> String {
     if force_quotes || path.contains(char::is_whitespace) {
         format!("\"{path}\"")
     } else {
@@ -122,8 +139,12 @@ fn format_mention_completion(path: &str, force_quotes: bool) -> String {
     }
 }
 
-fn get_active_mention(line: &str, pos: usize) -> Option<MentionSpan<'_>> {
-    let prefix = &line[..pos];
+/// Find the unfinished `@` word at UTF-8 byte offset `pos` in `line`.
+///
+/// A mention starts the input or follows whitespace. Only quoted names can span words.
+#[must_use]
+pub fn get_active_mention(line: &str, pos: usize) -> Option<MentionSpan<'_>> {
+    let prefix = line.get(..pos)?;
     let at_pos = prefix.rfind('@')?;
 
     if at_pos > 0
@@ -157,30 +178,6 @@ fn get_active_mention(line: &str, pos: usize) -> Option<MentionSpan<'_>> {
     }
 }
 
-fn get_file_completion_candidates(prefix: &str) -> Option<Vec<String>> {
-    let cwd = std::env::current_dir().ok()?;
-    let mut candidates = std::fs::read_dir(cwd)
-        .ok()?
-        .filter_map(std::result::Result::ok)
-        .filter(|f| {
-            f.path()
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
-        })
-        .filter_map(|f| {
-            let name = f.file_name().into_string().ok()?;
-            if prefix.is_empty() || name.starts_with(prefix) {
-                Some(name)
-            } else {
-                None
-            }
-        })
-        .collect::<Vec<_>>();
-
-    candidates.sort();
-    Some(candidates)
-}
-
 /// Handles completions for the `PlaceholderText` Helper. Note that for showing dimmed
 /// placeholders, we don't need to support completions at all.
 impl Completer for PlaceholderText {
@@ -205,8 +202,8 @@ impl Completer for PlaceholderText {
         if line.starts_with('/') {
             let candidates: Vec<String> = SLASH_COMMANDS
                 .iter()
-                .filter(|cmd| cmd.starts_with(line))
-                .map(std::string::ToString::to_string)
+                .filter(|(cmd, _)| cmd.starts_with(line))
+                .map(|(cmd, _)| (*cmd).to_string())
                 .collect();
             return Ok((0, candidates));
         }
@@ -221,9 +218,10 @@ impl Completer for PlaceholderText {
                 ));
             }
 
-            let candidates = get_file_completion_candidates(mention.query)
+            let candidates = pdf_filenames(Path::new("."))
                 .unwrap_or_default()
                 .into_iter()
+                .filter(|path| path.starts_with(mention.query))
                 .map(|path| format_mention_completion(&path, mention.force_quotes))
                 .collect();
             return Ok((mention.start, candidates));
@@ -248,8 +246,8 @@ impl Hinter for PlaceholderText {
             self.shown_hint.replace(None);
             return SLASH_COMMANDS
                 .iter()
-                .find(|cmd| cmd.starts_with(line) && **cmd != line)
-                .map(|cmd| cmd[pos..].to_string());
+                .find(|(cmd, _)| cmd.starts_with(line) && *cmd != line)
+                .map(|(cmd, _)| cmd[pos..].to_string());
         }
 
         if let Some(mention) = get_active_mention(line, pos) {
