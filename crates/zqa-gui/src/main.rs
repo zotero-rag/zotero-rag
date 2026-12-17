@@ -11,6 +11,7 @@ mod bridge;
 mod prompt_card;
 mod prompts;
 mod settings;
+mod suggestions;
 
 use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
@@ -43,6 +44,7 @@ use prompt_card::{PromptCard, PromptEvent};
 use prompts::PromptRequest;
 use serde_json::Value;
 use settings::SettingsPane;
+use suggestions::Suggestions;
 use tokio::sync::mpsc::UnboundedSender;
 use zqa::io::{EngineEvent, StyledSpan, TextStyle};
 use zqa::state::{SavedChatHistory, UsageMetadata};
@@ -239,6 +241,7 @@ struct ZqaApp {
     /// TODO: A nicety for users would be to go back to a conversation and have their
     /// input remembered.
     input_state: Entity<TextareaState>,
+    suggestions: Option<Suggestions>,
     /// Requests waiting behind the visible question card.
     pending_prompts: VecDeque<PromptRequest>,
     active_prompt: Option<Entity<PromptCard>>,
@@ -311,16 +314,23 @@ impl ZqaApp {
             false
         });
 
-        // Submit on Enter as well as via the button.
         let subscription = cx.subscribe_in(
             &input_state,
             window,
-            |this, _, ev: &InputEvent, window, cx| {
-                if matches!(ev, InputEvent::PressEnter { .. }) {
-                    this.submit(window, cx);
-                }
+            |this, _, ev: &InputEvent, window, cx| match ev {
+                InputEvent::PressEnter { shift: false, .. } => this.submit(window, cx),
+                InputEvent::Change => this.refresh_suggestions(cx),
+                InputEvent::Blur => this.dismiss_suggestions(cx),
+                InputEvent::Focus | InputEvent::PressEnter { shift: true, .. } => {}
             },
         );
+        let selection_observer = cx.observe(&input_state, |this, input, cx| {
+            if let Some(menu) = &this.suggestions
+                && menu.caret_moved(input.read(cx))
+            {
+                this.refresh_suggestions(cx);
+            }
+        });
 
         // Drain engine output on GPUI's executor and fold it into the transcript.
         cx.spawn_in(window, async move |this, cx| {
@@ -429,6 +439,7 @@ impl ZqaApp {
 
         Self {
             input_state,
+            suggestions: None,
             pending_prompts: VecDeque::new(),
             active_prompt: None,
             prompt_subscription: None,
@@ -446,7 +457,7 @@ impl ZqaApp {
             scroll_handle: ScrollHandle::new(),
             cmd_tx,
             cancel_tx,
-            _subscriptions: vec![subscription, settings_observer],
+            _subscriptions: vec![subscription, selection_observer, settings_observer],
         }
     }
 
@@ -805,6 +816,7 @@ impl ZqaApp {
         // and [`finish_command`].
         Self::record_command(&mut self.rows, &mut self.pending_reset, &command);
 
+        self.suggestions = None;
         self.phase = Phase::Running;
         let _ = self.cmd_tx.send(EngineCommand::Dispatch(command));
         self.scroll_handle.scroll_to_bottom();
@@ -1125,6 +1137,8 @@ impl ZqaApp {
 
     /// Apply a sidebar action after its enabled state has been checked.
     fn execute_sidebar_action(&mut self, action: &SidebarAction, cx: &mut Context<Self>) {
+        self.dismiss_suggestions(cx);
+
         match action {
             SidebarAction::Run(command) => {
                 self.pane = Pane::Chat;
@@ -1889,6 +1903,7 @@ impl ZqaApp {
             .child(
                 div().w_full().flex().justify_center().child(
                     div()
+                        .relative()
                         .w_full()
                         .max_w(CONTENT_WIDTH)
                         .rounded_2xl()
@@ -1896,6 +1911,9 @@ impl ZqaApp {
                         .border_color(cx.theme().border)
                         .bg(cx.theme().popover)
                         .p_2()
+                        .when_some(self.suggestions.as_ref(), |card, menu| {
+                            menu.attach(card, cx)
+                        })
                         .child(
                             Textarea::new(&self.input_state)
                                 .appearance(false)
@@ -2202,6 +2220,141 @@ mod tests {
         harness.app.read_with(cx, |app, _| {
             test_eq!(app.phase, Phase::Ready);
             assert!(app.active_prompt.is_none());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn gui_composer_completes_commands_without_submitting(cx: &mut TestAppContext) {
+        let (mut harness, cx) = GuiHarness::new(cx);
+        cx.simulate_resize(size(px(760.), px(520.)));
+        cx.update(|window, cx| window.input("/", cx));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            let popup = window.find("suggestions").bounds();
+            assert!(popup.top() >= px(0.));
+            assert!(popup.bottom() <= window.find("input-state").bounds().top());
+            window.press("up", cx);
+            let last = zqa::cli::placeholder::SLASH_COMMANDS.len() - 1;
+            assert!(window.find(("suggestion", last)).visible());
+            window.press("down", cx);
+            assert!(window.find(("suggestion", 0_usize)).visible());
+            window.press("escape", cx);
+        });
+        cx.run_until_parked();
+
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("suggestions").is_none());
+            window.input("dcs", cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.press("down", cx);
+            window.press("tab", cx);
+        });
+        cx.run_until_parked();
+        harness.app.read_with(cx, |app, cx| {
+            let value = app.input_state.read(cx).value();
+            test_eq!(value.as_ref(), "/docs list ");
+            assert!(app.suggestions.is_none());
+        });
+        assert!(harness.commands.try_recv().is_err());
+
+        cx.update(|window, cx| window.press("enter", cx));
+        cx.run_until_parked();
+        assert!(matches!(
+            harness.commands.try_recv(),
+            Ok(EngineCommand::Dispatch(command)) if command == "/docs list"
+        ));
+    }
+
+    #[gpui_kit::test]
+    fn gui_composer_suggests_only_at_word_boundaries(cx: &mut TestAppContext) {
+        let (harness, cx) = GuiHarness::new(cx);
+        cx.update(|window, cx| window.input("/search papers", cx));
+        cx.run_until_parked();
+        harness
+            .app
+            .read_with(cx, |app, _| assert!(app.suggestions.is_none()));
+
+        cx.update(|window, cx| {
+            window.press(
+                if cfg!(target_os = "macos") {
+                    "cmd-a"
+                } else {
+                    "ctrl-a"
+                },
+                cx,
+            );
+        });
+        cx.update(|window, cx| window.input("See /help or me@example.org", cx));
+        cx.run_until_parked();
+        harness
+            .app
+            .read_with(cx, |app, _| assert!(app.suggestions.is_none()));
+
+        cx.update(|window, cx| {
+            window.press("shift-enter", cx);
+            window.input("@", cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            assert!(window.find("suggestions").visible());
+            window.press("left", cx);
+        });
+        cx.run_until_parked();
+        harness
+            .app
+            .read_with(cx, |app, _| assert!(app.suggestions.is_none()));
+    }
+
+    #[gpui_kit::test]
+    fn gui_composer_completes_a_pdf_in_place(cx: &mut TestAppContext) {
+        let (harness, cx) = GuiHarness::new(cx);
+        cx.update(|window, cx| {
+            window.input("Compare α  now", cx);
+
+            for _ in 0..4 {
+                window.press("left", cx);
+            }
+
+            window.input("@mth", cx);
+        });
+        cx.run_until_parked();
+        harness.app.update(cx, |app, cx| {
+            app.show_pdf_names(
+                Ok(vec!["Another.pdf".into(), "Methods Paper.pdf".into()]),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.click(("suggestion", 0_usize), cx));
+        cx.run_until_parked();
+        harness.app.read_with(cx, |app, cx| {
+            let input = app.input_state.read(cx);
+            let value = input.value();
+            test_eq!(value.as_ref(), "Compare α @\"Methods Paper.pdf\" now");
+            test_eq!(input.cursor(), "Compare α @\"Methods Paper.pdf\"".len());
+            assert!(app.suggestions.is_none());
+        });
+
+        cx.update(|window, cx| window.input(" and @\"Notes.pdf", cx));
+        cx.run_until_parked();
+        harness.app.update(cx, |app, cx| {
+            app.show_pdf_names(Ok(vec!["Notes.pdf".into()]), cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.press("enter", cx));
+        cx.run_until_parked();
+        harness.app.read_with(cx, |app, cx| {
+            let value = app.input_state.read(cx).value();
+            test_eq!(
+                value.as_ref(),
+                "Compare α @\"Methods Paper.pdf\" and @\"Notes.pdf\" now"
+            );
+            test_eq!(app.phase, Phase::Ready);
         });
     }
 
