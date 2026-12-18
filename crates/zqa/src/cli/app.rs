@@ -879,9 +879,9 @@ mod tests {
                 matches!(event, EngineEvent::ToolResponse { name, response: Ok(_), .. } if name == tool)
             })
         };
-        let search = first_success(ARXIV_SEARCH_TOOL_NAME).expect("arXiv was not searched");
-        let fetch = first_success(ARXIV_FETCH_TOOL_NAME).expect("no paper was fetched");
-        let read = first_success(QUERY_DOCUMENTS_TOOL_NAME).expect("the paper was not read");
+        let search = first_success(ARXIV_SEARCH_TOOL_NAME).expect("no arXiv search succeeded");
+        let fetch = first_success(ARXIV_FETCH_TOOL_NAME).expect("no arXiv fetch succeeded");
+        let read = first_success(QUERY_DOCUMENTS_TOOL_NAME).expect("no document query succeeded");
 
         assert!(search < fetch && fetch < read);
         assert!(

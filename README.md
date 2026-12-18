@@ -231,6 +231,8 @@ The binary exposes some options, but most of them are unlikely to be useful at t
 
 To run unit tests, a simple `cargo test` should suffice. Note that some tests are configured to not run in CI by checking for the `CI` environment variable. Similarly, integration tests do not run by default, and are enabled via the `INTEGRATION_TESTS` environment variable.
 
+To see what a full session does, edit the commands in `test_live_session` (in `crates/zqa/src/cli/app.rs`) and run `cargo test -p zqa test_live_session -- --ignored --nocapture`. It uses your own config and API keys, so it costs money, but it runs on a small test library and leaves your own data alone. See [AGENTS.md](AGENTS.md#debugging) for details.
+
 # Reporting issues
 
 To report a bug, please re-run using `--log-level debug` and add the logs to your issue.
