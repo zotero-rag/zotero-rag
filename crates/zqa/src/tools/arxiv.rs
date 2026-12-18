@@ -19,7 +19,7 @@ use tokio::time::Instant;
 use zqa_rag::llm::tools::Tool;
 
 use crate::common::UserDocument;
-use crate::tools::documents::{QUERY_DOCUMENTS_TOOL_NAME, parse_user_document};
+use crate::tools::documents::{DocumentError, QUERY_DOCUMENTS_TOOL_NAME, parse_user_document};
 
 /// The name of [`ArxivSearchTool`], as the model sees it.
 pub(crate) const ARXIV_SEARCH_TOOL_NAME: &str = "arxiv_search_tool";
@@ -558,8 +558,8 @@ impl ArxivFetchTool {
     /// # Returns
     ///
     /// The paper's key in the session's documents, or an error message if the ID is invalid, or the
-    /// PDF cannot be downloaded, cached, or parsed. A PDF that cannot be parsed is removed from the
-    /// cache, so fetching the paper again downloads it again.
+    /// PDF cannot be downloaded, cached, or parsed. A PDF whose text cannot be extracted is removed
+    /// from the cache, so fetching the paper again downloads it again.
     async fn fetch(&self, id: &str) -> Result<String, String> {
         let id = parse_arxiv_id(id)?;
         let key = format!("arxiv:{id}");
@@ -595,7 +595,9 @@ impl ArxivFetchTool {
 
             parse_user_document(&path).map_err(|e| {
                 // The file may be damaged, so remove it to let the next call download a new copy.
-                if let Err(e) = fs::remove_file(&path) {
+                if matches!(e, DocumentError::TextExtractionFailed(_))
+                    && let Err(e) = fs::remove_file(&path)
+                {
                     log::warn!("Could not remove {}: {e}", path.display());
                 }
 
