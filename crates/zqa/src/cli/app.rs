@@ -806,7 +806,7 @@ mod tests {
     /// each event as it arrives.
     ///
     /// The database and state directory are temporary. Tests that call this must be `#[serial]`,
-    /// since it sets `ZQA_STATE_DIR`. No prompts are answered, so a command that asks for input fails.
+    /// since it sets `ZQA_STATE_DIR`.
     ///
     /// # Arguments
     ///
@@ -819,6 +819,7 @@ mod tests {
     /// # Panics
     ///
     /// * If the developer's config can't be loaded, or indexing or a command fails.
+    /// * If a command asks for input, since nothing here can answer it.
     async fn run_live_session(commands: &[&str]) -> (Context, Vec<EngineEvent>) {
         let paths = TestPaths::new();
         let state_dir = tempfile::tempdir().unwrap();
@@ -837,6 +838,16 @@ mod tests {
                     async |ctx| dispatch_command(command, ctx).await,
                     |event| {
                         print!("{event}");
+                        assert!(
+                            !matches!(
+                                event,
+                                EngineEvent::Confirm { .. }
+                                    | EngineEvent::Choose { .. }
+                                    | EngineEvent::Line { .. }
+                                    | EngineEvent::Secret { .. }
+                            ),
+                            "`{command}` asked for input"
+                        );
                         events.push(event);
                     },
                 )
@@ -881,9 +892,35 @@ mod tests {
         };
         let search = first_success(ARXIV_SEARCH_TOOL_NAME).expect("no arXiv search succeeded");
         let fetch = first_success(ARXIV_FETCH_TOOL_NAME).expect("no arXiv fetch succeeded");
-        let read = first_success(QUERY_DOCUMENTS_TOOL_NAME).expect("no document query succeeded");
+        // The document tool also returns `Ok` when reading a document fails, so look for passages.
+        let read = events
+            .iter()
+            .position(|event| {
+                let EngineEvent::ToolResponse {
+                    name,
+                    response: Ok(response),
+                    ..
+                } = event
+                else {
+                    return false;
+                };
 
-        assert!(search < fetch && fetch < read);
+                name == QUERY_DOCUMENTS_TOOL_NAME
+                    && response["results"].as_array().is_some_and(|results| {
+                        results.iter().any(|result| {
+                            result["filename"]
+                                .as_str()
+                                .is_some_and(|name| name.starts_with("arxiv:1706.03762"))
+                                && result["chunks"] != json!([])
+                        })
+                    })
+            })
+            .expect("no passages were read from the paper");
+
+        assert!(
+            search < fetch && fetch < read,
+            "expected search < fetch < read, got {search}, {fetch}, {read}"
+        );
         assert!(
             ctx.state
                 .imports

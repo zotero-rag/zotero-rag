@@ -512,6 +512,10 @@ pub(crate) mod test_support {
         /// Build a [`Context`] bound to these isolated paths that uses the developer's own config
         /// and API keys, so queries call real providers and cost money. Only `#[ignore]`d tests
         /// should use this.
+        ///
+        /// # Panics
+        ///
+        /// * If the config can't be loaded, or has no section for its embedding provider.
         pub(crate) fn live_context(&self) -> Context {
             dotenv::dotenv().ok();
             let config = crate::load_config().unwrap();
