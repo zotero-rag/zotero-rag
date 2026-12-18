@@ -2314,6 +2314,22 @@ mod tests {
             test_eq!(value.as_ref(), "/search list");
             assert!(app.suggestions.is_none());
         });
+
+        for (before, after) in [("/docs", " list"), ("/", "docs remove paper.pdf")] {
+            harness.type_before(before, after, cx);
+            cx.update(|window, cx| window.press("enter", cx));
+            cx.run_until_parked();
+            assert!(matches!(
+                harness.commands.try_recv(),
+                Ok(EngineCommand::Dispatch(command)) if command == format!("{before}{after}")
+            ));
+
+            harness
+                .events
+                .unbounded_send(UiEvent::Done(Ok(true)))
+                .unwrap();
+            cx.run_until_parked();
+        }
     }
 
     #[gpui_kit::test]
