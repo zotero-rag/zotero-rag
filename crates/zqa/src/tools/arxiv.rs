@@ -285,13 +285,11 @@ struct ArxivQueryParams {
 
 /// A tool to search arXiv for papers.
 ///
-/// Requests from one tool are spaced at least three seconds apart, including calls the model
-/// makes in parallel, as the arXiv docs ask.
+/// Requests from this process are sent one at a time and at least three seconds apart, as the arXiv
+/// docs ask. This covers calls the model makes in parallel and tools built for different queries.
 #[derive(Default)]
 pub(crate) struct ArxivSearchTool {
     client: reqwest::Client,
-    /// When the last request was sent. Holding this lock for the whole request serializes calls.
-    last_request: Mutex<Option<Instant>>,
 }
 
 impl ArxivSearchTool {
@@ -307,12 +305,17 @@ impl ArxivSearchTool {
     async fn fetch(&self, params: &ArxivQueryParams) -> Result<(StatusCode, String), String> {
         /// arXiv asks API clients to wait at least this long between requests.
         const ARXIV_REQUEST_INTERVAL: Duration = Duration::from_secs(3);
+        /// When the last request was sent. Holding this lock for the whole request serializes calls.
+        static LAST_REQUEST: Mutex<Option<Instant>> = Mutex::const_new(None);
 
-        let mut last_request = self.last_request.lock().await;
+        let mut last_request = LAST_REQUEST.lock().await;
 
         if let Some(last) = *last_request {
             tokio::time::sleep_until(last + ARXIV_REQUEST_INTERVAL).await;
         }
+
+        // Set this before sending, so a request that is cancelled part way still counts.
+        *last_request = Some(Instant::now());
 
         let response = self
             .client
@@ -321,10 +324,8 @@ impl ArxivSearchTool {
             .query(params)
             .timeout(Duration::from_secs(30))
             .send()
-            .await;
-        *last_request = Some(Instant::now());
-
-        let response = response.map_err(|e| format!("Could not reach arXiv: {e}"))?;
+            .await
+            .map_err(|e| format!("Could not reach arXiv: {e}"))?;
         let status = response.status();
         let body = response
             .text()
@@ -479,18 +480,32 @@ async fn download_pdf(client: &reqwest::Client, id: &str) -> Result<Vec<u8>, Str
         return Err(format!("arXiv returned {status} for the PDF of {id}"));
     }
 
-    let mut bytes = Vec::new();
+    let too_large = || {
+        format!(
+            "The PDF of {id} is larger than {} MiB",
+            MAX_PDF_BYTES / (1024 * 1024)
+        )
+    };
+    let content_length = response.content_length().unwrap_or(0);
 
+    if content_length > MAX_PDF_BYTES as u64 {
+        return Err(too_large());
+    }
+
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "preceding check caps length, which fits in `usize`"
+    )]
+    let mut bytes = Vec::with_capacity(content_length as usize);
+
+    // The header can be missing, so the limit is also checked as the body arrives.
     while let Some(chunk) = response
         .chunk()
         .await
         .map_err(|e| format!("Could not download the PDF of {id}: {e}"))?
     {
         if bytes.len() + chunk.len() > MAX_PDF_BYTES {
-            return Err(format!(
-                "The PDF of {id} is larger than {} MiB",
-                MAX_PDF_BYTES / (1024 * 1024)
-            ));
+            return Err(too_large());
         }
 
         bytes.extend_from_slice(&chunk);
@@ -543,7 +558,8 @@ impl ArxivFetchTool {
     /// # Returns
     ///
     /// The paper's key in the session's documents, or an error message if the ID is invalid, or the
-    /// PDF cannot be downloaded, cached, or parsed.
+    /// PDF cannot be downloaded, cached, or parsed. A PDF that cannot be parsed is removed from the
+    /// cache, so fetching the paper again downloads it again.
     async fn fetch(&self, id: &str) -> Result<String, String> {
         let id = parse_arxiv_id(id)?;
         let key = format!("arxiv:{id}");
@@ -561,7 +577,10 @@ impl ArxivFetchTool {
 
         // Old-style IDs have a `/`. No ID has a `_`, so two IDs can't share a file.
         let path = self.cache_dir.join(format!("{}.pdf", id.replace('/', "_")));
-        let download = if path.exists() {
+        let is_cached = tokio::fs::try_exists(&path)
+            .await
+            .map_err(|e| format!("Could not check for {}: {e}", path.display()))?;
+        let download = if is_cached {
             None
         } else {
             Some(download_pdf(&self.client, id).await?)
@@ -574,7 +593,14 @@ impl ArxivFetchTool {
                     .map_err(|e| format!("Could not save {}: {e}", path.display()))?;
             }
 
-            parse_user_document(&path).map_err(|e| e.to_string())
+            parse_user_document(&path).map_err(|e| {
+                // The file may be damaged, so remove it to let the next call download a new copy.
+                if let Err(e) = fs::remove_file(&path) {
+                    log::warn!("Could not remove {}: {e}", path.display());
+                }
+
+                e.to_string()
+            })
         })
         .await
         .map_err(|e| format!("Parsing the PDF of {id} failed: {e}"))??;
@@ -833,16 +859,19 @@ mod tests {
         let pdf = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("assets/Zotero/storage/ADNJBV9Y/CSEIT1831481-libre.pdf");
         fs::copy(pdf, cache_dir.path().join("hep-th_9901001.pdf")).unwrap();
+        let damaged_pdf = cache_dir.path().join("2401.01234.pdf");
+        fs::write(&damaged_pdf, "%PDF-1.5 damaged").unwrap();
 
         let documents = Arc::default();
         let tool = ArxivFetchTool::new(Arc::clone(&documents), cache_dir.path().into());
         let result = tool
-            .call(json!({ "ids": ["../secret", "hep-th/9901001"] }))
+            .call(json!({ "ids": ["../secret", "2401.01234", "hep-th/9901001"] }))
             .await
             .unwrap();
 
         assert_eq!(result["documents"], json!(["arxiv:hep-th/9901001"]));
-        assert_eq!(result["errors"].as_array().unwrap().len(), 1);
+        assert_eq!(result["errors"].as_array().unwrap().len(), 2);
+        assert!(!damaged_pdf.exists());
         assert_ne!(
             documents.read().unwrap()["arxiv:hep-th/9901001"]
                 .contents
