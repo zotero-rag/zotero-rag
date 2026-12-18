@@ -437,9 +437,18 @@ impl ZqaApp {
             && let Some(item) = menu.matches.get(menu.selected)
         {
             let text = self.input_state.read(cx).value();
-            let typed = &text[menu.range.clone()];
+            let complete = if menu.range.start == 0 {
+                // The caret can be inside a complete command, even before the
+                // highlighted suggestion and the draft agree on a command group.
+                SLASH_COMMANDS.iter().any(|(name, _)| {
+                    let mut draft = text.split_whitespace();
+                    name.split(' ').all(|word| draft.next() == Some(word))
+                })
+            } else {
+                text[menu.range.clone()] == item.replacement(menu.force_quotes)
+            };
 
-            if typed != item.replacement(menu.force_quotes) {
+            if !complete {
                 self.accept_suggestion(window, cx);
             }
         }
