@@ -140,6 +140,8 @@ pub(super) struct Suggestions {
     matches: Vec<Item>,
     matcher: Matcher,
     selected: usize,
+    /// Enter accepts an explicit choice, even if the user navigated back to row zero.
+    navigated: bool,
     scroll: ScrollHandle,
     caret: usize,
     range: Range<usize>,
@@ -155,6 +157,7 @@ impl Suggestions {
             matches: Vec::new(),
             matcher: Matcher::default(),
             selected: 0,
+            navigated: false,
             scroll: ScrollHandle::new(),
             caret: 0,
             range: trigger.range.clone(),
@@ -220,11 +223,12 @@ impl Suggestions {
         self.range = trigger.range;
         self.force_quotes = trigger.force_quotes;
         self.selected = 0;
+        self.navigated = false;
         self.scroll.scroll_to_item(0);
     }
 
-    /// Capture the textarea's actions only while the popup can handle them. Modified
-    /// Enter and submission of an already complete command keep their usual meaning.
+    /// Plain Enter submits a complete draft unless the user picked a suggestion.
+    /// Modified Enter keeps the textarea's usual behavior.
     pub(super) fn attach(&self, card: Div, cx: &mut Context<ZqaApp>) -> Div {
         card.capture_action(cx.listener(|app, _: &Escape, _, cx| {
             cx.stop_propagation();
@@ -242,7 +246,7 @@ impl Suggestions {
             }))
             .capture_action(cx.listener(|app, enter: &Enter, window, cx| {
                 if !enter.shift && !enter.secondary {
-                    app.accept_partial_suggestion(window, cx);
+                    app.accept_suggestion_on_enter(window, cx);
                 }
             }))
         })
@@ -427,12 +431,13 @@ impl ZqaApp {
             cx.stop_propagation();
             menu.selected =
                 (menu.selected as isize + delta).rem_euclid(menu.matches.len() as isize) as usize;
+            menu.navigated = true;
             menu.scroll.scroll_to_item(menu.selected);
             cx.notify();
         }
     }
 
-    fn accept_partial_suggestion(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn accept_suggestion_on_enter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(menu) = &self.suggestions
             && let Some(item) = menu.matches.get(menu.selected)
         {
@@ -448,7 +453,7 @@ impl ZqaApp {
                 text[menu.range.clone()] == item.replacement(menu.force_quotes)
             };
 
-            if !complete {
+            if menu.navigated || !complete {
                 self.accept_suggestion(window, cx);
             }
         }

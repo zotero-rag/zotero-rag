@@ -2294,17 +2294,21 @@ mod tests {
             .unbounded_send(UiEvent::Done(Ok(true)))
             .unwrap();
         cx.run_until_parked();
-        harness.type_before("/doc", " list", cx);
-        cx.update(|window, cx| {
-            window.press("down", cx);
-            window.press("tab", cx);
-        });
-        cx.run_until_parked();
-        harness.app.read_with(cx, |app, cx| {
-            let value = app.input_state.read(cx).value();
-            test_eq!(value.as_ref(), "/docs list ");
-            assert!(app.suggestions.is_none());
-        });
+
+        for (before, after, key) in [("/doc", " list", "tab"), ("/docs", " clear", "enter")] {
+            harness.type_before(before, after, cx);
+            cx.update(|window, cx| {
+                window.press("down", cx);
+                window.press(key, cx);
+            });
+            cx.run_until_parked();
+            assert!(harness.commands.try_recv().is_err());
+            harness.app.read_with(cx, |app, cx| {
+                let value = app.input_state.read(cx).value();
+                test_eq!(value.as_ref(), "/docs list ");
+                assert!(app.suggestions.is_none());
+            });
+        }
 
         harness.type_before("/se", " list", cx);
         cx.update(|window, cx| window.press("tab", cx));
