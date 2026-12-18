@@ -28,15 +28,29 @@ struct Trigger<'a> {
 }
 
 impl<'a> Trigger<'a> {
+    /// Locate the command or PDF mention being edited.
+    ///
+    /// # Arguments
+    ///
+    /// * `text` - The full draft.
+    /// * `caret` - The caret's UTF-8 byte offset in `text`.
+    ///
+    /// # Returns
+    ///
+    /// The query up to the caret and the range it can replace, or `None` outside a completion.
     fn at(text: &'a str, caret: usize) -> Option<Self> {
-        let suffix = &text[caret..];
+        let suffix = text.get(caret..)?;
         let word_end = caret + suffix.find(char::is_whitespace).unwrap_or(suffix.len());
 
         if let Some(mention) = get_active_mention(text, caret) {
-            let end = if mention.force_quotes {
-                suffix
-                    .find('"')
-                    .map_or(word_end, |offset| caret + offset + 1)
+            // An opening quote in a later phrase or mention cannot close this filename.
+            let end = if mention.force_quotes
+                && let Some((tail, _)) = suffix.split_once('"')
+                && !tail.contains(['\n', '\r'])
+                && !tail.ends_with(char::is_whitespace)
+                && !tail.split_whitespace().any(|word| word.starts_with('@'))
+            {
+                caret + tail.len() + 1
             } else {
                 word_end
             };
@@ -86,6 +100,30 @@ impl AsRef<str> for Item {
 }
 
 impl Item {
+    /// When correcting the first word of `/doc list`, replace `list` too. Leave arguments
+    /// alone, even if they happen to be subcommands of a different command.
+    fn command_end(&self, text: &str, word_end: usize) -> usize {
+        let Some((group, _)) = self.label.split_once(' ') else {
+            return word_end;
+        };
+        if text[..word_end].contains(' ') {
+            return word_end;
+        }
+
+        let suffix = text[word_end..].trim_start_matches(' ');
+        let len = suffix.find(char::is_whitespace).unwrap_or(suffix.len());
+        let next = &suffix[..len];
+
+        if SLASH_COMMANDS
+            .iter()
+            .any(|(name, _)| name.split_once(' ') == Some((group, next)))
+        {
+            text.len() - suffix.len() + len
+        } else {
+            word_end
+        }
+    }
+
     /// Command names can include spaces, but only filenames need quotes.
     fn replacement(&self, force_quotes: bool) -> String {
         if self.description.is_some() {
@@ -147,6 +185,15 @@ impl Suggestions {
         menu
     }
 
+    /// Check whether the current selection invalidates the menu's query.
+    ///
+    /// # Arguments
+    ///
+    /// * `input` - The composer after a selection change.
+    ///
+    /// # Returns
+    ///
+    /// `true` if the caret moved or the user selected text.
     pub(super) fn caret_moved(&self, input: &TextareaState) -> bool {
         self.caret != input.cursor() || !input.selected_range().is_empty()
     }
@@ -362,6 +409,11 @@ impl ZqaApp {
         }
     }
 
+    /// Close the popup and cancel any pending PDF lookup without editing the draft.
+    ///
+    /// # Arguments
+    ///
+    /// * `cx` - The view context to notify if a popup was open.
     pub(super) fn dismiss_suggestions(&mut self, cx: &mut Context<Self>) {
         if self.suggestions.take().is_some() {
             cx.notify();
@@ -403,13 +455,19 @@ impl ZqaApp {
         };
 
         let mut replacement = item.replacement(menu.force_quotes);
+        let mut range = menu.range;
+        self.accepting_suggestion = true;
         cx.stop_propagation();
         self.input_state.update(cx, |input, cx| {
-            if menu.range.end == input.text().len() {
+            if range.start == 0 {
+                range.end = item.command_end(&input.value(), range.end);
+            }
+
+            if range.end == input.text().len() {
                 replacement.push(' ');
             }
 
-            input.set_selected_range(menu.range, cx);
+            input.set_selected_range(range, cx);
             input.replace(replacement, window, cx);
         });
         cx.notify();
