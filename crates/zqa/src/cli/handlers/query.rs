@@ -20,8 +20,9 @@ use crate::cli::handlers::documents::{
 use crate::cli::prompts::{get_summarize_system_prompt, get_title_prompt, get_title_system_prompt};
 use crate::common::Context;
 use crate::io::{EngineEvent, StyledSpan, TextStyle};
-use crate::state::UsageMetadata;
+use crate::state::{UsageMetadata, get_state_dir};
 use crate::store::common::ZoteroStore;
+use crate::tools::arxiv::{ArxivFetchTool, ArxivSearchTool};
 use crate::tools::mixins::ToolExt;
 use crate::tools::retrieval::RetrievalTool;
 use crate::tools::summarization::SummarizationTool;
@@ -170,11 +171,14 @@ async fn generate_title(
 ///
 /// # Returns
 ///
-/// The retrieval and summarization tools, plus tools for any imported documents.
+/// The retrieval and summarization tools, the arXiv tools, and tools for the session's documents,
+/// which include the arXiv papers the model fetches.
 ///
 /// # Errors
 ///
-/// Returns a [`CLIError`] if the document tools can't be built (see [`get_user_document_tools`]).
+/// * [`CLIError::StateDirError`] if the state directory, where arXiv PDFs are cached, can't be found.
+/// * [`CLIError::ConfigError`] if no embedding configuration is available.
+/// * [`CLIError::LLMError`] if the configured generation provider cannot be constructed.
 fn build_query_tools(
     llm_client: LLMClient,
     embedding_config: EmbeddingProviderConfig,
@@ -193,9 +197,16 @@ fn build_query_tools(
 
     let summarization_tool = SummarizationTool::new(llm_client, store, cost_tx.clone());
 
+    let arxiv_fetch_tool = ArxivFetchTool::new(
+        Arc::clone(&ctx.state.imports),
+        get_state_dir()?.join("arxiv"),
+    );
+
     let mut tools: Vec<Box<dyn Tool>> = vec![
         Box::new(retrieval_tool.timed(status_tx.clone())),
         Box::new(summarization_tool.timed(status_tx.clone())),
+        Box::new(ArxivSearchTool::default().timed(status_tx.clone())),
+        Box::new(arxiv_fetch_tool.timed(status_tx.clone())),
     ];
     let document_tools = get_user_document_tools(ctx, status_tx, cost_tx)?;
     tools.extend(document_tools);

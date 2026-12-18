@@ -1,8 +1,12 @@
 //! Tool for searching and retrieving from arXiv.
 
+use std::collections::HashMap;
+use std::fs;
 use std::future::Future;
-use std::io::Write;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use reqwest::StatusCode;
@@ -12,12 +16,19 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::Mutex;
 use tokio::time::Instant;
-use zqa_pdftools::parse::{ExtractedContent, extract_text};
 use zqa_rag::llm::tools::Tool;
+
+use crate::common::UserDocument;
+use crate::tools::documents::{QUERY_DOCUMENTS_TOOL_NAME, parse_user_document};
+
+/// The name of [`ArxivSearchTool`], as the model sees it.
+pub(crate) const ARXIV_SEARCH_TOOL_NAME: &str = "arxiv_search_tool";
+/// The name of [`ArxivFetchTool`], as the model sees it.
+pub(crate) const ARXIV_FETCH_TOOL_NAME: &str = "arxiv_fetch_tool";
 
 /// Default limit sent to the search endpoint
 const DEFAULT_ARXIV_LIMIT: usize = 10;
-/// Largest PDF [`fetch_paper`] downloads (20 MiB), in bytes.
+/// Largest PDF [`download_pdf`] accepts (20 MiB), in bytes.
 const MAX_PDF_BYTES: usize = 20 * 1024 * 1024;
 /// Maximum placed on the `limit` parameter.
 const MAX_ARXIV_LIMIT: usize = 50;
@@ -59,10 +70,11 @@ fn default_limit() -> usize {
 /// Input to the arXiv search tool.
 #[derive(Serialize, Deserialize, JsonSchema)]
 pub(crate) struct ArxivSearchInput {
-    /// Search terms. Each element is matched as an exact phrase anywhere in the paper's metadata,
-    /// and every element must match. Put independent concepts in separate elements, e.g.,
-    /// `["contrastive learning", "graph neural networks"]`.
-    pub(crate) query: Vec<String>,
+    /// The concepts to search for. Each concept is a list of alternative phrases, such as synonyms
+    /// and abbreviations. A paper matches a concept if its metadata has any of the phrases, word for
+    /// word, and it must match every concept. E.g., `[["defect prediction", "fault prediction"],
+    /// ["oversampling", "SMOTE", "class imbalance"]]`.
+    pub(crate) query: Vec<Vec<String>>,
     /// Restrict to papers with an author of this name, e.g., `Yoshua Bengio`.
     pub(crate) author: Option<String>,
     /// Restrict to an arXiv category, e.g., `cs.LG`.
@@ -81,9 +93,10 @@ pub(crate) struct ArxivSearchInput {
 impl ArxivSearchInput {
     /// Build arXiv's `search_query` parameter from the input fields.
     ///
-    /// Each element of `query` becomes a quoted `all:` phrase and `author` a quoted `au:` phrase,
-    /// all joined with `AND`. Double quotes and parentheses are dropped from phrases because arXiv
-    /// reads them as query syntax, and blank phrases are skipped.
+    /// Each concept in `query` becomes a parenthesized group of quoted `all:` phrases joined with
+    /// `OR`, and `author` a quoted `au:` phrase. These are all joined with `AND`. Double quotes and
+    /// parentheses are dropped from phrases because arXiv reads them as query syntax, and blank
+    /// phrases and concepts are skipped.
     ///
     /// # Returns
     ///
@@ -98,11 +111,14 @@ impl ArxivSearchInput {
             (!words.is_empty()).then(|| format!("\"{}\"", words.join(" ")))
         };
 
-        let terms = self
-            .query
-            .iter()
-            .filter_map(|t| phrase(t))
-            .map(|p| format!("all:{p}"));
+        let concepts = self.query.iter().filter_map(|alternatives| {
+            let phrases: Vec<String> = alternatives
+                .iter()
+                .filter_map(|p| phrase(p))
+                .map(|p| format!("all:{p}"))
+                .collect();
+            (!phrases.is_empty()).then(|| format!("({})", phrases.join(" OR ")))
+        });
         let author = self
             .author
             .as_deref()
@@ -115,7 +131,7 @@ impl ArxivSearchInput {
             .filter(|c| !c.is_empty())
             .map(|c| format!("cat:{c}"));
 
-        terms
+        concepts
             .chain(author)
             .chain(category)
             .collect::<Vec<_>>()
@@ -288,7 +304,6 @@ impl ArxivSearchTool {
     /// # Returns
     ///
     /// The status and body of the response, or an error message if the request failed.
-    #[allow(dead_code)]
     async fn fetch(&self, params: &ArxivQueryParams) -> Result<(StatusCode, String), String> {
         /// arXiv asks API clients to wait at least this long between requests.
         const ARXIV_REQUEST_INTERVAL: Duration = Duration::from_secs(3);
@@ -322,7 +337,7 @@ impl ArxivSearchTool {
 
 impl Tool for ArxivSearchTool {
     fn name(&self) -> String {
-        "arxiv_search_tool".into()
+        ARXIV_SEARCH_TOOL_NAME.into()
     }
 
     fn description(&self) -> String {
@@ -330,7 +345,9 @@ impl Tool for ArxivSearchTool {
             "Searches arXiv for papers, including ones that are not in the user's Zotero library, and \
              returns the top matches ({DEFAULT_ARXIV_LIMIT} by default, up to {MAX_ARXIV_LIMIT}) with \
              their abstracts. Optionally filter by author and arXiv category. Sort by submission date \
-             to find recent work."
+             to find recent work. Searches are rate-limited to one every few seconds, so cover synonyms \
+             with alternative phrases in one call and not with several calls. To read a paper beyond \
+             its abstract, pass its ID to `{ARXIV_FETCH_TOOL_NAME}`."
         )
     }
 
@@ -391,30 +408,64 @@ impl Tool for ArxivSearchTool {
     }
 }
 
-/// Download the PDF of an arXiv paper and parse it with `zqa-pdftools`.
+/// Input to the arXiv fetch tool.
+#[derive(Deserialize, JsonSchema)]
+struct ArxivFetchInput {
+    /// The arXiv IDs of the papers to fetch, as returned by the search tool, e.g.,
+    /// `["2401.01234v2", "hep-th/9901001v1"]`.
+    ids: Vec<String>,
+}
+
+/// Strip an optional `arXiv:` prefix from `id`, and check that the rest is safe to use in a URL and a
+/// file name.
+///
+/// This only rejects characters that no arXiv ID has, along with path segments such as `..`. An ID
+/// that passes may still not exist, which arXiv reports when the PDF is downloaded.
+///
+/// # Arguments
+///
+/// * `id` - The ID to check, e.g., `2401.01234v2`, `arXiv:2401.01234`, or `hep-th/9901001`.
+///
+/// # Returns
+///
+/// The ID without its prefix, or an error message for the model.
+fn parse_arxiv_id(id: &str) -> Result<&str, String> {
+    let trimmed = id.trim();
+    let bare = match trimmed.split_once(':') {
+        Some((prefix, rest)) if prefix.eq_ignore_ascii_case("arxiv") => rest,
+        _ => trimmed,
+    };
+    let is_valid = bare.split('/').all(|segment| {
+        segment.starts_with(|c: char| c.is_ascii_alphanumeric())
+            && segment
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || ['.', '-'].contains(&c))
+    });
+
+    if is_valid {
+        Ok(bare)
+    } else {
+        Err(format!(
+            "Invalid arXiv ID {id}; use an ID such as `2401.01234v2` or `hep-th/9901001`."
+        ))
+    }
+}
+
+/// Download the PDF of an arXiv paper.
 ///
 /// `arxiv.org` asks automated clients to go easy, so callers should download papers one at a time.
-/// Downloads stop once the body passes [`MAX_PDF_BYTES`]. The PDF is written to a temporary file, which is
-/// deleted after parsing, because `extract_text` reads from a path.
+/// The download stops once the body passes [`MAX_PDF_BYTES`].
 ///
 /// # Arguments
 ///
 /// * `client` - The HTTP client to download with.
-/// * `id` - The arXiv ID, with or without a version, e.g., `1706.03762v7` or `hep-th/9901001`.
+/// * `id` - An arXiv ID that passed [`parse_arxiv_id`].
 ///
 /// # Returns
 ///
-/// The parsed paper, with its text, section boundaries, and page count.
-///
-/// # Errors
-///
-/// * Returns an error message if the download fails or returns a non-success status, the PDF is
-///   larger than [`MAX_PDF_BYTES`], or the PDF cannot be parsed.
-#[allow(dead_code)]
-pub(crate) async fn fetch_paper(
-    client: &reqwest::Client,
-    id: &str,
-) -> Result<ExtractedContent, String> {
+/// The bytes of the PDF. Returns an error message if the request fails or has a non-success status,
+/// or if the body is too large or is not a PDF.
+async fn download_pdf(client: &reqwest::Client, id: &str) -> Result<Vec<u8>, String> {
     let mut response = client
         .get(format!("https://arxiv.org/pdf/{id}"))
         .header(USER_AGENT, concat!("zqa/", env!("CARGO_PKG_VERSION")))
@@ -428,22 +479,7 @@ pub(crate) async fn fetch_paper(
         return Err(format!("arXiv returned {status} for the PDF of {id}"));
     }
 
-    let content_length = response.content_length();
-    if let Some(length) = content_length
-        && length > MAX_PDF_BYTES as u64
-    {
-        return Err(format!(
-            "The PDF of {id} is larger than {} MiB",
-            MAX_PDF_BYTES / (1024 * 1024)
-        ));
-    }
-
-    #[allow(
-        clippy::cast_possible_truncation,
-        reason = "preceding check caps length, which fits in `usize`"
-    )]
-    let capacity = content_length.unwrap_or(0) as usize;
-    let mut bytes = Vec::with_capacity(capacity);
+    let mut bytes = Vec::new();
 
     while let Some(chunk) = response
         .chunk()
@@ -460,25 +496,165 @@ pub(crate) async fn fetch_paper(
         bytes.extend_from_slice(&chunk);
     }
 
-    let id = id.to_string();
+    // An HTML page sent with a 200 status would otherwise be cached as the paper.
+    if !bytes.starts_with(b"%PDF-") {
+        return Err(format!("arXiv did not return a PDF for {id}"));
+    }
 
-    tokio::task::spawn_blocking(move || {
-        let mut file = tempfile::Builder::new()
-            .suffix(".pdf")
-            .tempfile()
-            .map_err(|e| format!("Could not create a temporary file for {id}: {e}"))?;
-        file.write_all(&bytes)
-            .map_err(|e| format!("Could not write the PDF of {id}: {e}"))?;
+    Ok(bytes)
+}
 
-        let path = file
-            .path()
-            .to_str()
-            .ok_or_else(|| format!("The temporary path for {id} is not valid UTF-8"))?;
+/// A tool to download arXiv papers and add them to the session's documents, where
+/// [`QueryDocumentsTool`](crate::tools::documents::QueryDocumentsTool) can read them.
+///
+/// PDFs are kept in `cache_dir`, so a paper is downloaded once across sessions. An ID without a
+/// version keeps resolving to the cached PDF even if arXiv has since posted a newer version.
+pub(crate) struct ArxivFetchTool {
+    client: reqwest::Client,
+    /// The session's documents, shared with the document tools. Papers are keyed `arxiv:<id>`.
+    documents: Arc<RwLock<HashMap<String, Arc<UserDocument>>>>,
+    /// The directory PDFs are cached in. It is created on the first download.
+    cache_dir: PathBuf,
+    /// Held while a paper is fetched, so parallel calls download one paper at a time and don't
+    /// fetch the same paper twice.
+    fetch_lock: Mutex<()>,
+}
 
-        extract_text(path).map_err(|e| format!("Could not parse the PDF of {id}: {e}"))
-    })
-    .await
-    .map_err(|e| format!("Parsing the PDF failed: {e}"))?
+impl ArxivFetchTool {
+    /// Create a tool that adds papers to `documents` and caches their PDFs in `cache_dir`.
+    pub(crate) fn new(
+        documents: Arc<RwLock<HashMap<String, Arc<UserDocument>>>>,
+        cache_dir: PathBuf,
+    ) -> Self {
+        Self {
+            client: reqwest::Client::new(),
+            documents,
+            cache_dir,
+            fetch_lock: Mutex::new(()),
+        }
+    }
+
+    /// Add one paper to the session's documents, downloading its PDF if it is not cached.
+    ///
+    /// # Arguments
+    ///
+    /// * `id` - The arXiv ID, as the model passed it.
+    ///
+    /// # Returns
+    ///
+    /// The paper's key in the session's documents, or an error message if the ID is invalid, or the
+    /// PDF cannot be downloaded, cached, or parsed.
+    async fn fetch(&self, id: &str) -> Result<String, String> {
+        let id = parse_arxiv_id(id)?;
+        let key = format!("arxiv:{id}");
+        let _guard = self.fetch_lock.lock().await;
+
+        let is_loaded = self
+            .documents
+            .read()
+            .map_err(|e| format!("Failed to obtain RwLock in ArxivFetchTool: {e}"))?
+            .contains_key(&key);
+
+        if is_loaded {
+            return Ok(key);
+        }
+
+        // Old-style IDs have a `/`. No ID has a `_`, so two IDs can't share a file.
+        let path = self.cache_dir.join(format!("{}.pdf", id.replace('/', "_")));
+        let download = if path.exists() {
+            None
+        } else {
+            Some(download_pdf(&self.client, id).await?)
+        };
+        let cache_dir = self.cache_dir.clone();
+
+        let document = tokio::task::spawn_blocking(move || {
+            if let Some(bytes) = download {
+                write_atomic(&cache_dir, &path, &bytes)
+                    .map_err(|e| format!("Could not save {}: {e}", path.display()))?;
+            }
+
+            parse_user_document(&path).map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| format!("Parsing the PDF of {id} failed: {e}"))??;
+
+        self.documents
+            .write()
+            .map_err(|e| format!("Failed to obtain RwLock in ArxivFetchTool: {e}"))?
+            .insert(key.clone(), Arc::new(document));
+
+        Ok(key)
+    }
+}
+
+/// Write `bytes` to `path`, which must be inside `dir`, creating `dir` if needed.
+///
+/// The bytes go to a temporary file that is then renamed, so an interrupted write never leaves a
+/// partial file at `path`.
+fn write_atomic(dir: &Path, path: &Path, bytes: &[u8]) -> io::Result<()> {
+    fs::create_dir_all(dir)?;
+
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    file.write_all(bytes)?;
+    file.persist(path)?;
+
+    Ok(())
+}
+
+impl Tool for ArxivFetchTool {
+    fn name(&self) -> String {
+        ARXIV_FETCH_TOOL_NAME.into()
+    }
+
+    fn description(&self) -> String {
+        format!(
+            "Downloads arXiv papers, given their IDs from `{ARXIV_SEARCH_TOOL_NAME}`, and adds them to \
+             the session's documents. Returns the document names, not the contents; pass the names as \
+             `filenames` to `{QUERY_DOCUMENTS_TOOL_NAME}` to read the papers. Fetch only the papers \
+             you intend to read."
+        )
+    }
+
+    fn parameters(&self) -> schemars::Schema {
+        schema_for!(ArxivFetchInput)
+    }
+
+    /// Fetch the papers with the given IDs.
+    ///
+    /// # Arguments
+    ///
+    /// * `args` - A JSON value expected to deserialize into [`ArxivFetchInput`].
+    ///
+    /// # Returns
+    ///
+    /// A JSON object with a `documents` key listing the names of the papers that are now in the
+    /// session, and an `errors` key with a message for each one that failed. Returns an error string
+    /// only if the arguments are invalid.
+    fn call<'a>(
+        &'a self,
+        args: serde_json::Value,
+    ) -> Pin<Box<dyn Future<Output = Result<serde_json::Value, String>> + Send + 'a>> {
+        Box::pin(async move {
+            let input: ArxivFetchInput =
+                serde_json::from_value(args).map_err(|e| format!("Invalid arguments: {e}"))?;
+
+            let mut documents = Vec::new();
+            let mut errors = Vec::new();
+
+            for id in &input.ids {
+                match self.fetch(id).await {
+                    Ok(key) => documents.push(key),
+                    Err(e) => {
+                        log::debug!("Fetching arXiv paper {id} failed: {e}");
+                        errors.push(e);
+                    }
+                }
+            }
+
+            Ok(json!({ "documents": documents, "errors": errors }))
+        })
+    }
 }
 
 #[cfg(test)]
@@ -487,9 +663,12 @@ mod tests {
 
     use super::*;
 
-    fn input(query: &[&str], author: Option<&str>, category: Option<&str>) -> ArxivSearchInput {
+    fn input(query: &[&[&str]], author: Option<&str>, category: Option<&str>) -> ArxivSearchInput {
         ArxivSearchInput {
-            query: query.iter().map(|&t| t.into()).collect(),
+            query: query
+                .iter()
+                .map(|alternatives| alternatives.iter().map(|&p| p.into()).collect())
+                .collect(),
             author: author.map(Into::into),
             category: category.map(Into::into),
             sort_by: None,
@@ -502,19 +681,19 @@ mod tests {
     fn test_search_query() {
         let cases = [
             (
-                input(&["deep  learning"], None, None),
-                "all:\"deep learning\"",
+                input(&[&["deep  learning"]], None, None),
+                "(all:\"deep learning\")",
             ),
             (
                 input(
-                    &["\"graph\" (networks)", "GNN"],
+                    &[&["\"graph\" (networks)", " ", "GNN"], &["pooling"]],
                     Some(" Yann   LeCun "),
                     Some("cs.LG"),
                 ),
-                "all:\"graph networks\" AND all:\"GNN\" AND au:\"Yann LeCun\" AND cat:cs.LG",
+                "(all:\"graph networks\" OR all:\"GNN\") AND (all:\"pooling\") AND au:\"Yann LeCun\" AND cat:cs.LG",
             ),
             (input(&[], Some("Hinton"), None), "au:\"Hinton\""),
-            (input(&[" ", "\"\""], Some(" "), Some(" ")), ""),
+            (input(&[&[" ", "\"\""], &[]], Some(" "), Some(" ")), ""),
         ];
 
         for (input, expected) in cases {
@@ -525,7 +704,7 @@ mod tests {
     #[test]
     fn test_input_accepts_nulls() {
         let input: ArxivSearchInput = serde_json::from_value(json!({
-            "query": ["transformers"],
+            "query": [["transformers"]],
             "author": null,
             "category": null,
             "sort_by": null,
@@ -534,7 +713,7 @@ mod tests {
         }))
         .unwrap();
 
-        assert_eq!(input.search_query(), "all:\"transformers\"");
+        assert_eq!(input.search_query(), "(all:\"transformers\")");
         assert_eq!(input.sort_by, None);
     }
 
@@ -623,12 +802,60 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_parse_arxiv_id() {
+        let valid = [
+            ("2401.01234v2", "2401.01234v2"),
+            (" arXiv:2401.01234 ", "2401.01234"),
+            ("hep-th/9901001", "hep-th/9901001"),
+        ];
+
+        for (id, expected) in valid {
+            assert_eq!(parse_arxiv_id(id).unwrap(), expected);
+        }
+
+        for id in [
+            "",
+            "arxiv:",
+            "../../etc/passwd",
+            "a/../b",
+            "/etc",
+            "1?x=1",
+            "a\\b",
+        ] {
+            assert!(parse_arxiv_id(id).is_err(), "{id} should be rejected");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_fetch_tool_reads_cache_and_reports_errors() {
+        let cache_dir = tempfile::tempdir().unwrap();
+        let pdf = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("assets/Zotero/storage/ADNJBV9Y/CSEIT1831481-libre.pdf");
+        fs::copy(pdf, cache_dir.path().join("hep-th_9901001.pdf")).unwrap();
+
+        let documents = Arc::default();
+        let tool = ArxivFetchTool::new(Arc::clone(&documents), cache_dir.path().into());
+        let result = tool
+            .call(json!({ "ids": ["../secret", "hep-th/9901001"] }))
+            .await
+            .unwrap();
+
+        assert_eq!(result["documents"], json!(["arxiv:hep-th/9901001"]));
+        assert_eq!(result["errors"].as_array().unwrap().len(), 1);
+        assert_ne!(
+            documents.read().unwrap()["arxiv:hep-th/9901001"]
+                .contents
+                .text_content,
+            ""
+        );
+    }
+
     #[tokio::test]
     #[ignore = "calls the live arXiv API"]
     async fn test_call_live() {
         let tool = ArxivSearchTool::default();
-        let args =
-            json!({ "query": ["attention"], "author": "Vaswani", "category": "cs.CL", "limit": 3 });
+        let args = json!({ "query": [["attention"]], "author": "Vaswani", "category": "cs.CL", "limit": 3 });
         let first = tool.call(args.clone()).await.unwrap();
         let second = tool.call(args).await.unwrap();
 
@@ -636,9 +863,18 @@ mod tests {
         assert_eq!(first, second);
 
         let id = first["results"][0]["id"].as_str().unwrap();
-        let paper = fetch_paper(&reqwest::Client::new(), id).await.unwrap();
+        let cache_dir = tempfile::tempdir().unwrap();
+        let documents = Arc::default();
+        let tool = ArxivFetchTool::new(Arc::clone(&documents), cache_dir.path().join("arxiv"));
+        let key = format!("arxiv:{id}");
 
-        assert!(paper.page_count > 0);
-        assert_ne!(paper.sections, vec![]);
+        assert_eq!(
+            tool.call(json!({ "ids": [id] })).await.unwrap(),
+            json!({ "documents": [key], "errors": [] })
+        );
+
+        let documents = documents.read().unwrap();
+        assert!(documents[&key].contents.page_count > 0);
+        assert_ne!(documents[&key].contents.sections, vec![]);
     }
 }

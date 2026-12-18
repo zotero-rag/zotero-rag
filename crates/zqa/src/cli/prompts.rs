@@ -1,3 +1,5 @@
+use crate::tools::arxiv::{ARXIV_FETCH_TOOL_NAME, ARXIV_SEARCH_TOOL_NAME};
+use crate::tools::documents::QUERY_DOCUMENTS_TOOL_NAME;
 use crate::tools::retrieval::RETRIEVAL_TOOL_NAME;
 use crate::tools::summarization::SUMMARIZATION_TOOL_NAME;
 use crate::utils::library::ZoteroItemMetadata;
@@ -123,6 +125,13 @@ Start by calling `{RETRIEVAL_TOOL_NAME}` to find candidate papers. It returns me
 but not the paper contents. Then call `{SUMMARIZATION_TOOL_NAME}` with all promising IDs and the user query
 to retrieve relevant passages. You may repeat these calls if the first results are insufficient. Once you have
 enough relevant excerpts to answer, write the final response and do not keep searching.
+
+You can also search arXiv with `{ARXIV_SEARCH_TOOL_NAME}`. Do so, without asking first, when the user wants papers
+outside their library or recent work, or when the library does not fully answer a question about a topic. The
+exception is a question about the library itself, such as \"what does my library say about X?\": answer that from the
+library alone, and if it has little on the topic, say so and offer to search arXiv. Before relying on an arXiv
+paper for more than its abstract says, add it to the session with `{ARXIV_FETCH_TOOL_NAME}` and read it with
+`{QUERY_DOCUMENTS_TOOL_NAME}`. Tell the user which papers came from arXiv and not their library.
 
 Here are some guidelines when replying:
 
