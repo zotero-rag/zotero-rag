@@ -79,6 +79,15 @@ A few tests are provided specifically to help debugging when working with PDFs:
 
 Run them via: `cargo test -p zqa-pdftools <test_name> -- --ignored --nocapture`
 
+Two ignored tests in `crates/zqa/src/cli/app.rs` run a whole `zqa` session without a terminal, printing each event (tool calls, tool responses, answers) as it arrives:
+
+* `test_live_session` runs a list of questions and slash commands in one session. Edit the list to see what the model does, for example after changing a prompt or a tool description. Use `/new` between questions to start a fresh conversation. Do not commit your edits to the list.
+* `test_live_arxiv_paper_is_fetched_and_read` checks that the model searches arXiv, fetches a paper, and reads it.
+
+Run them via: `cargo test -p zqa <test_name> -- --ignored --nocapture`
+
+These use your own config and API keys, so **each run costs money**. They index the toy library in `crates/zqa/assets/Zotero` into a temporary database and use a temporary state directory, so your own library, index, and conversations are not touched. To write another test like these, call `run_live_session`, which returns the session's context and events. Mark it `#[ignore]` and `#[serial]`, and assert on tool calls and state, not on the wording of an answer, which varies between runs. These tests skip the terminal layer (line editing, completion, and prompts), so check changes to that by running the CLI.
+
 # PR Review
 
 - Assess that the PR code follows idiomatic Rust and the coding standards set above.
