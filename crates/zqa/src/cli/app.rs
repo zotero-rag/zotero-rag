@@ -453,11 +453,16 @@ mod tests {
 
     use super::{dispatch_command, run_command, run_subcommand};
     use crate::cli::errors::CLIError;
-    use crate::common::CliCommand;
-    use crate::common::test_support::{TestPaths, capture_events, create_test_context};
+    use crate::common::test_support::{
+        TestPaths, capture_events, create_test_context, respond_to_events,
+    };
+    use crate::common::{CliCommand, Context};
     use crate::io::{EngineEvent, TerminalProgress};
     use crate::state::UsageMetadata;
+    use crate::store::common::ZoteroStore;
     use crate::store::lance::LanceZoteroStore;
+    use crate::tools::arxiv::{ARXIV_FETCH_TOOL_NAME, ARXIV_SEARCH_TOOL_NAME};
+    use crate::tools::documents::QUERY_DOCUMENTS_TOOL_NAME;
     use crate::tools::retrieval::RetrievalTool;
 
     fn make_retrieval_tool(
@@ -794,6 +799,98 @@ mod tests {
         assert!(
             cost_rx.try_recv().is_err(),
             "Expected a single usage update"
+        );
+    }
+
+    /// Index the toy library, then run `commands` in one session against real providers, printing
+    /// each event as it arrives.
+    ///
+    /// The database and state directory are temporary. Tests that call this must be `#[serial]`,
+    /// since it sets `ZQA_STATE_DIR`. No prompts are answered, so a command that asks for input fails.
+    ///
+    /// # Arguments
+    ///
+    /// * `commands` - What a user would type at the prompt, in order: questions or slash commands.
+    ///
+    /// # Returns
+    ///
+    /// The session's context, and the events from `commands`, without those from indexing.
+    ///
+    /// # Panics
+    ///
+    /// * If the developer's config can't be loaded, or indexing or a command fails.
+    async fn run_live_session(commands: &[&str]) -> (Context, Vec<EngineEvent>) {
+        let paths = TestPaths::new();
+        let state_dir = tempfile::tempdir().unwrap();
+
+        temp_env::async_with_vars([("ZQA_STATE_DIR", Some(state_dir.path()))], async {
+            let mut ctx = paths.live_context();
+            let mut events = Vec::new();
+
+            dispatch_command("/process", &mut ctx).await.unwrap();
+            assert!(ctx.store.exists().await, "indexing the toy library failed");
+
+            for command in commands {
+                println!(">>> {command}");
+                let result = respond_to_events(
+                    &mut ctx,
+                    async |ctx| dispatch_command(command, ctx).await,
+                    |event| {
+                        print!("{event}");
+                        events.push(event);
+                    },
+                )
+                .await;
+                test_ok!(result);
+            }
+
+            (ctx, events)
+        })
+        .await
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial]
+    #[ignore = "Manual test for debugging a session; calls real providers"]
+    async fn test_live_session() {
+        // NOTE: Maintainers: edit these commands to see what a session does, and run this with
+        // `cargo test -p zqa test_live_session -- --ignored --nocapture`.
+        run_live_session(&[
+            "What does my library say about oversampling in defect prediction?",
+            "/docs list",
+        ])
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial]
+    #[ignore = "calls real providers and the live arXiv API"]
+    async fn test_live_arxiv_paper_is_fetched_and_read() {
+        let (ctx, events) = run_live_session(&[
+            "Find the arXiv paper \"Attention Is All You Need\", which is not in my library. \
+             Using its full text, what label smoothing value was used in training?",
+        ])
+        .await;
+
+        // The position of the first successful response from a tool. The model may call other tools
+        // in between, or retry one that failed.
+        let first_success = |tool: &str| {
+            events.iter().position(|event| {
+                matches!(event, EngineEvent::ToolResponse { name, response: Ok(_), .. } if name == tool)
+            })
+        };
+        let search = first_success(ARXIV_SEARCH_TOOL_NAME).expect("arXiv was not searched");
+        let fetch = first_success(ARXIV_FETCH_TOOL_NAME).expect("no paper was fetched");
+        let read = first_success(QUERY_DOCUMENTS_TOOL_NAME).expect("the paper was not read");
+
+        assert!(search < fetch && fetch < read);
+        assert!(
+            ctx.state
+                .imports
+                .read()
+                .unwrap()
+                .keys()
+                .any(|key| key.starts_with("arxiv:1706.03762"))
         );
     }
 }

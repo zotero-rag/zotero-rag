@@ -508,5 +508,23 @@ pub(crate) mod test_support {
             ctx.path_options = self.path_options.clone();
             ctx
         }
+
+        /// Build a [`Context`] bound to these isolated paths that uses the developer's own config
+        /// and API keys, so queries call real providers and cost money. Only `#[ignore]`d tests
+        /// should use this.
+        pub(crate) fn live_context(&self) -> Context {
+            dotenv::dotenv().ok();
+            let config = crate::load_config().unwrap();
+
+            Context {
+                state: State::default(),
+                event_tx: None,
+                store: LanceZoteroStore::from_config(&config)
+                    .unwrap()
+                    .with_uri(&self.db_uri),
+                config,
+                path_options: self.path_options.clone(),
+            }
+        }
     }
 }
