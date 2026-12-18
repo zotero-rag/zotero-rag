@@ -247,6 +247,10 @@ To report a bug, please re-run using `--log-level debug` and add the logs to you
 
 **Is this blazing fast?** Of course, it's written entirely in Rust. Here are your obligatory rocket emojis 🚀🚀
 
+# Acknowledgements
+
+Thank you to arXiv for use of its open access interoperability.
+
 # License
 
 MIT License - See [LICENSE](LICENSE) for details.

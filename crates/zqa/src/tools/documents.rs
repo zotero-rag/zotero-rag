@@ -29,7 +29,11 @@ use zqa_rag::reranking::common::{RerankProviderConfig, get_reranking_provider_wi
 use crate::common::UserDocument;
 use crate::io::EngineEvent;
 use crate::state::{UsageMetadata, estimate_tokens, get_model_usage};
+use crate::tools::arxiv::ARXIV_FETCH_TOOL_NAME;
 use crate::tools::mixins::ToolExt;
+
+/// The name of [`QueryDocumentsTool`], as the model sees it.
+pub(crate) const QUERY_DOCUMENTS_TOOL_NAME: &str = "user_document_tool";
 
 // TODO: Tune this in a future story; possibly look at embedding provider
 // docs and create a constant or a function.
@@ -752,8 +756,8 @@ struct QueryDocumentsResult {
 /// Input to [`QueryDocumentsTool`].
 #[derive(Deserialize, JsonSchema)]
 struct QueryDocumentsToolInput {
-    /// The filenames to use. Optional; if `None`, will use all files currently selected by the
-    /// user.
+    /// The names of the documents to use, e.g., `paper.pdf` or `arxiv:2401.01234v2`. Optional; if
+    /// `None`, will use every document in the session.
     filenames: Option<Vec<String>>,
     /// A query to obtain relevant passages
     query: String,
@@ -784,7 +788,9 @@ impl Tool for ListDocumentsTool {
     }
 
     fn description(&self) -> String {
-        "List all user-imported documents available in the session.".into()
+        "List all documents available in the session: files the user imported, and fetched arXiv \
+         papers, which are named `arxiv:<id>`."
+            .into()
     }
 
     fn parameters(&self) -> schemars::Schema {
@@ -824,11 +830,15 @@ impl QueryDocumentsTool {
 
 impl Tool for QueryDocumentsTool {
     fn name(&self) -> String {
-        "user_document_tool".into()
+        QUERY_DOCUMENTS_TOOL_NAME.into()
     }
 
     fn description(&self) -> String {
-        "A tool to get relevant contents from user-imported (non-Zotero) documents.".into()
+        format!(
+            "A tool to get relevant contents from the session's documents, which are files the user \
+             imported and arXiv papers added by `{ARXIV_FETCH_TOOL_NAME}`. It does not cover the \
+             user's Zotero library."
+        )
     }
 
     fn parameters(&self) -> schemars::Schema {
@@ -872,10 +882,9 @@ impl Tool for QueryDocumentsTool {
                 if docs_map.is_empty() {
                     log::debug!("Error in QueryDocumentsTool: no documents in session.");
 
-                    return Err(
-                        "There are no documents in this session. Ask the user to add some by @ing the file name."
-                        .into(),
-                    );
+                    return Err(format!(
+                        "There are no documents in this session. Ask the user to add some by @ing the file name, or add arXiv papers with `{ARXIV_FETCH_TOOL_NAME}`."
+                    ));
                 }
 
                 if let Some(filenames) = &input.filenames {
