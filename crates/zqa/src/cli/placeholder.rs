@@ -87,10 +87,18 @@ pub const SLASH_COMMANDS: &[(&str, &str)] = &[
 
 /// List PDF filenames in `directory` in a stable order for completion.
 ///
+/// # Arguments
+///
+/// * `directory` - Directory to scan, without descending into subdirectories.
+///
+/// # Returns
+///
+/// The sorted filenames, without the directory prefix. Unreadable entries and names
+/// that cannot be represented in the input are skipped.
+///
 /// # Errors
 ///
-/// * `std::io::Error` if the directory cannot be opened. Unreadable entries and names that
-///   cannot be represented in the input are skipped.
+/// * `std::io::Error` if the directory cannot be opened.
 pub fn pdf_filenames(directory: &Path) -> std::io::Result<Vec<String>> {
     let mut names = std::fs::read_dir(directory)?
         .filter_map(Result::ok)
@@ -130,6 +138,15 @@ fn get_best_file_match(query: &str, matcher: &mut nucleo_matcher::Matcher) -> Op
 }
 
 /// Quote a filename when required by the document parser or requested by the user.
+///
+/// # Arguments
+///
+/// * `path` - The filename to insert after `@`.
+/// * `force_quotes` - Whether to preserve an opening quote the user typed.
+///
+/// # Returns
+///
+/// The path without the `@`, wrapped in quotes if it contains whitespace or `force_quotes` is set.
 #[must_use]
 pub fn format_mention_completion(path: &str, force_quotes: bool) -> String {
     if force_quotes || path.contains(char::is_whitespace) {
@@ -142,6 +159,15 @@ pub fn format_mention_completion(path: &str, force_quotes: bool) -> String {
 /// Find the unfinished `@` word at UTF-8 byte offset `pos` in `line`.
 ///
 /// A mention starts the input or follows whitespace. Only quoted names can span words.
+///
+/// # Arguments
+///
+/// * `line` - The full draft, including any text after the caret.
+/// * `pos` - The caret's UTF-8 byte offset in `line`.
+///
+/// # Returns
+///
+/// The mention up to the caret, or `None` if there is no active mention or `pos` is invalid.
 #[must_use]
 pub fn get_active_mention(line: &str, pos: usize) -> Option<MentionSpan<'_>> {
     let prefix = line.get(..pos)?;

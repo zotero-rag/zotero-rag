@@ -242,6 +242,8 @@ struct ZqaApp {
     /// input remembered.
     input_state: Entity<TextareaState>,
     suggestions: Option<Suggestions>,
+    /// `TextareaState::replace` queues a change event even for a completed suggestion.
+    accepting_suggestion: bool,
     /// Requests waiting behind the visible question card.
     pending_prompts: VecDeque<PromptRequest>,
     active_prompt: Option<Entity<PromptCard>>,
@@ -319,7 +321,11 @@ impl ZqaApp {
             window,
             |this, _, ev: &InputEvent, window, cx| match ev {
                 InputEvent::PressEnter { shift: false, .. } => this.submit(window, cx),
-                InputEvent::Change => this.refresh_suggestions(cx),
+                InputEvent::Change => {
+                    if !std::mem::take(&mut this.accepting_suggestion) {
+                        this.refresh_suggestions(cx);
+                    }
+                }
                 InputEvent::Blur => this.dismiss_suggestions(cx),
                 InputEvent::Focus | InputEvent::PressEnter { shift: true, .. } => {}
             },
@@ -440,6 +446,7 @@ impl ZqaApp {
         Self {
             input_state,
             suggestions: None,
+            accepting_suggestion: false,
             pending_prompts: VecDeque::new(),
             active_prompt: None,
             prompt_subscription: None,
@@ -2121,6 +2128,20 @@ mod tests {
     }
 
     impl GuiHarness {
+        /// Seed the part of a draft after the caret, then type into the focused composer.
+        fn type_before(&self, text: &str, suffix: &'static str, cx: &mut VisualTestContext) {
+            cx.update(|window, cx| {
+                let input = self.app.read(cx).input_state.clone();
+                input.update(cx, |input, cx| {
+                    input.set_value(suffix, window, cx);
+                    input.set_selected_range(0..0, cx);
+                });
+
+                window.input(text, cx);
+            });
+            cx.run_until_parked();
+        }
+
         /// Build the app with its startup checks finished, ready for commands.
         fn new(cx: &mut TestAppContext) -> (Self, &mut VisualTestContext) {
             let (harness, cx) = Self::starting(cx);
@@ -2267,6 +2288,32 @@ mod tests {
             harness.commands.try_recv(),
             Ok(EngineCommand::Dispatch(command)) if command == "/docs list"
         ));
+
+        harness
+            .events
+            .unbounded_send(UiEvent::Done(Ok(true)))
+            .unwrap();
+        cx.run_until_parked();
+        harness.type_before("/doc", " list", cx);
+        cx.update(|window, cx| {
+            window.press("down", cx);
+            window.press("tab", cx);
+        });
+        cx.run_until_parked();
+        harness.app.read_with(cx, |app, cx| {
+            let value = app.input_state.read(cx).value();
+            test_eq!(value.as_ref(), "/docs list ");
+            assert!(app.suggestions.is_none());
+        });
+
+        harness.type_before("/se", " list", cx);
+        cx.update(|window, cx| window.press("tab", cx));
+        cx.run_until_parked();
+        harness.app.read_with(cx, |app, cx| {
+            let value = app.input_state.read(cx).value();
+            test_eq!(value.as_ref(), "/search list");
+            assert!(app.suggestions.is_none());
+        });
     }
 
     #[gpui_kit::test]
@@ -2313,16 +2360,7 @@ mod tests {
     #[gpui_kit::test]
     fn gui_composer_completes_a_pdf_in_place(cx: &mut TestAppContext) {
         let (harness, cx) = GuiHarness::new(cx);
-        cx.update(|window, cx| {
-            window.input("Compare α  now", cx);
-
-            for _ in 0..4 {
-                window.press("left", cx);
-            }
-
-            window.input("@mth", cx);
-        });
-        cx.run_until_parked();
+        harness.type_before("Compare α @mth", " now", cx);
         harness.app.update(cx, |app, cx| {
             app.show_pdf_names(
                 Ok(vec!["Another.pdf".into(), "Methods Paper.pdf".into()]),
@@ -2356,6 +2394,42 @@ mod tests {
             );
             test_eq!(app.phase, Phase::Ready);
         });
+
+        for (fragment, suffix, expected) in [
+            ("@ano", " now", "@Another.pdf now"),
+            (
+                "@\"mth",
+                " with @\"Notes.pdf\" now",
+                "@\"Methods Paper.pdf\" with @\"Notes.pdf\" now",
+            ),
+            (
+                "@\"mth",
+                " and \"more\"",
+                "@\"Methods Paper.pdf\" and \"more\"",
+            ),
+            ("@\"mth", "\nnext\"", "@\"Methods Paper.pdf\"\nnext\""),
+            (
+                "@\"mth",
+                "ods Paper.pdf\" now",
+                "@\"Methods Paper.pdf\" now",
+            ),
+        ] {
+            harness.type_before(fragment, suffix, cx);
+            harness.app.update(cx, |app, cx| {
+                app.show_pdf_names(
+                    Ok(vec!["Another.pdf".into(), "Methods Paper.pdf".into()]),
+                    cx,
+                );
+            });
+            cx.run_until_parked();
+            cx.update(|window, cx| window.press("tab", cx));
+            cx.run_until_parked();
+            harness.app.read_with(cx, |app, cx| {
+                let value = app.input_state.read(cx).value();
+                test_eq!(value.as_ref(), expected);
+                assert!(app.suggestions.is_none());
+            });
+        }
     }
 
     #[gpui_kit::test]

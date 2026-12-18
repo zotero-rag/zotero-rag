@@ -138,6 +138,22 @@ pub(crate) fn parse_command(command: &str) -> Result<Command, CommandParseError>
 #[cfg(test)]
 mod tests {
     use super::{Command, CommandParseError, DocsCommand, parse_command};
+    use crate::cli::placeholder::SLASH_COMMANDS;
+
+    #[test]
+    fn test_all_suggested_commands_parse() {
+        for &(name, _) in SLASH_COMMANDS {
+            let argument = match name {
+                "/search" | "/docs remove" => " paper",
+                "/batch cancel" => " 1",
+                _ => "",
+            };
+
+            if let Err(error) = parse_command(&format!("{name}{argument}")) {
+                panic!("suggested command {name} did not parse: {error}");
+            }
+        }
+    }
 
     #[test]
     fn test_parse_search_command() {

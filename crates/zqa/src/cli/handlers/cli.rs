@@ -170,7 +170,8 @@ mod tests {
     use zqa_macros::{test_contains, test_eq};
     use zqa_rag::llm::base::{ChatHistoryContent, ChatHistoryItem, MessageRole};
 
-    use super::handle_help_cmd;
+    use super::{HELP_SECTIONS, handle_help_cmd};
+    use crate::cli::placeholder::SLASH_COMMANDS;
     use crate::common::test_support::create_test_context;
     use crate::io::EngineEvent;
 
@@ -203,6 +204,20 @@ mod tests {
         test_contains!(output, "/docs list");
         test_contains!(output, "/batch check");
         test_contains!(output, "/batch create");
+
+        let commands = HELP_SECTIONS
+            .iter()
+            .flat_map(|(_, body)| body.lines())
+            .filter(|line| line.starts_with('/'));
+
+        for line in commands {
+            let (usage, _) = line.split_once('\t').expect("command and description");
+            let name = usage.split_once(" <").map_or(usage, |(name, _)| name);
+            assert!(
+                SLASH_COMMANDS.iter().any(|(command, _)| *command == name),
+                "documented command {name} is missing from completions"
+            );
+        }
     }
 
     #[tokio::test]
