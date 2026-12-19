@@ -1,6 +1,9 @@
 //! Command handlers for library-related tasks
 
 use std::fmt::Write;
+use std::fs;
+use std::io::ErrorKind;
+use std::num::NonZeroUsize;
 
 use tokio::sync::oneshot;
 use zqa_rag::vector::checkhealth::HealthCheckStatus;
@@ -9,10 +12,11 @@ use zqa_rag::vector::doctor::doctor as rag_doctor;
 use crate::cli::errors::CLIError;
 use crate::common::Context;
 use crate::io::{EngineEvent, StyledSpan, TextStyle};
+use crate::state::get_state_dir;
 use crate::store::common::ZoteroStore;
 use crate::utils::arrow::{ArrowError, library_to_arrow};
 use crate::utils::library::{
-    filter_new_library_items, parse_library_items, parse_library_metadata,
+    ZoteroItemMetadata, filter_new_library_items, parse_library_items, parse_library_metadata,
     remove_stale_library_items,
 };
 
@@ -48,16 +52,71 @@ pub(crate) async fn handle_stats_cmd(ctx: &mut Context) -> Result<(), CLIError> 
     Ok(())
 }
 
+/// Choose up to `limit` of the new `items` to attempt, starting after the last one that a limited
+/// run attempted and wrapping around at the end.
+///
+/// Failed items stay in `items`, so always starting from the front would let them block the rest.
+/// The last attempted key is kept in the state directory until a run reaches the end of `items`.
+/// It is saved before the items are attempted, so a run that crashes doesn't block the next one.
+///
+/// # Arguments
+///
+/// * `items` - The Zotero items that are not in the store.
+/// * `limit` - The maximum number of items to return.
+///
+/// # Returns
+///
+/// The items to attempt, ordered by library key from the starting point.
+///
+/// # Errors
+///
+/// * [`CLIError::StateDirError`] if the state directory cannot be located.
+/// * [`CLIError::IOError`] if the cursor file cannot be read, written, or removed.
+fn take_next_items(
+    mut items: Vec<ZoteroItemMetadata>,
+    limit: usize,
+) -> Result<Vec<ZoteroItemMetadata>, CLIError> {
+    let state_dir = get_state_dir()?;
+    let cursor_path = state_dir.join("process_cursor");
+
+    let last_key = match fs::read_to_string(&cursor_path) {
+        Ok(key) => key,
+        Err(e) if e.kind() == ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e.into()),
+    };
+
+    // Indexed items drop out of `items` between runs, so a saved position would skip some.
+    items.sort_unstable_by(|a, b| a.library_key.cmp(&b.library_key));
+    let start = items.partition_point(|item| item.library_key <= last_key);
+    let reaches_end = items.len() - start <= limit;
+
+    items.rotate_left(start);
+    items.truncate(limit);
+
+    if reaches_end {
+        match fs::remove_file(&cursor_path) {
+            Err(e) if e.kind() != ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
+    } else if let Some(last) = items.last() {
+        fs::create_dir_all(&state_dir)?;
+        fs::write(&cursor_path, &last.library_key)?;
+    }
+
+    Ok(items)
+}
+
 /// Process the user's Zotero library into the LanceDB-backed retrieval store.
 ///
 /// This parses the library, extracts text from each file, generates embeddings, and stores the
-/// records in LanceDB. Items that could not be embedded are not stored, so the next `/process`
+/// records in LanceDB. Items that could not be embedded are not stored, so a later `/process`
 /// picks them up again. Before parsing, rows whose attachment is no longer in the Zotero library are
 /// deleted (see [`remove_stale_library_items`]); if that fails, a warning is emitted and processing
 /// continues.
 ///
 /// # Arguments
 ///
+/// * `limit` - The maximum number of new items to attempt, or `None` for all of them.
 /// * `ctx` - The application context, including the store, configuration, and event sender.
 ///
 /// # Returns
@@ -69,11 +128,15 @@ pub(crate) async fn handle_stats_cmd(ctx: &mut Context) -> Result<(), CLIError> 
 /// * [`CLIError::ChannelSendError`] if the event receiver is closed.
 /// * [`CLIError::ChannelRecvError`] if the confirmation prompt reply channel is dropped.
 /// * [`CLIError::ArrowError`] if PDF parsing fails with a worker-channel error.
+/// * [`CLIError::StateDirError`] or [`CLIError::IOError`] if [`take_next_items`] fails.
 #[allow(
     clippy::too_many_lines,
     reason = "linear pipeline of processing steps and event emissions"
 )]
-pub(crate) async fn handle_process_cmd(ctx: &mut Context) -> Result<(), CLIError> {
+pub(crate) async fn handle_process_cmd(
+    limit: Option<NonZeroUsize>,
+    ctx: &mut Context,
+) -> Result<(), CLIError> {
     const WARNING_THRESHOLD: usize = 100;
 
     let library_path = ctx.path_options.library_path.as_deref();
@@ -123,13 +186,13 @@ pub(crate) async fn handle_process_cmd(ctx: &mut Context) -> Result<(), CLIError
         library_items
     };
 
-    let metadata_length = item_metadata.len();
-    if metadata_length >= WARNING_THRESHOLD {
+    let total = item_metadata.len();
+    let attempted = limit.map_or(total, |limit| limit.get().min(total));
+
+    if attempted >= WARNING_THRESHOLD {
         let (tx, rx) = oneshot::channel();
         ctx.emit(EngineEvent::Confirm {
-            message: format!(
-                "Your library has {metadata_length} new items. Parsing may take a while. Continue?"
-            ),
+            message: format!("Parsing {attempted} new items may take a while. Continue?"),
             reply: tx,
             default: true,
         })
@@ -140,6 +203,7 @@ pub(crate) async fn handle_process_cmd(ctx: &mut Context) -> Result<(), CLIError
         }
     }
 
+    let item_metadata = take_next_items(item_metadata, attempted)?;
     let items = parse_library_items(ctx.event_tx.as_ref(), item_metadata)
         .await
         .map_err(ArrowError::from)?;
@@ -157,6 +221,8 @@ pub(crate) async fn handle_process_cmd(ctx: &mut Context) -> Result<(), CLIError
         }
     };
 
+    let indexed = batch.num_rows();
+
     if let Err(e) = ctx.store.upsert_batches(vec![batch]).await {
         ctx.emit(EngineEvent::Error {
             message: format!("Parsing library failed: {e}\n"),
@@ -166,15 +232,10 @@ pub(crate) async fn handle_process_cmd(ctx: &mut Context) -> Result<(), CLIError
         return Ok(());
     }
 
-    if failed_idx.is_empty() {
-        ctx.emit(EngineEvent::StatusUpdate {
-            message: "Successfully parsed library!\n".into(),
-        })
-        .await?;
-    } else {
+    if !failed_idx.is_empty() {
         let num_failed = failed_idx.len();
         let mut summary = format!(
-            "{num_failed} items could not be embedded and were not saved. Run '/process' again to retry them:"
+            "{num_failed} items could not be embedded and were not saved. A later run will retry them:"
         );
         let failed_items_sample = failed_idx
             .iter()
@@ -187,6 +248,20 @@ pub(crate) async fn handle_process_cmd(ctx: &mut Context) -> Result<(), CLIError
         let _ = write!(summary, "\n\n");
 
         ctx.emit(EngineEvent::Warning { message: summary }).await?;
+    }
+
+    if attempted < total {
+        ctx.emit(EngineEvent::StatusUpdate {
+            message: format!(
+                "Indexed {indexed} of {total} new items. Run '/process {attempted}' to continue.\n"
+            ),
+        })
+        .await?;
+    } else if failed_idx.is_empty() {
+        ctx.emit(EngineEvent::StatusUpdate {
+            message: "Successfully parsed library!\n".into(),
+        })
+        .await?;
     }
 
     Ok(())
@@ -361,14 +436,17 @@ pub(crate) async fn handle_doctor_cmd(ctx: &mut Context) -> Result<(), CLIError>
 
 #[cfg(test)]
 mod tests {
-    use zqa_macros::test_ok;
+    use std::num::NonZeroUsize;
+
+    use zqa_macros::{test_eq, test_ok};
     use zqa_macros_proc::retry;
 
-    use super::{handle_checkhealth_cmd, handle_process_cmd, handle_stats_cmd};
+    use super::{handle_checkhealth_cmd, handle_stats_cmd};
     use crate::common::test_support::{TestPaths, capture_events};
     use crate::io::EngineEvent;
     use crate::store::common::ZoteroStore;
     use crate::utils::arrow::library_to_arrow_with_embeddings;
+    use crate::utils::library::parse_library_metadata;
 
     #[retry(3)]
     #[tokio::test(flavor = "multi_thread")]
@@ -376,11 +454,55 @@ mod tests {
         dotenv::dotenv().ok();
 
         let paths = TestPaths::new();
+        let library = paths.path_options.library_path.as_deref().unwrap();
+        let cursor_path = paths.dir.path().join("process_cursor");
+        let limit = NonZeroUsize::new(1);
+
+        let mut keys: Vec<_> = parse_library_metadata(Some(library), None, None)
+            .unwrap()
+            .into_iter()
+            .map(|item| item.library_key)
+            .collect();
+        keys.sort_unstable();
+
+        // Without the `storage` directory, every PDF is missing, so every item fails.
+        let broken_library = tempfile::tempdir().unwrap();
+        std::fs::copy(
+            library.join("zotero.sqlite"),
+            broken_library.path().join("zotero.sqlite"),
+        )
+        .unwrap();
+
+        let mut broken_ctx = paths.context(vec![]);
+        broken_ctx.path_options.library_path = Some(broken_library.path().to_path_buf());
+
+        // Failed items don't block the ones after them.
+        for key in &keys[..keys.len() - 1] {
+            test_ok!(paths.process(limit, &mut broken_ctx).await);
+            test_eq!(&std::fs::read_to_string(&cursor_path).unwrap(), key);
+        }
+
+        // The cursor is removed at the end of the library, even though nothing was indexed.
+        test_ok!(paths.process(limit, &mut broken_ctx).await);
+        assert!(!cursor_path.exists());
+
         let mut ctx = paths.context(vec![]);
 
-        let (result, events) = capture_events(&mut ctx, handle_process_cmd).await;
+        let (result, events) =
+            capture_events(&mut ctx, async |ctx| paths.process(limit, ctx).await).await;
         test_ok!(result);
-        assert!(result.is_ok());
+        test_eq!(ctx.store.library_keys().await.unwrap().len(), 1);
+
+        assert!(events.iter().any(|event| matches!(
+            event,
+            EngineEvent::StatusUpdate { message }
+                if message.contains("Indexed 1 of 4 new items. Run '/process 1' to continue.")
+        )));
+
+        let (result, events) =
+            capture_events(&mut ctx, async |ctx| paths.process(None, ctx).await).await;
+        test_ok!(result);
+        assert!(!cursor_path.exists());
 
         assert!(events.iter().any(|event| matches!(
             event,
@@ -407,7 +529,8 @@ mod tests {
         .unwrap();
         ctx.store.upsert_batches(vec![stale_row]).await.unwrap();
 
-        let (result, events) = capture_events(&mut ctx, handle_process_cmd).await;
+        let (result, events) =
+            capture_events(&mut ctx, async |ctx| paths.process(None, ctx).await).await;
         test_ok!(result);
         assert!(events.iter().any(|event| matches!(
             event,
@@ -430,7 +553,8 @@ mod tests {
         .unwrap();
         ctx.store.upsert_batches(vec![stale_rows]).await.unwrap();
 
-        let (result, events) = capture_events(&mut ctx, handle_process_cmd).await;
+        let (result, events) =
+            capture_events(&mut ctx, async |ctx| paths.process(None, ctx).await).await;
         test_ok!(result);
         assert!(events.iter().any(|event| matches!(
             event,
@@ -462,7 +586,7 @@ mod tests {
 
         let paths = TestPaths::new();
         let mut setup_ctx = paths.context(vec![]);
-        let result = handle_process_cmd(&mut setup_ctx).await;
+        let result = paths.process(None, &mut setup_ctx).await;
         test_ok!(result);
 
         let mut ctx = paths.context(vec![]);

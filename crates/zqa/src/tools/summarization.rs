@@ -182,7 +182,6 @@ mod tests {
     use zqa_rag::providers::registry::provider_registry;
 
     use super::*;
-    use crate::cli::handlers::library::handle_process_cmd;
     use crate::common::test_support::{TestPaths, get_config};
     use crate::config::MockConfig;
     use crate::store::lance::LanceZoteroStore;
@@ -340,7 +339,7 @@ mod tests {
         let paths = TestPaths::new();
         let mut setup_ctx = paths.context(vec![]);
 
-        let setup_result = handle_process_cmd(&mut setup_ctx).await;
+        let setup_result = paths.process(None, &mut setup_ctx).await;
         assert!(setup_result.is_ok(), "Failed to set up test database");
 
         let (cost_tx, mut cost_rx) = tokio::sync::mpsc::unbounded_channel();
