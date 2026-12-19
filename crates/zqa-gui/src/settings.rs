@@ -63,8 +63,8 @@ pub(crate) const SYNC_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const SETTINGS_REM_SIZE: Pixels = px(15.);
 
 /// Description for groups holding settings that decide the vectors stored for the library.
-const EMBEDDING_GROUP_NOTE: &str = "These settings decide the vectors stored for your library. \
-     Changing them means re-embedding it, so saving a change asks for confirmation first.";
+const EMBEDDING_GROUP_NOTE: &str = "You'll be asked to confirm before saving changes that may \
+     require re-embedding your library.";
 
 /// Snapshot of `config.toml` read from disk.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1642,8 +1642,8 @@ fn reset_item(item: &SettingItem, window: &mut Window, cx: &mut App) {
     }
 }
 
-/// The embedding provider, model, and output dimensions the engine would use for `config`. Two
-/// configs that agree here produce compatible vectors.
+/// The embedding provider, model, and output dimensions used to compare vector compatibility.
+/// Model aliases that share an embedding space compare equal without changing the saved config.
 ///
 /// The values are resolved the way the engine resolves them: environment overrides apply first
 /// (on a copy, so `config` itself stays file-backed), then a missing or blank model or width falls
@@ -1709,13 +1709,21 @@ fn embedding_identity(config: &Config) -> (EmbeddingProvider, String, usize) {
     };
 
     let model = model
-        .map(|m| m.trim().to_owned())
+        .as_deref()
+        .map(str::trim)
         .filter(|m| !m.is_empty())
-        .unwrap_or_else(|| default_model.to_owned());
+        .unwrap_or(default_model);
+
+    // Google confirms these share an embedding space:
+    // https://ai.google.dev/gemini-api/docs/models/gemini-embedding-2-preview
+    let model = match (effective.embedding_provider, model) {
+        (EmbeddingProvider::Gemini, "gemini-embedding-2-preview") => "gemini-embedding-2",
+        _ => model,
+    };
 
     (
         effective.embedding_provider,
-        model,
+        model.to_owned(),
         dims.unwrap_or(default_dims),
     )
 }
