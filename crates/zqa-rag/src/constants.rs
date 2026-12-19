@@ -1,7 +1,7 @@
 //! Constants used throughout the RAG system
 
 /// Default maximum tool call processing round trips for one user message
-pub const DEFAULT_MAX_TOOL_ITERATIONS: usize = 15;
+pub const DEFAULT_MAX_TOOL_ITERATIONS: usize = 20;
 
 /// Default maximum concurrent requests for embedding processing
 pub const DEFAULT_MAX_CONCURRENT_REQUESTS: usize = 1;
@@ -10,25 +10,25 @@ pub const DEFAULT_MAX_CONCURRENT_REQUESTS: usize = 1;
 pub const DEFAULT_MAX_RETRIES: usize = 3;
 
 /// Default `ollama` model for text generation.
-pub const DEFAULT_OLLAMA_MODEL: &str = "qwen3.5:latest";
+pub const DEFAULT_OLLAMA_MODEL: &str = "muse-glimmer:30b";
 
 /// Default small `ollama` model for text generation
 pub const DEFAULT_OLLAMA_MODEL_SMALL: &str = "qwen3.5:0.8b";
 
 /// Default `ollama` generation max tokens
-pub const DEFAULT_OLLAMA_MAX_TOKENS: u32 = 8192;
+pub const DEFAULT_OLLAMA_MAX_TOKENS: u32 = 16384;
 
 /// Default `ollama` embedding model.
-pub const DEFAULT_OLLAMA_EMBEDDING_MODEL: &str = "qwen3-embedding";
+pub const DEFAULT_OLLAMA_EMBEDDING_MODEL: &str = "embeddinggemma-2";
 
-/// Default embedding dimension for `qwen3-embedding`.
-pub const DEFAULT_OLLAMA_EMBEDDING_DIM: usize = 4096;
+/// Default embedding dimension for `embeddinggemma-2`.
+pub const DEFAULT_OLLAMA_EMBEDDING_DIM: usize = 768;
 
 /// Default base URL for the `ollama` API.
 pub const DEFAULT_OLLAMA_BASE_URL: &str = "http://localhost:11434";
 
 /// Default OpenAI model for chat completions
-pub const DEFAULT_OPENAI_MODEL: &str = "gpt-6.1-sol";
+pub const DEFAULT_OPENAI_MODEL: &str = "gpt-6.2-sol";
 
 /// Default OpenAI model for conversation title generation
 pub const DEFAULT_OPENAI_MODEL_SMALL: &str = "gpt-6-luna";
@@ -52,10 +52,10 @@ pub const DEFAULT_ANTHROPIC_MODEL_SMALL: &str = "claude-haiku-5-5";
 pub const DEFAULT_ANTHROPIC_MAX_TOKENS: u32 = 64000;
 
 /// Default Gemini model for chat completions
-pub const DEFAULT_GEMINI_MODEL: &str = "gemini-3.1-pro-preview";
+pub const DEFAULT_GEMINI_MODEL: &str = "gemini-4-neon";
 
 /// Default Gemini model for conversation title generation
-pub const DEFAULT_GEMINI_MODEL_SMALL: &str = "gemini-3.5-flash-lite";
+pub const DEFAULT_GEMINI_MODEL_SMALL: &str = "gemini-helium";
 
 /// Gemini gemini-embedding-2 dimension
 pub const DEFAULT_GEMINI_EMBEDDING_DIM: u32 = 3072;
@@ -64,22 +64,22 @@ pub const DEFAULT_GEMINI_EMBEDDING_DIM: u32 = 3072;
 pub const DEFAULT_GEMINI_EMBEDDING_MODEL: &str = "gemini-embedding-2";
 
 /// Default OpenRouter model
-pub const DEFAULT_OPENROUTER_MODEL: &str = "openai/gpt-6.1-sol";
+pub const DEFAULT_OPENROUTER_MODEL: &str = "google/gemini-4-neon";
 
 /// Default OpenRouter model for conversation title generation
-pub const DEFAULT_OPENROUTER_MODEL_SMALL: &str = "openai/gpt-6-luna";
+pub const DEFAULT_OPENROUTER_MODEL_SMALL: &str = "google/gemini-helium";
 
 /// Default maximum tokens for OpenRouter requests
 pub const DEFAULT_OPENROUTER_MAX_TOKENS: u32 = 64000;
 
 /// Default Cohere dimensions
-pub const DEFAULT_COHERE_EMBEDDING_DIM: u32 = 1536;
+pub const DEFAULT_COHERE_EMBEDDING_DIM: u32 = 2048;
 
 /// Default Cohere embedding model
 pub const DEFAULT_COHERE_EMBEDDING_MODEL: &str = "embed-v5.0-pro";
 
 /// Default Cohere rerank model
-pub const DEFAULT_COHERE_RERANK_MODEL: &str = "rerank-v4.0-pro";
+pub const DEFAULT_COHERE_RERANK_MODEL: &str = "rerank-v5.0-pro";
 
 /// Default Voyage AI rerank model
 pub const DEFAULT_VOYAGE_RERANK_MODEL: &str = "rerank-3";
@@ -91,7 +91,10 @@ pub const DEFAULT_VOYAGE_EMBEDDING_MODEL: &str = "voyage-4-large";
 pub const DEFAULT_VOYAGE_EMBEDDING_DIM: u32 = 2048;
 
 /// Default reasoning token budget for Anthropic
-pub const DEFAULT_ANTHROPIC_REASONING_BUDGET: u32 = 2048;
+pub const DEFAULT_ANTHROPIC_REASONING_BUDGET: u32 = 10_000;
+
+/// Default reasoning effort for Gemini
+pub const DEFAULT_GEMINI_REASONING_EFFORT: &str = "high";
 
 /// Default reasoning effort for OpenAI
 pub const DEFAULT_OPENAI_REASONING_EFFORT: &str = "high";
