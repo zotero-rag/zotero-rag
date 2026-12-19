@@ -460,6 +460,16 @@ pub(crate) static TOKENS_TO_EFFORT: [(u32, ReasoningEffort); 7] = [
     (32_000_u32, ReasoningEffort::Max),
 ];
 
+impl ReasoningEffort {
+    /// Return the first effort whose token limit covers `budget`, or `Max` above the largest limit.
+    pub(crate) fn from_budget(budget: u32) -> Self {
+        TOKENS_TO_EFFORT
+            .iter()
+            .find(|(limit, _)| *limit >= budget)
+            .map_or(Self::Max, |&(_, effort)| effort)
+    }
+}
+
 impl ReasoningConfig {
     /// Normalize reasoning "effort" and token counts. If only one of the two is specified, then the
     /// other is automatically filled in based on [Inspect's mapping](https://inspect.aisi.org.uk/reasoning.html#anthropic-claude-3.7-4.0-4.1-4.5).
@@ -467,13 +477,7 @@ impl ReasoningConfig {
     pub(crate) fn normalize(&mut self) {
         match (self.max_tokens, self.effort.as_deref()) {
             (Some(token_budget), None) => {
-                self.effort = Some(
-                    TOKENS_TO_EFFORT
-                        .iter()
-                        .find(|tup| tup.0 >= token_budget)
-                        .map_or(ReasoningEffort::Max, |tup| tup.1)
-                        .to_string(),
-                );
+                self.effort = Some(ReasoningEffort::from_budget(token_budget).to_string());
             }
             (None, Some("none")) => self.effort = None,
             (None, Some(effort)) => {

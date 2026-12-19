@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use super::base::ChatRequest;
 use super::errors::LLMError;
 use crate::clients::gemini::GeminiClient;
+use crate::constants::DEFAULT_GEMINI_REASONING_EFFORT;
 use crate::http_client::HttpClient;
 use crate::llm::base::{
     AgenticClient, ApiFlavor, ChatHistoryContent, ChatHistoryItem, FrameHash, MessageRole,
@@ -129,21 +130,35 @@ impl From<ChatHistoryItem> for Vec<GeminiStep> {
     }
 }
 
-/// Map a reasoning effort to a Gemini `thinking_level` (`low`, `medium`, or `high`). `xhigh` and
-/// `max` are mapped down to `high`, since Google's highest documented level is `high`, and
-/// `minimal` is mapped up to `low`, since only some Flash models support it. The Interactions API
-/// has no token budget, so a missing or unrecognized effort maps to `None`, which uses the model's
-/// default level.
+/// Map a reasoning effort to a Gemini `thinking_level` (`low`, `medium`, `high`, or `xhigh`). `xhigh` and
+/// `max` are mapped down to `high` for models before the Gemini 4 series (and Helium), since Google's
+/// highest documented level for those is `high`, and `minimal` is mapped up to `low`, since only some
+/// Flash models support it. For models that support `xhigh`, only `max` is remapped down.
+///
+/// An explicit effort takes precedence over the token budget. If neither is set, Gemini uses
+/// [`DEFAULT_GEMINI_REASONING_EFFORT`].
+/// An unrecognized effort leaves the level up to the model.
 ///
 /// # Arguments
 ///
+/// * `model` - The model string.
 /// * `reasoning` - The provider-neutral reasoning config.
 ///
 /// # Returns
 ///
 /// The Gemini thinking level, or `None` to use the model's default.
-fn gemini_thinking_level(reasoning: &ReasoningConfig) -> Option<&'static str> {
+fn gemini_thinking_level(model: &str, reasoning: &ReasoningConfig) -> Option<&'static str> {
+    let mut normalized;
+    let reasoning = if reasoning.effort.is_none() && reasoning.max_tokens.is_some() {
+        normalized = reasoning.clone();
+        normalized.normalize();
+        &normalized
+    } else {
+        reasoning
+    };
+
     match reasoning.effort.as_deref() {
+        None => Some(DEFAULT_GEMINI_REASONING_EFFORT),
         Some("none") => {
             log::warn!(
                 "Gemini does not consistently support disabled thinking; using low effort instead."
@@ -152,7 +167,21 @@ fn gemini_thinking_level(reasoning: &ReasoningConfig) -> Option<&'static str> {
         }
         Some("minimal" | "low") => Some("low"),
         Some("medium") => Some("medium"),
-        Some("high" | "xhigh" | "max") => Some("high"),
+        Some("high") => Some("high"),
+        Some("xhigh" | "max") => {
+            // For now, only the Gemini 4+ models support `xhigh`. We can't always rely on there
+            // being a "version" number, since Helium for some reason uses `gemini-helium`; since
+            // there are only three such models, we'll use hard-coded values for now.
+            // TODO: Based on future model strings, update this.
+            if ["carbon", "helium", "neon"]
+                .into_iter()
+                .any(|m| model.contains(m))
+            {
+                Some("xhigh")
+            } else {
+                Some("high")
+            }
+        }
         _ => None,
     }
 }
@@ -410,7 +439,7 @@ impl<T: HttpClient> AgenticClient for GeminiClient<T> {
             system_instruction: system_prompt,
             generation_config: GeminiGenerationConfig {
                 max_output_tokens: max_tokens,
-                thinking_level: reasoning.and_then(gemini_thinking_level),
+                thinking_level: reasoning.and_then(|r| gemini_thinking_level(&config.model, r)),
                 thinking_summaries: reasoning.map(|_| "auto"),
                 tool_choice: (tools.is_some() && !allow_tool_calls).then_some("none"),
             },
@@ -556,25 +585,27 @@ mod tests {
     #[test]
     fn test_gemini_thinking_level() {
         for (effort, budget, expected) in [
-            // `minimal` is unsupported on Gemini 2.5 and 3.1 Pro (the default model).
+            // Gemini 3.1 Pro does not support `minimal`.
             (Some("minimal"), None, Some("low")),
             (Some("high"), Some(4096), Some("high")),
-            // `xhigh` and `max` are mapped down, since Google caps at `high`.
+            // Gemini 3.1 Pro caps effort at `high`.
             (Some("xhigh"), None, Some("high")),
             (Some("max"), None, Some("high")),
             // Gemini does not consistently support disabled thinking, so use low effort instead.
             (Some("none"), None, Some("low")),
             (Some("bogus"), None, None),
-            // A budget alone uses the model's default level.
-            (None, Some(4096), None),
-            (None, None, None),
+            (None, Some(4096), Some("low")),
+            (None, None, Some("high")),
         ] {
             let reasoning = ReasoningConfig {
                 max_tokens: budget,
                 effort: effort.map(str::to_owned),
                 summary: None,
             };
-            test_eq!(gemini_thinking_level(&reasoning), expected);
+            test_eq!(
+                gemini_thinking_level("gemini-3.1-pro-preview", &reasoning),
+                expected
+            );
         }
     }
 

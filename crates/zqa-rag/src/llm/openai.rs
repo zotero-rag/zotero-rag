@@ -22,7 +22,8 @@ use crate::constants::DEFAULT_OPENAI_REASONING_EFFORT;
 use crate::http_client::HttpClient;
 use crate::llm::base::{
     AgenticClient, ApiFlavor, ChatHistoryContent, FrameHash, MessageRole, ModelRef, ProviderTurn,
-    RawProviderResponse, ReasoningConfig, ToolCallRequest, send_generation_request,
+    RawProviderResponse, ReasoningConfig, ReasoningEffort, ToolCallRequest,
+    send_generation_request,
 };
 use crate::llm::tools::{OPENAI_SCHEMA_KEY, SerializedTool};
 use crate::pricing::ModelUsage;
@@ -178,12 +179,18 @@ pub(crate) struct OpenAIReasoning {
 }
 
 impl From<&ReasoningConfig> for OpenAIReasoning {
+    // TODO: We might want something more intricate here in the future, such as we do for Anthropic
+    // (or even something like Gemini); for example, ZOT-185 might eventually benefit from
+    // [Persistent Reasoning](https://developers.openai.com/api/docs/guides/persistent-reasoning).
     fn from(value: &ReasoningConfig) -> Self {
         Self {
-            effort: value
-                .effort
-                .clone()
-                .unwrap_or(DEFAULT_OPENAI_REASONING_EFFORT.into()),
+            effort: value.effort.clone().unwrap_or_else(|| {
+                match value.max_tokens.map(ReasoningEffort::from_budget) {
+                    Some(ReasoningEffort::Max) => ReasoningEffort::Xhigh.to_string(),
+                    Some(effort) => effort.to_string(),
+                    None => DEFAULT_OPENAI_REASONING_EFFORT.into(),
+                }
+            }),
             summary: Some(value.summary.clone().unwrap_or_else(|| "auto".into())),
         }
     }
@@ -610,8 +617,8 @@ mod tests {
     use zqa_macros::{test_eq, test_ok};
 
     use super::{
-        OpenAIClient, OpenAIContent, OpenAIOutput, OpenAIRequest, OpenAIRequestInput,
-        OpenAIResponse, OpenAIUsage, supports_encrypted_reasoning,
+        OpenAIClient, OpenAIContent, OpenAIOutput, OpenAIReasoning, OpenAIRequest,
+        OpenAIRequestInput, OpenAIResponse, OpenAIUsage, supports_encrypted_reasoning,
     };
     use crate::config::OpenAIConfig;
     use crate::constants::{DEFAULT_OPENAI_EMBEDDING_DIM, DEFAULT_OPENAI_MAX_TOKENS};
@@ -623,6 +630,23 @@ mod tests {
     };
     use crate::llm::openai::{OpenAIInputTokensDetails, OpenAIOutputTokensDetails};
     use crate::llm::tools::test_utils::MockTool;
+
+    #[test]
+    fn test_openai_reasoning_effort() {
+        for (effort, max_tokens, expected) in [
+            (Some("none"), Some(4096), "none"),
+            (None, Some(4096), "low"),
+            (None, Some(32_001), "xhigh"),
+            (None, None, "high"),
+        ] {
+            let config = ReasoningConfig {
+                effort: effort.map(str::to_owned),
+                max_tokens,
+                summary: None,
+            };
+            assert_eq!(OpenAIReasoning::from(&config).effort, expected);
+        }
+    }
 
     #[tokio::test]
     async fn test_request_works() {
