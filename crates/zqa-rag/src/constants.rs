@@ -73,7 +73,7 @@ pub const DEFAULT_OPENROUTER_MODEL_SMALL: &str = "google/gemini-helium";
 pub const DEFAULT_OPENROUTER_MAX_TOKENS: u32 = 64000;
 
 /// Default Cohere dimensions
-pub const DEFAULT_COHERE_EMBEDDING_DIM: u32 = 2048;
+pub const DEFAULT_COHERE_EMBEDDING_DIM: u32 = 1536;
 
 /// Default Cohere embedding model
 pub const DEFAULT_COHERE_EMBEDDING_MODEL: &str = "embed-v5.0-pro";
