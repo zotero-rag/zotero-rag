@@ -644,7 +644,7 @@ mod tests {
                 max_tokens,
                 summary: None,
             };
-            assert_eq!(OpenAIReasoning::from(&config).effort, expected);
+            test_eq!(OpenAIReasoning::from(&config).effort, expected);
         }
     }
 
