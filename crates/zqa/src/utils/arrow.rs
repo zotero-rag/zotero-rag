@@ -218,7 +218,7 @@ fn embedded_items_to_arrow(
         embedding_values.clone()
     } else {
         log::warn!(
-            "{} items could not be embedded and were not saved; they will be retried on the next run: {}",
+            "{} items could not be embedded and were not saved; they will be retried on a later run: {}",
             failed.len(),
             failed
                 .iter()

@@ -53,7 +53,7 @@ pub(crate) async fn dispatch_command(command: &str, ctx: &mut Context) -> Result
         Command::Help => handle_help_cmd(ctx).await,
         Command::Index => handle_index_cmd(ctx).await,
         Command::NewConversation => handle_new_conversation_cmd(ctx).await,
-        Command::Process => handle_process_cmd(ctx).await,
+        Command::Process { limit } => handle_process_cmd(limit, ctx).await,
         Command::Quit => {
             return handle_quit_cmd(ctx).await.and(Ok(false));
         }
@@ -712,9 +712,8 @@ mod tests {
         let paths = TestPaths::new();
         let mut ctx = paths.context(vec![]);
 
-        let process_result = dispatch_command("/process", &mut ctx).await;
+        let process_result = paths.process(None, &mut ctx).await;
         test_ok!(process_result);
-        assert!(process_result.unwrap());
 
         let (dedup_result, events) =
             capture_events(&mut ctx, async |ctx| dispatch_command("/dedup", ctx).await).await;
@@ -772,7 +771,7 @@ mod tests {
         let mut setup_ctx = paths.context(vec![]);
 
         // Create test database with assets data
-        let setup_result = dispatch_command("/process", &mut setup_ctx).await;
+        let setup_result = paths.process(None, &mut setup_ctx).await;
         test_ok!(setup_result);
 
         // Now test the retrieval tool

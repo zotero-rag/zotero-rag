@@ -1,3 +1,5 @@
+use std::num::NonZeroUsize;
+
 use thiserror::Error;
 
 pub(crate) enum BatchCommand {
@@ -17,7 +19,7 @@ pub(crate) enum Command {
     Help,
     Index,
     NewConversation,
-    Process,
+    Process { limit: Option<NonZeroUsize> },
     Query { text: String },
     Quit,
     Resume,
@@ -47,12 +49,22 @@ pub(crate) fn parse_command(command: &str) -> Result<Command, CommandParseError>
         "/help" | "help" | "?" => Ok(Command::Help),
         "/index" => Ok(Command::Index),
         "/new" => Ok(Command::NewConversation),
-        "/process" => Ok(Command::Process),
+        "/process" => Ok(Command::Process { limit: None }),
         "/resume" => Ok(Command::Resume),
         "/stats" => Ok(Command::Stats),
         "/quit" | "/exit" | "quit" | "exit" => Ok(Command::Quit),
         query if query.starts_with('/') => {
             // Handle commands that take subcommands
+            if let Some(("/process", limit)) = query.split_once(char::is_whitespace) {
+                let limit = limit.trim().parse().map_err(|_| {
+                    CommandParseError::InvalidCommand(
+                        "Expected a positive integer after /process.".into(),
+                    )
+                })?;
+
+                return Ok(Command::Process { limit: Some(limit) });
+            }
+
             if let Some(search_term) = query.strip_prefix("/search") {
                 let search_term = search_term.trim();
                 if search_term.is_empty() {
@@ -152,6 +164,28 @@ mod tests {
             if let Err(error) = parse_command(&format!("{name}{argument}")) {
                 panic!("suggested command {name} did not parse: {error}");
             }
+        }
+    }
+
+    #[test]
+    fn test_parse_process_command() {
+        assert!(matches!(
+            parse_command("/process"),
+            Ok(Command::Process { limit: None })
+        ));
+        assert!(matches!(
+            parse_command("/process  25"),
+            Ok(Command::Process { limit: Some(limit) }) if limit.get() == 25
+        ));
+
+        for command in [
+            "/process 0",
+            "/process -1",
+            "/process abc",
+            "/process 1 2",
+            "/process2",
+        ] {
+            assert!(parse_command(command).is_err(), "{command}");
         }
     }
 

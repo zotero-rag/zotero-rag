@@ -341,6 +341,7 @@ mod tests {
 
 #[cfg(test)]
 pub(crate) mod test_support {
+    use std::num::NonZeroUsize;
     use std::path::PathBuf;
 
     use tempfile::TempDir;
@@ -351,6 +352,8 @@ pub(crate) mod test_support {
 
     use super::{Context, PathOptions};
     use crate::LanceZoteroStore;
+    use crate::cli::errors::CLIError;
+    use crate::cli::handlers::library::handle_process_cmd;
     use crate::common::State;
     use crate::config::{Config, MockConfig, VoyageAIConfig};
     use crate::io::EngineEvent;
@@ -472,7 +475,7 @@ pub(crate) mod test_support {
     /// `TestPaths` share one database, mirroring the setup/act split that many tests use (populate
     /// with one context, then assert with another).
     pub(crate) struct TestPaths {
-        _dir: TempDir,
+        pub(crate) dir: TempDir,
         pub(crate) db_uri: String,
         pub(crate) path_options: PathOptions,
     }
@@ -491,7 +494,7 @@ pub(crate) mod test_support {
                 .join("Zotero");
 
             Self {
-                _dir: dir,
+                dir,
                 db_uri,
                 path_options: PathOptions {
                     library_path: Some(library_path),
@@ -507,6 +510,20 @@ pub(crate) mod test_support {
             ctx.store = ctx.store.with_uri(&self.db_uri);
             ctx.path_options = self.path_options.clone();
             ctx
+        }
+
+        /// Run `/process` with the temporary directory as the state directory, so that tests leave
+        /// the developer's own processing cursor alone.
+        pub(crate) async fn process(
+            &self,
+            limit: Option<NonZeroUsize>,
+            ctx: &mut Context,
+        ) -> Result<(), CLIError> {
+            temp_env::async_with_vars(
+                [("ZQA_STATE_DIR", Some(self.dir.path()))],
+                handle_process_cmd(limit, ctx),
+            )
+            .await
         }
 
         /// Build a [`Context`] bound to these isolated paths that uses the developer's own config

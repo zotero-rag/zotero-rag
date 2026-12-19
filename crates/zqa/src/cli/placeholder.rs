@@ -78,7 +78,10 @@ pub const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/help", "Show available commands and usage"),
     ("/index", "Create or update database indices"),
     ("/new", "Save this conversation and start a new one"),
-    ("/process", "Update the database from your Zotero library"),
+    (
+        "/process",
+        "Index new Zotero items (optional: /process <limit>)",
+    ),
     ("/quit", "Save the conversation and exit"),
     ("/resume", "Resume a saved conversation"),
     ("/search", "Search for papers without summarizing them"),

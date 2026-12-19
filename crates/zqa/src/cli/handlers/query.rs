@@ -462,7 +462,6 @@ mod tests {
     use zqa_rag::events::AgentEvent;
 
     use super::{handle_query_cmd, handle_search_cmd, record_usage};
-    use crate::cli::handlers::library::handle_process_cmd;
     use crate::common::test_support::{TestPaths, capture_events, create_test_context};
     use crate::io::EngineEvent;
     use crate::state::UsageMetadata;
@@ -507,7 +506,7 @@ mod tests {
 
         let paths = TestPaths::new();
         let mut setup_ctx = paths.context(vec![]);
-        let result = handle_process_cmd(&mut setup_ctx).await;
+        let result = paths.process(None, &mut setup_ctx).await;
         test_ok!(result);
 
         let mut ctx = paths.context(vec![]); // search doesn't use LLMs
@@ -539,7 +538,7 @@ mod tests {
 
         let paths = TestPaths::new();
         let mut setup_ctx = paths.context(vec![]);
-        let _ = handle_process_cmd(&mut setup_ctx).await;
+        let _ = paths.process(None, &mut setup_ctx).await;
 
         // TODO: At some point, we'll want to add support for tool calls on these. Right now, the
         // underlying `TestClient` doesn't call `process_tool_calls

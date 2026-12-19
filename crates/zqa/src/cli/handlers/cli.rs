@@ -96,7 +96,7 @@ const HELP_SECTIONS: &[(&str, &str)] = &[
     ),
     (
         "Common commands:\n",
-        "/process\t\tPre-process Zotero library. Use this to update the database.\n\
+        "/process\t\tIndex all new Zotero items, or limit the run. Usage: /process [limit]\n\
          /search\t\t\tSearch for papers without summarizing them. Usage: /search <query>\n\
          /config\t\t\tShow the currently used configuration.\n\
          /new\t\t\tSave the current conversation and switch to a new one.\n\
