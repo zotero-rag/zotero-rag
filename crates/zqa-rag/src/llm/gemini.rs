@@ -155,6 +155,8 @@ fn gemini_thinking_level(model: &str, reasoning: &ReasoningConfig) -> Option<&'s
         .flatten()
         .map(|b| ReasoningEffort::from_budget(b).to_string());
 
+    // Maintainers: for reference, here's Google's docs on the supported levels per model:
+    // https://aistudio.google.com/docs/thinking#thinking-levels
     match reasoning.effort.as_deref().or(budget_effort.as_deref()) {
         None => Some(DEFAULT_GEMINI_REASONING_EFFORT),
         Some("none") => {
@@ -163,6 +165,9 @@ fn gemini_thinking_level(model: &str, reasoning: &ReasoningConfig) -> Option<&'s
             );
             Some("low")
         }
+        // NOTE: Technically, Gemini Helium and some older models such as Gemini 3.6 Flash and
+        // Gemini 3.5 Flash Lite support "minimal", but in general, there's no real reason for a
+        // user to use those models (or minimal on Helium).
         Some("minimal" | "low") => Some("low"),
         Some("medium") => Some("medium"),
         Some("high") => Some("high"),
@@ -171,10 +176,7 @@ fn gemini_thinking_level(model: &str, reasoning: &ReasoningConfig) -> Option<&'s
             // being a "version" number, since Helium for some reason uses `gemini-helium`; since
             // there are only three such models, we'll use hard-coded values for now.
             // TODO: Based on future model strings, update this.
-            if ["carbon", "helium", "neon"]
-                .into_iter()
-                .any(|m| model.contains(m))
-            {
+            if ["helium", "neon"].into_iter().any(|m| model.contains(m)) {
                 Some("xhigh")
             } else {
                 Some("high")
@@ -582,28 +584,36 @@ mod tests {
 
     #[test]
     fn test_gemini_thinking_level() {
-        for (effort, budget, expected) in [
+        for (model, effort, budget, expected) in [
             // Gemini 3.1 Pro does not support `minimal`.
-            (Some("minimal"), None, Some("low")),
-            (Some("high"), Some(4096), Some("high")),
+            ("gemini-3.1-pro-preview", Some("minimal"), None, Some("low")),
+            (
+                "gemini-3.1-pro-preview",
+                Some("high"),
+                Some(4096),
+                Some("high"),
+            ),
             // Gemini 3.1 Pro caps effort at `high`.
-            (Some("xhigh"), None, Some("high")),
-            (Some("max"), None, Some("high")),
+            ("gemini-3.1-pro-preview", Some("xhigh"), None, Some("high")),
+            ("gemini-3.1-pro-preview", Some("max"), None, Some("high")),
             // Gemini does not consistently support disabled thinking, so use low effort instead.
-            (Some("none"), None, Some("low")),
-            (Some("bogus"), None, None),
-            (None, Some(4096), Some("low")),
-            (None, None, Some("high")),
+            ("gemini-3.1-pro-preview", Some("none"), None, Some("low")),
+            ("gemini-3.1-pro-preview", Some("bogus"), None, None),
+            ("gemini-3.1-pro-preview", None, Some(4096), Some("low")),
+            ("gemini-3.1-pro-preview", None, None, Some("high")),
+            // Gemini 4 Carbon does not support xhigh...
+            ("gemini-4-carbon", Some("xhigh"), None, Some("high")),
+            // ...but Neon and Helium do!
+            ("gemini-4-neon", Some("xhigh"), None, Some("xhigh")),
+            ("gemini-helium", Some("xhigh"), None, Some("xhigh")),
+            ("gemini-helium", None, Some(32_001), Some("xhigh")),
         ] {
             let reasoning = ReasoningConfig {
                 max_tokens: budget,
                 effort: effort.map(str::to_owned),
                 summary: None,
             };
-            test_eq!(
-                gemini_thinking_level("gemini-3.1-pro-preview", &reasoning),
-                expected
-            );
+            test_eq!(gemini_thinking_level(model, &reasoning), expected);
         }
     }
 
