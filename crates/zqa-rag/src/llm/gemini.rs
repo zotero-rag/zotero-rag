@@ -13,7 +13,7 @@ use crate::constants::DEFAULT_GEMINI_REASONING_EFFORT;
 use crate::http_client::HttpClient;
 use crate::llm::base::{
     AgenticClient, ApiFlavor, ChatHistoryContent, ChatHistoryItem, FrameHash, MessageRole,
-    ModelRef, ProviderTurn, RawProviderResponse, ReasoningConfig, ToolCallRequest,
+    ModelRef, ProviderTurn, RawProviderResponse, ReasoningConfig, ReasoningEffort, ToolCallRequest,
     send_generation_request,
 };
 use crate::llm::tools::{GEMINI_SCHEMA_KEY, SerializedTool};
@@ -148,16 +148,14 @@ impl From<ChatHistoryItem> for Vec<GeminiStep> {
 ///
 /// The Gemini thinking level, or `None` to use the model's default.
 fn gemini_thinking_level(model: &str, reasoning: &ReasoningConfig) -> Option<&'static str> {
-    let mut normalized;
-    let reasoning = if reasoning.effort.is_none() && reasoning.max_tokens.is_some() {
-        normalized = reasoning.clone();
-        normalized.normalize();
-        &normalized
-    } else {
-        reasoning
-    };
+    let budget_effort = reasoning
+        .effort
+        .is_none()
+        .then_some(reasoning.max_tokens)
+        .flatten()
+        .map(|b| ReasoningEffort::from_budget(b).to_string());
 
-    match reasoning.effort.as_deref() {
+    match reasoning.effort.as_deref().or(budget_effort.as_deref()) {
         None => Some(DEFAULT_GEMINI_REASONING_EFFORT),
         Some("none") => {
             log::warn!(
