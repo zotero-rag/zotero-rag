@@ -2754,6 +2754,11 @@ mod tests {
         let config_path = dir.path().join("config.toml");
         let initial = zqa::config::Config {
             model_provider: zqa_rag::capabilities::ModelProvider::OpenAI,
+            embedding_provider: zqa_rag::capabilities::EmbeddingProvider::Gemini,
+            gemini: Some(zqa::config::GeminiConfig {
+                embedding_model: Some("gemini-embedding-2-preview".into()),
+                ..Default::default()
+            }),
             currency: "GBP".into(),
             ..Default::default()
         };
@@ -2793,6 +2798,20 @@ mod tests {
             assert!(settings.is_dirty());
         });
 
+        // Switching to the stable model at the same width should not prompt for re-embedding.
+        harness.app.update(cx, |app, cx| {
+            app.settings.update(cx, |pane, cx| {
+                pane.set_draft_for_test(
+                    |cfg| {
+                        cfg.gemini.as_mut().unwrap().embedding_model =
+                            Some("gemini-embedding-2".into())
+                    },
+                    cx,
+                );
+            });
+        });
+        cx.run_until_parked();
+
         let stale_bytes = std::fs::read(&config_path).unwrap();
         let stale_generation = harness.app.read_with(cx, |app, cx| {
             app.settings.read(cx).disk_generation_for_test()
@@ -2800,6 +2819,7 @@ mod tests {
 
         cx.update(|window, cx| window.click("settings-save", cx));
         cx.run_until_parked();
+        assert!(!cx.has_pending_prompt());
 
         harness.app.read_with(cx, |app, cx| {
             assert!(!app.settings.read(cx).is_dirty());
@@ -2807,6 +2827,10 @@ mod tests {
 
         let saved = zqa::config::Config::from_file(&config_path).unwrap();
         test_eq!(saved.currency, "EUR");
+        test_eq!(
+            saved.gemini.as_ref().unwrap().embedding_model.as_deref(),
+            Some("gemini-embedding-2")
+        );
 
         let EngineCommand::ReloadConfig(reloaded) = harness.commands.try_recv().unwrap() else {
             panic!("expected ReloadConfig command after save");
