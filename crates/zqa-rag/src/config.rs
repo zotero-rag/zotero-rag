@@ -130,7 +130,8 @@ pub struct GeminiConfig {
     pub embedding_model: String,
     /// Embedding dimensions
     pub embedding_dims: usize,
-    /// Reasoning effort, mapped to a Gemini thinking level. `None` uses the model default.
+    /// Reasoning effort, mapped to a Gemini thinking level. Defaults to `Some("high")`.
+    /// An explicit `None` leaves the thinking level up to Gemini.
     pub reasoning_effort: Option<String>,
     /// Maximum number of retries for a request that fails in a retryable way
     pub max_retries: usize,

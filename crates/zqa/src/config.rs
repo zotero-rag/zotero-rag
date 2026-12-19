@@ -729,7 +729,7 @@ pub struct GeminiConfig {
     /// Embedding dimensions
     pub embedding_dims: Option<usize>,
 
-    /// Reasoning effort, mapped to a Gemini thinking level. Omit to use the model default.
+    /// Reasoning effort, mapped to a Gemini thinking level. Defaults to `high` when omitted.
     pub reasoning_effort: Option<ReasoningEffort>,
 }
 
@@ -1069,7 +1069,10 @@ impl GeminiConfig {
             embedding_dims: self
                 .embedding_dims
                 .unwrap_or(DEFAULT_GEMINI_EMBEDDING_DIM as usize),
-            reasoning_effort: self.reasoning_effort.map(|effort| effort.to_string()),
+            reasoning_effort: Some(self.reasoning_effort.map_or_else(
+                || DEFAULT_GEMINI_REASONING_EFFORT.to_owned(),
+                |e| e.to_string(),
+            )),
             max_retries: app_config.max_retries,
             max_concurrent_requests: app_config.max_concurrent_requests,
         }
@@ -1331,13 +1334,15 @@ mod tests {
 
     #[test]
     fn test_gemini_reasoning_effort_is_propagated() {
-        let gemini = GeminiConfig {
-            api_key: Some("test-key".into()),
-            reasoning_effort: Some(ReasoningEffort::High),
-            ..GeminiConfig::default()
-        };
-        let rag_config = gemini.into_rag_config(&Config::default());
-        test_eq!(rag_config.reasoning_effort.as_deref(), Some("high"));
+        for (reasoning_effort, expected) in [(None, "high"), (Some(ReasoningEffort::Low), "low")] {
+            let gemini = GeminiConfig {
+                api_key: Some("test-key".into()),
+                reasoning_effort,
+                ..GeminiConfig::default()
+            };
+            let rag_config = gemini.into_rag_config(&Config::default());
+            test_eq!(rag_config.reasoning_effort.as_deref(), Some(expected));
+        }
     }
 
     #[test]

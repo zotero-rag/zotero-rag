@@ -165,34 +165,73 @@ impl From<ChatHistoryItem> for Vec<OpenAIRequestInput> {
 
 #[derive(Serialize)]
 pub(crate) struct OpenAIReasoning {
-    /// Thinking effort. Currently supported values are 'none', 'minimal', 'low', 'medium',
-    /// 'high', and 'xhigh'. Only supported by gpt-5 and o-series models. gpt-5.1 does not
-    /// support 'xhigh'. gpt-5 (the OpenAI docs state "all models before gpt-5.1") does not
-    /// support "none". gpt-5-pro only supports 'high'. 'xhigh' is supported for all models
-    /// after gpt-5.1-codex-max. See [docs].
-    ///
-    /// [docs]: https://developers.openai.com/api/reference/resources/responses/methods/create
+    /// Explicit reasoning effort or a model-supported level derived from the token budget.
     effort: String,
     /// One of "auto", "concise", "detailed".
     #[serde(skip_serializing_if = "Option::is_none")]
     summary: Option<String>,
 }
 
-impl From<&ReasoningConfig> for OpenAIReasoning {
+impl OpenAIReasoning {
     // TODO: We might want something more intricate here in the future, such as we do for Anthropic
     // (or even something like Gemini); for example, ZOT-185 might eventually benefit from
     // [Persistent Reasoning](https://developers.openai.com/api/docs/guides/persistent-reasoning).
-    fn from(value: &ReasoningConfig) -> Self {
+    /// Preserve explicit effort settings and adapt only budget-derived levels to `model`.
+    fn from_config(model: &str, config: &ReasoningConfig) -> Self {
+        let effort = match (&config.effort, config.max_tokens) {
+            (Some(effort), _) => effort.clone(),
+            (None, Some(budget)) => budget_effort(model, budget).to_string(),
+            (None, None) => DEFAULT_OPENAI_REASONING_EFFORT.into(),
+        };
+
         Self {
-            effort: value.effort.clone().unwrap_or_else(|| {
-                match value.max_tokens.map(ReasoningEffort::from_budget) {
-                    Some(ReasoningEffort::Max) => ReasoningEffort::Xhigh.to_string(),
-                    Some(effort) => effort.to_string(),
-                    None => DEFAULT_OPENAI_REASONING_EFFORT.into(),
-                }
-            }),
-            summary: Some(value.summary.clone().unwrap_or_else(|| "auto".into())),
+            effort,
+            summary: Some(config.summary.clone().unwrap_or_else(|| "auto".into())),
         }
+    }
+}
+
+/// Map a token budget to a reasoning effort. For unknown families, stick to `low` through `high`.
+/// See the effort ranges for [GPT-5](https://developers.openai.com/api/docs/models/gpt-5),
+/// [GPT-5.1](https://developers.openai.com/api/docs/models/gpt-5.1),
+/// [GPT-5.2](https://developers.openai.com/api/docs/models/gpt-5.2) and
+/// [GPT-6](https://developers.openai.com/api/docs/guides/reasoning#reasoning-effort).
+fn budget_effort(model: &str, budget: u32) -> ReasoningEffort {
+    let lower = model.to_ascii_lowercase();
+
+    // Fine-tuned model IDs embed the base model in `ft:<model>:<organization>:...`.
+    let model = lower
+        .strip_prefix("ft:")
+        .and_then(|rest| rest.split(':').next())
+        .unwrap_or(&lower);
+
+    let gpt5 = model == "gpt-5" || model.starts_with("gpt-5-");
+    let pro = model.starts_with("gpt-") && model.contains("-pro");
+    let minor = model
+        .strip_prefix("gpt-5.")
+        .and_then(|s| s.split('-').next()?.parse::<u32>().ok());
+    let gpt6 = model.starts_with("gpt-6");
+    let supports_xhigh = gpt6 || minor.is_some_and(|v| v >= 2);
+
+    match ReasoningEffort::from_budget(budget) {
+        // GPT-5 Pro accepts only `high`, even for small budgets.
+        _ if gpt5 && pro => ReasoningEffort::High,
+
+        // GPT-5 and 5.1 cap at `high`, later 5.x models at `xhigh`. GPT-6 accepts `max`.
+        ReasoningEffort::Max | ReasoningEffort::Xhigh if !supports_xhigh => ReasoningEffort::High,
+        ReasoningEffort::Max if !gpt6 => ReasoningEffort::Xhigh,
+
+        // Later Pro models start at `medium`: https://developers.openai.com/api/docs/models/gpt-5.2-pro
+        ReasoningEffort::None | ReasoningEffort::Minimal | ReasoningEffort::Low if pro => {
+            ReasoningEffort::Medium
+        }
+
+        // GPT-5 starts at `minimal`. GPT-5.1 and later 5.x models allow `none` but skip
+        // `minimal`, so the smallest positive budget gets `low`.
+        ReasoningEffort::None | ReasoningEffort::Minimal if gpt5 => ReasoningEffort::Minimal,
+        ReasoningEffort::None if minor.is_some() => ReasoningEffort::None,
+        ReasoningEffort::None | ReasoningEffort::Minimal => ReasoningEffort::Low,
+        effort => effort,
     }
 }
 
@@ -513,7 +552,7 @@ impl<T: HttpClient> AgenticClient for OpenAIClient<T> {
             model: &config.model,
             input: history,
             instructions: system_prompt,
-            reasoning: reasoning.map(Into::into),
+            reasoning: reasoning.map(|r| OpenAIReasoning::from_config(&config.model, r)),
             max_output_tokens: max_tokens.unwrap_or(config.max_tokens),
             tools: wrapped_tools.as_deref(),
             tool_choice: (tools.is_some() && !allow_tool_calls).then_some("none"),
@@ -633,18 +672,39 @@ mod tests {
 
     #[test]
     fn test_openai_reasoning_effort() {
-        for (effort, max_tokens, expected) in [
-            (Some("none"), Some(4096), "none"),
-            (None, Some(4096), "low"),
-            (None, Some(32_001), "xhigh"),
-            (None, None, "high"),
+        for (model, effort, max_tokens, expected) in [
+            ("gpt-5.1", Some("none"), Some(4096), "none"),
+            ("gpt-5.1", None, Some(4096), "low"),
+            ("gpt-5.1", None, Some(32_000), "high"),
+            (
+                "ft:gpt-5.1-2025-11-13:org:custom:1",
+                None,
+                Some(32_001),
+                "high",
+            ),
+            ("gpt-5.1-codex-max", None, Some(32_000), "high"),
+            ("gpt-5.2", None, Some(32_001), "xhigh"),
+            ("o4-mini", None, Some(32_000), "high"),
+            ("gpt-custom", None, Some(32_000), "high"),
+            ("gpt-5-pro", None, Some(4096), "high"),
+            ("gpt-5.2-pro", None, Some(4096), "medium"),
+            ("gpt-5", None, Some(0), "minimal"),
+            ("gpt-5.1", None, Some(0), "none"),
+            ("gpt-5.1", None, Some(2048), "low"),
+            ("gpt-6.2-sol", None, Some(0), "low"),
+            ("gpt-6.2-sol", None, Some(32_000), "xhigh"),
+            ("gpt-6.2-sol", None, Some(32_001), "max"),
+            ("gpt-5.1", None, None, "high"),
         ] {
             let config = ReasoningConfig {
                 effort: effort.map(str::to_owned),
                 max_tokens,
                 summary: None,
             };
-            test_eq!(OpenAIReasoning::from(&config).effort, expected);
+            test_eq!(
+                OpenAIReasoning::from_config(model, &config).effort,
+                expected
+            );
         }
     }
 
