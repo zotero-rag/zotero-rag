@@ -357,6 +357,23 @@ pub(crate) mod test_support {
     use crate::common::State;
     use crate::config::{Config, MockConfig, VoyageAIConfig};
     use crate::io::EngineEvent;
+    use crate::utils::library::{ZoteroItem, ZoteroItemMetadata};
+
+    /// Build a Zotero item with placeholder metadata.
+    pub(crate) fn make_zotero_item(library_key: &str, text: &str) -> ZoteroItem {
+        ZoteroItem {
+            metadata: ZoteroItemMetadata {
+                library_key: library_key.into(),
+                title: format!("Paper {library_key}"),
+                file_path: format!("/tmp/{library_key}.pdf").into(),
+                authors: None,
+                parent_key: None,
+                file_hash: None,
+                attachment_title: None,
+            },
+            text: text.into(),
+        }
+    }
 
     /// Run an output-only handler and collect the events it sends, in order.
     ///

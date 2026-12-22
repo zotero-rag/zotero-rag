@@ -22,7 +22,7 @@ use crate::config::Config;
 use crate::state::estimate_tokens;
 use crate::store::common::{VectorSearchStats, ZoteroStore};
 use crate::utils::arrow::{DbFields, get_schema, library_to_arrow};
-use crate::utils::library::{ZoteroItem, ZoteroItemSet};
+use crate::utils::library::{ZoteroItem, ZoteroItemMetadata, ZoteroItemSet, get_string};
 
 /// Bytes of query and paper text sent to the reranker in one search. Voyage's lite rerank models
 /// reject requests over 300K tokens, counting the query once per document. PDF text with
@@ -276,15 +276,16 @@ impl ZoteroStore for LanceZoteroStore {
     /// # Errors
     ///
     /// Returns a [`CLIError`] if the existing rows cannot be fetched.
-    async fn existing_item_metadata(
-        &self,
-    ) -> Result<Vec<crate::utils::library::ZoteroItemMetadata>, CLIError> {
+    async fn existing_item_metadata(&self) -> Result<Vec<ZoteroItemMetadata>, CLIError> {
         let db_items = self
             .backend
             .get_items(&[
                 DbFields::LibraryKey.into(),
                 DbFields::Title.into(),
                 DbFields::FilePath.into(),
+                DbFields::ParentKey.into(),
+                DbFields::FileHash.into(),
+                DbFields::AttachmentTitle.into(),
             ])
             .await?;
 
@@ -339,22 +340,19 @@ impl ZoteroStore for LanceZoteroStore {
 
         Ok(db_items
             .iter()
-            .flat_map(|batch| {
-                let library_keys = crate::utils::library::get_column_from_batch(batch, 0);
-                let titles = crate::utils::library::get_column_from_batch(batch, 1);
-                let file_paths = crate::utils::library::get_column_from_batch(batch, 2);
+            .flat_map(|batch| (0..batch.num_rows()).map(move |row| (batch, row)))
+            .filter_map(|(batch, row)| {
+                let library_key = get_string(batch, DbFields::LibraryKey, row).unwrap();
 
-                crate::izip!(library_keys, titles, file_paths)
-                    .filter(|(key, _, _)| !recheck_keys.contains(key))
-                    .map(
-                        |(key, title, path)| crate::utils::library::ZoteroItemMetadata {
-                            library_key: key,
-                            title,
-                            file_path: std::path::PathBuf::from(path),
-                            authors: None,
-                        },
-                    )
-                    .collect::<Vec<_>>()
+                (!recheck_keys.contains(&library_key)).then(|| ZoteroItemMetadata {
+                    library_key,
+                    title: get_string(batch, DbFields::Title, row).unwrap(),
+                    file_path: get_string(batch, DbFields::FilePath, row).unwrap().into(),
+                    authors: None,
+                    parent_key: get_string(batch, DbFields::ParentKey, row),
+                    file_hash: get_string(batch, DbFields::FileHash, row),
+                    attachment_title: get_string(batch, DbFields::AttachmentTitle, row),
+                })
             })
             .collect())
     }

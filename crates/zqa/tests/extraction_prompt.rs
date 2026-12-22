@@ -25,6 +25,9 @@ async fn run_extraction_test(client: zqa_rag::llm::factory::LLMClient, provider_
             title: "Baydin et al. - 2018 - Online Learning Rate Adaptation with Hypergradient Descent.pdf".into(),
             file_path: "assets/Zotero/storage/5KWS383N/.zotero-ft-cache".into(),
             authors: None,
+            parent_key: None,
+            file_hash: None,
+            attachment_title: None,
         },
     );
 
