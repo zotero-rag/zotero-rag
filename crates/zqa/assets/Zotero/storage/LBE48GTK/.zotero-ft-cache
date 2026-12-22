@@ -1,0 +1,29 @@
+Supplementary Information:
+Competitive plasticity to reduce the energetic costs of learning
+Mark C.W. van Rossum and Aaron Pache
+October 22, 2024
+University of Nottingham, Nottingham, UK
+105
+M1
+109
+1010
+1011
+M0
+Nozero-mean
+Control
+Crossentropy
+ReLu
+OnlyLTPcost
+Supplementary Figure A: Influence of various assumptions on energy saving. While the energy levels change, the amount of savings achievable remains similar. Each pair of bars shows the energy required for a network with 2500 hidden units with unconstrained plasticity (black), and when using the optimal fraction of plastic synapses with a fixed mask (red). From left to right, Control: as in main text for comparison; Cross entropy: training on cross entropy loss function; No zero-mean: without zero-meaning the data; ReLU: using linear rectifying (ReLU) units in the hidden layer; Only LTP cost: only positive weight changes cost energy, negative changes are free.
+1
+
+
+10−4 10−3 10−2 10−1
+Training error
+10−2
+10−1
+Testing error
+lr =0.01
+Nhidden = 100, plain backprop Nhidden = 100, competitive Nhidden = 300 Nhidden = 1000 Nhidden = 3000
+Supplementary Figure B: Relation between train and test error comparing plain backprop (thin curves) to competitive updating (thick dashed). Networks were trained for 30 epochs. In competitive updating only the 10×784 synapses with the largest update magnitude in the input-to-hidden layer were updated. In competitive updating, the testing error for a given training error is slightly higher. (learning rate 0.01)
+2

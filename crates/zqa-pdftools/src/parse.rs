@@ -235,9 +235,11 @@ fn get_script_marker_edits(y_history: &[(usize, f32)], parsed: &mut String) -> V
                 0
             };
 
+            // The character before the script's end may be multi-byte.
+            let closing_idx = parsed.floor_char_boundary(y_history[j + 1].0.saturating_sub(1));
             additions.push(Edit {
-                start: y_history[j + 1].0.saturating_sub(1),
-                end: y_history[j + 1].0.saturating_sub(1) + 1,
+                start: closing_idx,
+                end: closing_idx + 1,
                 r#type: EditType::Insert("}".into()),
             });
 
