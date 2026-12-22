@@ -963,8 +963,9 @@ mod tests {
 
         test_ok!(library_items);
         let items = library_items.unwrap();
-        // The toy library has 8 PDF items, 4 of which have trashed parents in `deletedItems`.
-        test_eq!(items.len(), 4);
+        // The toy library has 11 PDFs with a parent item, 4 of which have trashed parents in
+        // `deletedItems`. Two of the remaining papers have two PDFs each, and each PDF is an item.
+        test_eq!(items.len(), 7);
         for trashed_key in ["7R5XZ5PX", "8X6T78H3", "CHGD46GY", "NMMHW8DU"] {
             assert!(
                 !items.iter().any(|item| item.library_key == trashed_key),
@@ -986,7 +987,7 @@ mod tests {
         drop(conn);
 
         let after_trashing = parse_library_metadata(Some(tmp.path()), None, None).unwrap();
-        test_eq!(after_trashing.len(), 3);
+        test_eq!(after_trashing.len(), 6);
         assert!(
             !after_trashing
                 .iter()
@@ -1118,17 +1119,19 @@ mod tests {
     async fn test_parse_library() {
         // Check the titles/authors are in the expected order and pairs.
         // The parsing might change; we only care about keywords
-        const EXPECTED_TITLES: [&str; 4] = [
+        const EXPECTED_TITLES: [&str; 5] = [
             "Learning Rate Curriculum",
             "Online Learning Rate Adaptation",
             "Learning by Doing Something Else",
             "ART 2A",
+            "Competitive plasticity",
         ];
         let expected_authors = [
             vec!["Croitoru", "Ristea", "Ionescu", "Sebe"],
             vec!["Baydin", "Cornish", "Rubio", "Schmidt", "Wood"],
             vec!["Schilling", "Vidal", "Ployhart", "Marangoni"],
             vec!["Carpenter", "Grossberg", "Rosen"],
+            vec!["Rossum", "Pache"],
         ];
 
         dotenv().ok();
@@ -1179,16 +1182,16 @@ mod tests {
 
         let mut items = items.unwrap();
         assert!(!items.is_empty());
-        test_eq!(items.len(), 4);
+        test_eq!(items.len(), 7);
 
         let Ok(EngineEvent::ProgressStart {
-            id, total: Some(4), ..
+            id, total: Some(7), ..
         }) = event_rx.try_recv()
         else {
-            panic!("parsing should start a progress bar for 4 items");
+            panic!("parsing should start a progress bar for 7 items");
         };
 
-        for expected in 1..=4 {
+        for expected in 1..=7 {
             let Ok(EngineEvent::ProgressUpdate {
                 id: update_id,
                 completed,
@@ -1237,7 +1240,7 @@ mod tests {
             }
         }
 
-        test_eq!(found_bits, 0b1111);
+        test_eq!(found_bits, 0b11111);
 
         // Without the `storage` directory every PDF is missing, so each item fails extraction.
         // Restore trashed items in the copy so 7 items fail and exercise the 5-sample cap.

@@ -496,7 +496,7 @@ mod tests {
         assert!(events.iter().any(|event| matches!(
             event,
             EngineEvent::StatusUpdate { message }
-                if message.contains("Indexed 1 of 4 new items. Run '/process 1' to continue.")
+                if message.contains("Indexed 1 of 7 new items. Run '/process 1' to continue.")
         )));
 
         let (result, events) =
@@ -514,7 +514,7 @@ mod tests {
         assert!(events.iter().any(|event| matches!(
             event,
             EngineEvent::Text { message }
-                if message.contains("LanceDB metadata:") && message.contains("Number of rows: 4")
+                if message.contains("LanceDB metadata:") && message.contains("Number of rows: 7")
         )));
 
         let embedding_config = ctx.store.get_embedding_config();
@@ -537,7 +537,7 @@ mod tests {
             EngineEvent::StatusUpdate { message }
                 if message.contains("Removed 1 item that is no longer in your Zotero library.")
         )));
-        assert_eq!(ctx.store.library_keys().await.unwrap().len(), 4);
+        assert_eq!(ctx.store.library_keys().await.unwrap().len(), 7);
 
         let stale_rows = library_to_arrow_with_embeddings(
             &["STALEKEY1", "STALEKEY2"],
@@ -561,7 +561,7 @@ mod tests {
             EngineEvent::StatusUpdate { message }
                 if message.contains("Removed 2 items that are no longer in your Zotero library.")
         )));
-        assert_eq!(ctx.store.library_keys().await.unwrap().len(), 4);
+        assert_eq!(ctx.store.library_keys().await.unwrap().len(), 7);
     }
 
     #[tokio::test]
