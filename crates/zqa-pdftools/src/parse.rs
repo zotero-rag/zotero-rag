@@ -235,8 +235,9 @@ fn get_script_marker_edits(y_history: &[(usize, f32)], parsed: &mut String) -> V
                 0
             };
 
-            // The character before the script's end may be multi-byte.
-            let closing_idx = parsed.floor_char_boundary(y_history[j + 1].0.saturating_sub(1));
+            // Keep the space that separates the script from the next word outside the braces.
+            let script_end = y_history[j + 1].0;
+            let closing_idx = script_end - usize::from(parsed[..script_end].ends_with(' '));
             additions.push(Edit {
                 start: closing_idx,
                 end: closing_idx + 1,
@@ -1599,6 +1600,25 @@ mod tests {
         dbg!(&content);
         for op in [r"\int", r"\sum", r"\infty"] {
             assert!(content.contains(op));
+        }
+    }
+
+    #[test]
+    fn test_script_markers_enclose_whole_script() {
+        // Each script starts at byte 1. It may end in a multi-byte character, and a space may or may
+        // not separate it from the text that follows.
+        for (text, script_end, expected) in [
+            ("a\u{b2}\u{e9} b", 5, "a^{\u{b2}\u{e9}} b"),
+            ("a\u{b2}\u{e9} b", 6, "a^{\u{b2}\u{e9}} b"),
+            ("a\u{e9}b", 3, "a^{\u{e9}}b"),
+            ("a2b", 2, "a^{2}b"),
+        ] {
+            let mut parsed = text.to_string();
+            let edits =
+                get_script_marker_edits(&[(0, 0.0), (1, 1.0), (script_end, 0.0)], &mut parsed);
+            apply_edits(&edits, &mut parsed, &mut []);
+
+            test_eq!(parsed, expected);
         }
     }
 
