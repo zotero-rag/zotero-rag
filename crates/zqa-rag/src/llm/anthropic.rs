@@ -163,7 +163,7 @@ fn supports_adaptive_thinking(model: &str) -> bool {
 
 /// Whether the given Claude model turns thinking off with `thinking.type: "between_tools"`.
 /// Claude Sonnet 5.5 rejects `"disabled"` and accepts `"between_tools"`, which no other model
-/// accepts; later Sonnet models are assumed to keep this behavior.
+/// accepts.
 ///
 /// # Arguments
 ///
@@ -173,12 +173,12 @@ fn supports_adaptive_thinking(model: &str) -> bool {
 ///
 /// `true` if requests with reasoning off must send `"between_tools"` to this model.
 fn disables_thinking_with_between_tools(model: &str) -> bool {
-    matches!(parse_model_name(model), Some(("sonnet", version)) if version >= (5, 5))
+    parse_model_name(model) == Some(("sonnet", (5, 5)))
 }
 
 /// Whether thinking is always on for the given Claude model, so that it rejects both
-/// `thinking.type: "disabled"` and `"between_tools"`. This holds for Claude Opus 5.5 and later
-/// Opus models and for every Fable and Mythos model.
+/// `thinking.type: "disabled"` and `"between_tools"`. This holds for Claude Opus 5.5 and Sonnet
+/// 5.6, for later models in those families, and for every Fable and Mythos model.
 ///
 /// # Arguments
 ///
@@ -192,7 +192,11 @@ fn thinking_always_on(model: &str) -> bool {
         .to_lowercase()
         .split('-')
         .any(|t| matches!(t, "fable" | "mythos"))
-        || matches!(parse_model_name(model), Some(("opus", version)) if version >= (5, 5))
+        || match parse_model_name(model) {
+            Some(("opus", version)) => version >= (5, 5),
+            Some(("sonnet", version)) => version >= (5, 6),
+            _ => false,
+        }
 }
 
 /// Build the thinking and output configuration for a request. Adaptive-thinking models use
@@ -823,6 +827,7 @@ mod tests {
         // Models that cannot turn thinking off run adaptive thinking at low effort instead.
         for model in [
             "claude-opus-5-5",
+            "claude-sonnet-5-6",
             "claude-fable-5-1",
             "claude-mythos-preview",
         ] {
