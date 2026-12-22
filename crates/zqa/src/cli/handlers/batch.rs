@@ -88,7 +88,7 @@ use crate::io::EngineEvent;
 use crate::state::get_state_dir;
 use crate::store::common::ZoteroStore;
 use crate::utils::arrow::library_to_arrow_with_embeddings;
-use crate::utils::library::{ZoteroItem, parse_library};
+use crate::utils::library::{ZoteroItem, ZoteroItemMetadata, parse_library};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct BatchItem {
@@ -97,6 +97,9 @@ struct BatchItem {
     title: String,
     text: String,
     hash: u64,
+    parent_key: Option<String>,
+    file_hash: Option<String>,
+    attachment_title: Option<String>,
 }
 
 impl From<ZoteroItem> for BatchItem {
@@ -107,6 +110,26 @@ impl From<ZoteroItem> for BatchItem {
             title: value.metadata.title,
             hash: xxh3::xxh3_64(value.text.as_bytes()),
             text: value.text,
+            parent_key: value.metadata.parent_key,
+            file_hash: value.metadata.file_hash,
+            attachment_title: value.metadata.attachment_title,
+        }
+    }
+}
+
+impl From<&BatchItem> for ZoteroItem {
+    fn from(value: &BatchItem) -> Self {
+        Self {
+            metadata: ZoteroItemMetadata {
+                library_key: value.library_key.clone(),
+                title: value.title.clone(),
+                file_path: value.file_path.clone(),
+                authors: None,
+                parent_key: value.parent_key.clone(),
+                file_hash: value.file_hash.clone(),
+                attachment_title: value.attachment_title.clone(),
+            },
+            text: value.text.clone(),
         }
     }
 }
@@ -434,22 +457,10 @@ async fn handle_successful_batch_results(
     .await?;
 
     // Build batch to insert into the LanceDB store
-    let library_keys: Vec<&str> = to_insert
-        .iter()
-        .map(|(i, _)| i.library_key.as_str())
-        .collect();
-    let titles: Vec<&str> = to_insert.iter().map(|(i, _)| i.title.as_str()).collect();
-    let file_paths: Vec<&str> = to_insert
-        .iter()
-        .map(|(i, _)| {
-            i.file_path.to_str().ok_or(CLIError::CommandError(format!(
-                "Invalid file path for item: {}",
-                i.title.clone()
-            )))
-        })
-        .collect::<Result<_, _>>()?;
-    let pdf_texts: Vec<&str> = to_insert.iter().map(|(i, _)| i.text.as_str()).collect();
-    let embeddings: Vec<Vec<f32>> = to_insert.into_iter().map(|(_, e)| e).collect();
+    let (items, embeddings): (Vec<ZoteroItem>, Vec<Vec<f32>>) = to_insert
+        .into_iter()
+        .map(|(item, embedding)| (item.into(), embedding))
+        .unzip();
 
     let embedding_config = ctx
         .config
@@ -458,10 +469,7 @@ async fn handle_successful_batch_results(
 
     ctx.store
         .upsert_batches(vec![library_to_arrow_with_embeddings(
-            &library_keys,
-            &titles,
-            &file_paths,
-            &pdf_texts,
+            &items,
             embeddings,
             &embedding_config,
         )?])
@@ -1151,7 +1159,9 @@ mod tests {
         handle_batch_cancel_cmd, handle_batch_check_status_cmd, handle_batch_create_cmd,
         prompt_and_fetch_batch_results, update_hash_cache, write_batch_metadata,
     };
-    use crate::common::test_support::{capture_events, create_test_context, respond_to_events};
+    use crate::common::test_support::{
+        capture_events, create_test_context, make_zotero_item, respond_to_events,
+    };
     use crate::io::EngineEvent;
     use crate::utils::library::{ZoteroItem, ZoteroItemMetadata};
 
@@ -1395,6 +1405,9 @@ mod tests {
                 title: "Title A".into(),
                 text: "text a".into(),
                 hash: 1,
+                parent_key: None,
+                file_hash: None,
+                attachment_title: None,
             },
             BatchItem {
                 file_path: std::path::PathBuf::from("/tmp/b.pdf"),
@@ -1402,6 +1415,9 @@ mod tests {
                 title: "Title B".into(),
                 text: "text b".into(),
                 hash: 2,
+                parent_key: None,
+                file_hash: None,
+                attachment_title: None,
             },
         ];
 
@@ -1511,6 +1527,9 @@ mod tests {
                 title: "Some Title".into(),
                 file_path: std::path::PathBuf::from("/tmp/x.pdf"),
                 authors: Some(vec!["Author A".into()]),
+                parent_key: Some("PARENT-1".into()),
+                file_hash: Some("hash-1".into()),
+                attachment_title: Some("Full Text PDF".into()),
             },
             text: "body text".into(),
         };
@@ -1520,31 +1539,22 @@ mod tests {
         test_eq!(bi.title, "Some Title");
         test_eq!(bi.file_path, std::path::PathBuf::from("/tmp/x.pdf"));
         test_eq!(bi.text, "body text");
-    }
-
-    fn make_zotero_item(text: &str) -> ZoteroItem {
-        ZoteroItem {
-            metadata: ZoteroItemMetadata {
-                library_key: "K".into(),
-                title: "T".into(),
-                file_path: std::path::PathBuf::from("/tmp/p.pdf"),
-                authors: None,
-            },
-            text: text.into(),
-        }
+        test_eq!(bi.parent_key.as_deref(), Some("PARENT-1"));
+        test_eq!(bi.file_hash.as_deref(), Some("hash-1"));
+        test_eq!(bi.attachment_title.as_deref(), Some("Full Text PDF"));
     }
 
     #[test]
     fn from_zotero_item_hash_is_deterministic() {
-        let a: BatchItem = make_zotero_item("identical text").into();
-        let b: BatchItem = make_zotero_item("identical text").into();
+        let a: BatchItem = make_zotero_item("K", "identical text").into();
+        let b: BatchItem = make_zotero_item("K", "identical text").into();
         test_eq!(a.hash, b.hash);
     }
 
     #[test]
     fn from_zotero_item_hash_distinguishes_text() {
-        let a: BatchItem = make_zotero_item("one").into();
-        let b: BatchItem = make_zotero_item("two").into();
+        let a: BatchItem = make_zotero_item("K", "one").into();
+        let b: BatchItem = make_zotero_item("K", "two").into();
         assert_ne!(a.hash, b.hash);
     }
 
@@ -1556,6 +1566,9 @@ mod tests {
                 title: format!("T{i}"),
                 text: format!("text {i}"),
                 hash: i as u64,
+                parent_key: None,
+                file_hash: None,
+                attachment_title: None,
             })
             .collect();
         BatchEmbeddingMetadata {

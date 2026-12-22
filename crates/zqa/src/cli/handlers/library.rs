@@ -442,7 +442,7 @@ mod tests {
     use zqa_macros_proc::retry;
 
     use super::{handle_checkhealth_cmd, handle_stats_cmd};
-    use crate::common::test_support::{TestPaths, capture_events};
+    use crate::common::test_support::{TestPaths, capture_events, make_zotero_item};
     use crate::io::EngineEvent;
     use crate::store::common::ZoteroStore;
     use crate::utils::arrow::library_to_arrow_with_embeddings;
@@ -519,10 +519,7 @@ mod tests {
 
         let embedding_config = ctx.store.get_embedding_config();
         let stale_row = library_to_arrow_with_embeddings(
-            &["STALEKEY"],
-            &["Deleted paper"],
-            &["/nonexistent.pdf"],
-            &["text"],
+            &[make_zotero_item("STALEKEY", "text")],
             vec![vec![0.1; embedding_config.dims()]],
             &embedding_config,
         )
@@ -540,10 +537,10 @@ mod tests {
         assert_eq!(ctx.store.library_keys().await.unwrap().len(), 7);
 
         let stale_rows = library_to_arrow_with_embeddings(
-            &["STALEKEY1", "STALEKEY2"],
-            &["Deleted paper 1", "Deleted paper 2"],
-            &["/nonexistent1.pdf", "/nonexistent2.pdf"],
-            &["text 1", "text 2"],
+            &[
+                make_zotero_item("STALEKEY1", "text 1"),
+                make_zotero_item("STALEKEY2", "text 2"),
+            ],
             vec![
                 vec![0.1; embedding_config.dims()],
                 vec![0.2; embedding_config.dims()],

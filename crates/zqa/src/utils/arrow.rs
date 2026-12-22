@@ -1,8 +1,9 @@
+use std::fmt;
 use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::Float32Type;
-use arrow_array::{Array, FixedSizeListArray, Float32Array, RecordBatch, StringArray};
+use arrow_array::{Array, FixedSizeListArray, Float32Array, Int64Array, RecordBatch, StringArray};
 use arrow_schema;
 use thiserror::Error;
 use tokio::sync::mpsc;
@@ -17,12 +18,17 @@ use crate::utils::library::ZoteroItem;
 
 /// An enum containing the fields stored by our application in `LanceDB`, in order. Implementations
 /// `as_ref()` and `into()` are provided to convert this to `&str` and `String` respectively.
+#[derive(Debug, Copy, Clone)]
 pub(crate) enum DbFields {
     LibraryKey,
     Title,
-    PdfText,
     FilePath,
+    PdfText,
     Embeddings,
+    ParentKey,
+    FileHash,
+    AttachmentTitle,
+    Generation,
 }
 
 impl AsRef<str> for DbFields {
@@ -30,10 +36,20 @@ impl AsRef<str> for DbFields {
         match self {
             Self::LibraryKey => "library_key",
             Self::Title => "title",
-            Self::FilePath => "file_path",
             Self::PdfText => "pdf_text",
+            Self::FilePath => "file_path",
             Self::Embeddings => "embeddings",
+            Self::ParentKey => "parent_key",
+            Self::FileHash => "file_hash",
+            Self::AttachmentTitle => "attachment_title",
+            Self::Generation => "generation",
         }
+    }
+}
+
+impl fmt::Display for DbFields {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_ref())
     }
 }
 
@@ -125,6 +141,14 @@ pub fn get_schema(embedding_config: &EmbeddingProviderConfig) -> arrow_schema::S
             ),
             false,
         ),
+        arrow_schema::Field::new(DbFields::ParentKey, arrow_schema::DataType::Utf8, true),
+        arrow_schema::Field::new(DbFields::FileHash, arrow_schema::DataType::Utf8, true),
+        arrow_schema::Field::new(
+            DbFields::AttachmentTitle,
+            arrow_schema::DataType::Utf8,
+            true,
+        ),
+        arrow_schema::Field::new(DbFields::Generation, arrow_schema::DataType::Int64, true),
     ])
 }
 
@@ -255,6 +279,18 @@ fn embedded_items_to_arrow(
         .iter()
         .map(|item| Some(item.text.as_str()))
         .collect();
+    let parent_keys: StringArray = embedded
+        .iter()
+        .map(|item| item.metadata.parent_key.as_deref())
+        .collect();
+    let file_hashes: StringArray = embedded
+        .iter()
+        .map(|item| item.metadata.file_hash.as_deref())
+        .collect();
+    let attachment_titles: StringArray = embedded
+        .iter()
+        .map(|item| item.metadata.attachment_title.as_deref())
+        .collect();
     let embeddings = FixedSizeListArray::new(
         Arc::new(arrow_schema::Field::new(
             "item",
@@ -277,6 +313,11 @@ fn embedded_items_to_arrow(
                 Arc::new(StringArray::from(file_paths)),
                 Arc::new(pdf_texts),
                 Arc::new(embeddings),
+                Arc::new(parent_keys),
+                Arc::new(file_hashes),
+                Arc::new(attachment_titles),
+                // TODO: Set the `generation` correctly
+                Arc::new(Int64Array::new_null(embedded.len())),
             ],
         )?,
         failed_idx,
@@ -331,21 +372,16 @@ pub async fn full_library_to_arrow(
     library_to_arrow(&lib_items, &store.get_embedding_config()).map(|(batch, _)| batch)
 }
 
-/// Given metadata about Zotero items, *including embeddings*, inserts them into the LanceDB store.
+/// Convert Zotero items to a `RecordBatch` using embeddings that were already computed.
 ///
-/// This function does not check that the metadata provided correspond to items in Zotero; nor does
-/// it query Zotero at all. This function is a "manual" alternative to [`library_to_arrow`] when you
-/// already have embeddings. This function also assumes that the array slices passed all have the
-/// same length, and that for any $i$, the $i$th element of each array corresponds to the same item.
+/// This is an alternative to [`library_to_arrow`] for when you already have the embeddings, such as
+/// from a batch job. It does not check that the items exist in Zotero.
 ///
 /// # Arguments
 ///
-/// * `library_keys` - The library keys of the items
-/// * `titles` - The titles of the items
-/// * `file_paths` - The UTF-8 file paths to the items
-/// * `pdf_texts` - The full texts for each item
-/// * `embeddings` - The embeddings for each element
-/// * `embedding_config` - The embedding config
+/// * `items` - The items to convert to a `RecordBatch`
+/// * `embeddings` - The embedding for each item, in the same order as `items`
+/// * `embedding_config` - The embedding config, which determines the schema.
 ///
 /// # Returns
 ///
@@ -353,27 +389,15 @@ pub async fn full_library_to_arrow(
 ///
 /// # Errors
 ///
-/// * `ArrowError::Other` - if the lengths of the arrays do not match, or any of the embedding
-///   vectors do not have the dimensions configured in `embedding_config`.
-/// * `ArrowError::ArrowSchemaError` - if the schema does not match the items.
+/// * `ArrowError::PathEncodingError` if a Zotero item's path is not valid Unicode.
+/// * `ArrowError::Other` if the number of embeddings does not match the items, or any embedding does
+///   not have the dimensions configured in `embedding_config`.
+/// * `ArrowError::ArrowSchemaError` if creating the final `RecordBatch` fails.
 pub fn library_to_arrow_with_embeddings(
-    library_keys: &[&str],
-    titles: &[&str],
-    file_paths: &[&str],
-    pdf_texts: &[&str],
+    items: &[ZoteroItem],
     embeddings: Vec<Vec<f32>>,
     embedding_config: &EmbeddingProviderConfig,
 ) -> Result<RecordBatch, ArrowError> {
-    if library_keys.len() != titles.len()
-        || library_keys.len() != file_paths.len()
-        || library_keys.len() != pdf_texts.len()
-        || library_keys.len() != embeddings.len()
-    {
-        return Err(ArrowError::Other(
-            "Passed slices do not have equal lengths.".into(),
-        ));
-    }
-
     let expected_dim = embedding_config.dims();
     if embeddings.iter().any(|e| e.len() != expected_dim) {
         return Err(ArrowError::Other(format!(
@@ -381,14 +405,7 @@ pub fn library_to_arrow_with_embeddings(
         )));
     }
 
-    let schema = Arc::new(get_schema(embedding_config));
-    let library_keys = StringArray::from(Vec::from(library_keys));
-    let titles = StringArray::from(Vec::from(titles));
-    let pdf_texts = StringArray::from(Vec::from(pdf_texts));
-    let file_paths = StringArray::from(Vec::from(file_paths));
-
-    let flattened_embeddings = embeddings.into_iter().flatten().collect::<Vec<_>>();
-    let embeddings_array = Float32Array::from(flattened_embeddings);
+    let embedding_values: Float32Array = embeddings.into_iter().flatten().collect();
     let field = Arc::new(arrow_schema::Field::new(
         "item",
         arrow_schema::DataType::Float32,
@@ -396,19 +413,10 @@ pub fn library_to_arrow_with_embeddings(
     ));
 
     #[allow(clippy::cast_possible_truncation)]
-    let embeddings_array =
-        FixedSizeListArray::new(field, expected_dim as i32, Arc::new(embeddings_array), None);
+    let embeddings =
+        FixedSizeListArray::new(field, expected_dim as i32, Arc::new(embedding_values), None);
 
-    Ok(RecordBatch::try_new(
-        schema,
-        vec![
-            Arc::new(library_keys),
-            Arc::new(titles),
-            Arc::new(file_paths),
-            Arc::new(pdf_texts),
-            Arc::new(embeddings_array),
-        ],
-    )?)
+    embedded_items_to_arrow(items, &embeddings, embedding_config).map(|(batch, _)| batch)
 }
 
 #[cfg(test)]
@@ -422,6 +430,7 @@ mod tests {
 
     use super::*;
     use crate::common::setup_logger;
+    use crate::common::test_support::make_zotero_item;
     use crate::config::{Config, VoyageAIConfig};
     use crate::store::common::ZoteroStore;
     use crate::utils::library::ZoteroItemSet;
@@ -474,7 +483,7 @@ mod tests {
             .expect("No batches in iterator")
             .expect("Error in batch");
 
-        test_eq!(batch.num_columns(), 5);
+        test_eq!(batch.num_columns(), 9);
         assert!(
             (1..=5).contains(&batch.num_rows()),
             "Expected between one and five rows in record batch"
@@ -536,10 +545,10 @@ mod tests {
             }
 
             let batch = library_to_arrow_with_embeddings(
-                &["configured"],
-                &["Configured embeddings"],
-                &["paper.pdf"],
-                &["Text with precomputed embeddings"],
+                &[make_zotero_item(
+                    "configured",
+                    "Text with precomputed embeddings",
+                )],
                 vec![vec![0.5; embedding_config.dims()]],
                 &embedding_config,
             )
@@ -573,10 +582,12 @@ mod tests {
         // A legacy row with text but a zero vector (older versions stored failed embeddings this
         // way), an empty-text row, and a blank-text row with a nonzero vector are all left out.
         let batch = library_to_arrow_with_embeddings(
-            &["ok", "legacy", "empty", "blank"],
-            &["Embedded", "Legacy", "Empty", "Blank"],
-            &["ok.pdf", "legacy.pdf", "empty.pdf", "blank.pdf"],
-            &["Some text", "Text whose embedding failed", "", " \n "],
+            &[
+                make_zotero_item("ok", "Some text"),
+                make_zotero_item("legacy", "Text whose embedding failed"),
+                make_zotero_item("empty", ""),
+                make_zotero_item("blank", " \n "),
+            ],
             vec![
                 vec![0.5; dims],
                 vec![0.0; dims],
@@ -600,10 +611,7 @@ mod tests {
 
         // Parsing the legacy item again replaces its stored row.
         let batch = library_to_arrow_with_embeddings(
-            &["legacy"],
-            &["Legacy"],
-            &["legacy.pdf"],
-            &["Text whose embedding failed"],
+            &[make_zotero_item("legacy", "Text whose embedding failed")],
             vec![vec![0.5; dims]],
             &embedding_config,
         )
@@ -626,6 +634,9 @@ mod tests {
                 title: format!("Paper {key}"),
                 file_path: "paper.pdf".into(),
                 authors: None,
+                parent_key: Some(format!("parent-{key}")),
+                file_hash: None,
+                attachment_title: Some(format!("PDF {key}")),
             },
             text: "Some text".into(),
         };
@@ -651,6 +662,19 @@ mod tests {
         let keys = batch.column(0).as_string::<i32>();
         test_eq!(keys.iter().flatten().collect::<Vec<_>>(), vec!["a", "c"]);
         test_eq!(batch.column(4).null_count(), 0);
+
+        let parent_keys = batch.column(5).as_string::<i32>();
+        test_eq!(
+            parent_keys.iter().collect::<Vec<_>>(),
+            vec![Some("parent-a"), Some("parent-c")]
+        );
+        test_eq!(batch.column(6).null_count(), 2);
+
+        let attachment_titles = batch.column(7).as_string::<i32>();
+        test_eq!(
+            attachment_titles.iter().collect::<Vec<_>>(),
+            vec![Some("PDF a"), Some("PDF c")]
+        );
         test_eq!(failed_idx, vec![1]);
 
         // Mismatched lengths are rejected rather than misaligning items and embeddings.

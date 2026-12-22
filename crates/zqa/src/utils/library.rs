@@ -10,8 +10,8 @@ use std::sync::atomic::AtomicUsize;
 use std::time::{Duration, Instant, SystemTime};
 use std::{env, thread};
 
-use arrow_array::RecordBatch;
 use arrow_array::cast::AsArray;
+use arrow_array::{Array, ArrayAccessor, RecordBatch, StringArray};
 use directories::UserDirs;
 use rusqlite::{Connection, ErrorCode, OpenFlags};
 use serde::Serialize;
@@ -20,7 +20,6 @@ use tokio::sync::mpsc;
 use zqa_pdftools::parse::extract_text;
 
 use crate::io::EngineEvent;
-use crate::izip;
 use crate::store::common::ZoteroStore;
 use crate::utils::arrow::DbFields;
 
@@ -226,6 +225,9 @@ pub struct ZoteroItemMetadata {
     pub title: String,
     pub file_path: PathBuf,
     pub authors: Option<Vec<String>>,
+    pub parent_key: Option<String>,
+    pub file_hash: Option<String>,
+    pub attachment_title: Option<String>,
 }
 
 impl PartialEq for ZoteroItemMetadata {
@@ -269,36 +271,70 @@ impl From<Vec<ZoteroItem>> for ZoteroItemSet {
     }
 }
 
+/// Get a value from a [`RecordBatch`] given a `field` and a `row` index.
+///
+/// For convenience, [`get_string`] function handles the Arrow type conversion.
+///
+/// # Arguments
+///
+/// * `batch` - A [`RecordBatch`] reference
+/// * `field` - The field to fetch. This can be nullable in the schema.
+/// * `row` - The 0-indexed row to fetch.
+///
+/// # Returns
+///
+/// An Arrow-native type. `None` if the field is null or a column by the field name does not exist,
+/// such as in the case when opening a prior version of the DB.
+///
+/// # Panics
+///
+/// * If the value could not be cast to the specified type.
+///
+/// # Example
+///
+/// ```ignore
+/// let title = get_value::<StringArray>(&batch, DbFields::Title, row).unwrap().into();
+/// ```
+pub(crate) fn get_value<'a, T>(
+    batch: &'a RecordBatch,
+    field: DbFields,
+    row: usize,
+) -> Option<<&'a T as ArrayAccessor>::Item>
+where
+    T: Array + 'static,
+    &'a T: ArrayAccessor,
+{
+    let column = batch
+        .column_by_name(field.as_ref())?
+        .as_any()
+        .downcast_ref::<T>()
+        .unwrap_or_else(|| panic!("field {field} does not match the expected type in schema"));
+
+    column.is_valid(row).then(|| column.value(row))
+}
+
+/// Convenience wrapper over [`get_value`] for string values.
+pub(crate) fn get_string(batch: &RecordBatch, field: DbFields, row: usize) -> Option<String> {
+    get_value::<StringArray>(batch, field, row).map(Into::into)
+}
+
 impl From<Vec<RecordBatch>> for ZoteroItemSet {
     fn from(batches: Vec<RecordBatch>) -> Self {
         batches
             .iter()
             .flat_map(|batch| {
-                let schema = batch.schema();
-                let key_idx = schema.index_of(DbFields::LibraryKey.as_ref()).unwrap();
-                let title_idx = schema.index_of(DbFields::Title.as_ref()).unwrap();
-                let file_path_idx = schema.index_of(DbFields::FilePath.as_ref()).unwrap();
-                let text_idx = schema.index_of(DbFields::PdfText.as_ref()).unwrap();
-
-                let lib_keys = get_column_from_batch(batch, key_idx);
-                let titles = get_column_from_batch(batch, title_idx);
-                let file_paths = get_column_from_batch(batch, file_path_idx);
-                let texts = get_column_from_batch(batch, text_idx);
-
-                let zipped = izip!(lib_keys, titles, file_paths, texts);
-                let items_batch: Vec<ZoteroItem> = zipped
-                    .map(|(lib_key, title, file_path, text)| ZoteroItem {
-                        metadata: ZoteroItemMetadata {
-                            library_key: lib_key,
-                            title,
-                            file_path: PathBuf::from(file_path),
-                            authors: None,
-                        },
-                        text,
-                    })
-                    .collect();
-
-                items_batch
+                (0..batch.num_rows()).map(move |row| ZoteroItem {
+                    metadata: ZoteroItemMetadata {
+                        library_key: get_string(batch, DbFields::LibraryKey, row).unwrap(),
+                        title: get_string(batch, DbFields::Title, row).unwrap(),
+                        file_path: get_string(batch, DbFields::FilePath, row).unwrap().into(),
+                        authors: None,
+                        parent_key: get_string(batch, DbFields::ParentKey, row),
+                        attachment_title: get_string(batch, DbFields::AttachmentTitle, row),
+                        file_hash: get_string(batch, DbFields::FileHash, row),
+                    },
+                    text: get_string(batch, DbFields::PdfText, row).unwrap(),
+                })
             })
             .collect::<Vec<_>>()
             .into()
@@ -493,7 +529,10 @@ pub fn parse_library_metadata(
         let mut query = "SELECT DISTINCT
                 idv.value AS title,
                 ia.path AS filePath,
-                i2.key AS libraryKey
+                i2.key AS libraryKey,
+                i.key AS parentKey,
+                ia.storageHash AS fileHash,
+                adv.value AS attachmentTitle
             FROM items i
             JOIN itemData id ON i.itemID = id.itemID
             JOIN fields f ON id.fieldID = f.fieldID
@@ -501,6 +540,10 @@ pub fn parse_library_metadata(
             JOIN itemTypes it ON i.itemTypeID = it.itemTypeID
             LEFT JOIN itemAttachments ia ON i.itemID = ia.parentItemID
             JOIN items i2 ON ia.itemID = i2.itemID
+            LEFT JOIN itemData ad
+              ON ad.itemID = i2.itemID
+             AND ad.fieldID = (SELECT fieldID FROM fields WHERE fieldName = 'title')
+            LEFT JOIN itemDataValues adv ON ad.valueID = adv.valueID
             WHERE f.fieldName = 'title'
             AND ia.contentType = 'application/pdf'
             AND it.typeName IN ('conferencePaper', 'journalArticle', 'preprint')
@@ -530,6 +573,9 @@ pub fn parse_library_metadata(
                     title: row.get(0)?,
                     file_path: path.join("storage").join(lib_key).join(filename),
                     authors: None,
+                    parent_key: row.get(3)?,
+                    file_hash: row.get(4)?,
+                    attachment_title: row.get(5)?,
                 })
             })?;
 
