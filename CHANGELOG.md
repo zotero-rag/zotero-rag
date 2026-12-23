@@ -66,6 +66,40 @@ The big one this time is a GUI: `zqa-gui` is a native front-end that shares its 
 * `CompletionApiResponse::usage` is now a `Vec<ModelUsage>` (use `total_usage` for totals), `ModelPricing` has pricing tiers, and `estimated_cost` is in microdollars instead of cents.
 * `compute_source_embeddings` and `compute_query_embeddings` can return null entries for texts that failed to embed.
 
+# v0.1.0
+
+The first stable release, six months after the betas. Most of the work went into the PDF parser, a tool-based agent for answering questions, more providers, and batch embedding.
+
+## Upgrading
+
+* The LanceDB database now lives in zqa's state directory instead of the directory you run zqa from. Set `LANCEDB_URI` if you want to keep using an existing database somewhere else.
+* The database now has a metadata table with the embedding provider, model and table version, so zqa can warn you when the two get out of sync.
+
+## Added
+
+* Questions are now answered by an agent with tools: a retrieval tool over your library, a summarization tool, and title generation for conversations.
+* `@` mentions for local PDFs, with fuzzy file name suggestions. The file is parsed and searched for the question, but not added to Zotero or your library's index. `/docs` lists and clears these files.
+* Ollama for generation and embedding (any local server that speaks the Anthropic Messages API works), and ZeroEntropy for embedding and reranking.
+* Batch embedding with `/batch` (create, check, fetch and cancel), for Voyage AI. zqa checks for pending batches at startup.
+* `/resume` to continue an earlier conversation, plus command suggestions as you type.
+* `/config` to show the configuration in use, and `/dedup` to remove duplicate items.
+* Cost estimates for each query, including embedding and reranking.
+* Reasoning settings for each provider, and a small model setting used for cheaper sub-tasks.
+* zqa checks that your API keys are set at startup, and masks them when you type them in.
+
+## Changed
+
+* PDFs are now split into chunks by section instead of being embedded whole.
+* The PDF parser was rewritten around a tokenizer. Table and image skipping, `TJ` blocks and font handling all moved to it, and it handles more CID-keyed font layouts.
+* The CLI was restructured around commands, and failing worker threads no longer bring down `/process`.
+
+# v0.1.0-beta.2
+
+Released two days after the first beta, to publish to crates.io: `cargo install zqa` works from here on.
+
+* The library crates were renamed from `rag` and `pdftools` to `zqa-rag` and `zqa-pdftools`, so they could be published.
+* Fixed the doctests and the minimum supported Rust version in CI.
+
 # v0.1.0-beta.1
 
 Initial beta release!
