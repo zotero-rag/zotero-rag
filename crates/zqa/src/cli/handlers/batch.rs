@@ -110,7 +110,7 @@ impl From<ZoteroItem> for BatchItem {
             title: value.metadata.title,
             hash: xxh3::xxh3_64(value.text.as_bytes()),
             text: value.text,
-            parent_key: value.metadata.parent_key,
+            parent_key: Some(value.metadata.parent_key),
             file_hash: value.metadata.file_hash,
             attachment_title: value.metadata.attachment_title,
         }
@@ -125,7 +125,10 @@ impl From<&BatchItem> for ZoteroItem {
                 title: value.title.clone(),
                 file_path: value.file_path.clone(),
                 authors: None,
-                parent_key: value.parent_key.clone(),
+                parent_key: value
+                    .parent_key
+                    .clone()
+                    .unwrap_or_else(|| value.library_key.clone()),
                 file_hash: value.file_hash.clone(),
                 attachment_title: value.attachment_title.clone(),
             },
@@ -1405,7 +1408,7 @@ mod tests {
                 title: "Title A".into(),
                 text: "text a".into(),
                 hash: 1,
-                parent_key: None,
+                parent_key: Some("KEY-A".into()),
                 file_hash: None,
                 attachment_title: None,
             },
@@ -1415,7 +1418,7 @@ mod tests {
                 title: "Title B".into(),
                 text: "text b".into(),
                 hash: 2,
-                parent_key: None,
+                parent_key: Some("KEY-B".into()),
                 file_hash: None,
                 attachment_title: None,
             },
@@ -1527,7 +1530,7 @@ mod tests {
                 title: "Some Title".into(),
                 file_path: std::path::PathBuf::from("/tmp/x.pdf"),
                 authors: Some(vec!["Author A".into()]),
-                parent_key: Some("PARENT-1".into()),
+                parent_key: "PARENT-1".into(),
                 file_hash: Some("hash-1".into()),
                 attachment_title: Some("Full Text PDF".into()),
             },
@@ -1546,15 +1549,15 @@ mod tests {
 
     #[test]
     fn from_zotero_item_hash_is_deterministic() {
-        let a: BatchItem = make_zotero_item("K", "identical text").into();
-        let b: BatchItem = make_zotero_item("K", "identical text").into();
+        let a: BatchItem = make_zotero_item("K", "K", "identical text").into();
+        let b: BatchItem = make_zotero_item("K", "K", "identical text").into();
         test_eq!(a.hash, b.hash);
     }
 
     #[test]
     fn from_zotero_item_hash_distinguishes_text() {
-        let a: BatchItem = make_zotero_item("K", "one").into();
-        let b: BatchItem = make_zotero_item("K", "two").into();
+        let a: BatchItem = make_zotero_item("K", "K", "one").into();
+        let b: BatchItem = make_zotero_item("K", "K", "two").into();
         assert_ne!(a.hash, b.hash);
     }
 
@@ -1566,7 +1569,7 @@ mod tests {
                 title: format!("T{i}"),
                 text: format!("text {i}"),
                 hash: i as u64,
-                parent_key: None,
+                parent_key: Some(format!("K{i}")),
                 file_hash: None,
                 attachment_title: None,
             })

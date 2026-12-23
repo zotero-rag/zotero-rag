@@ -349,7 +349,7 @@ impl ZoteroStore for LanceZoteroStore {
                     title: get_string(batch, DbFields::Title, row).unwrap(),
                     file_path: get_string(batch, DbFields::FilePath, row).unwrap().into(),
                     authors: None,
-                    parent_key: get_string(batch, DbFields::ParentKey, row),
+                    parent_key: get_string(batch, DbFields::ParentKey, row).unwrap(),
                     file_hash: get_string(batch, DbFields::FileHash, row),
                     attachment_title: get_string(batch, DbFields::AttachmentTitle, row),
                 })

@@ -225,7 +225,7 @@ pub struct ZoteroItemMetadata {
     pub title: String,
     pub file_path: PathBuf,
     pub authors: Option<Vec<String>>,
-    pub parent_key: Option<String>,
+    pub parent_key: String,
     pub file_hash: Option<String>,
     pub attachment_title: Option<String>,
 }
@@ -329,7 +329,7 @@ impl From<Vec<RecordBatch>> for ZoteroItemSet {
                         title: get_string(batch, DbFields::Title, row).unwrap(),
                         file_path: get_string(batch, DbFields::FilePath, row).unwrap().into(),
                         authors: None,
-                        parent_key: get_string(batch, DbFields::ParentKey, row),
+                        parent_key: get_string(batch, DbFields::ParentKey, row).unwrap(),
                         attachment_title: get_string(batch, DbFields::AttachmentTitle, row),
                         file_hash: get_string(batch, DbFields::FileHash, row),
                     },
