@@ -102,6 +102,7 @@ allow-wildcard-paths = true
 # errors are not appropriate for a library. `anyhow` is still allowed when it
 # arrives transitively through `prost-derive` (a build-time proc-macro in the
 # lance protobuf stack), which we don't control.
+# lancedb also pulls it in through `lindera`, the tokenizer behind full-text search.
 # anyhow is also pulled in pervasively by GPUI Kit and its internal crates.
 # Those wrappers are third-party code we don't control; the ban
 # still applies to first-party workspace crates.
@@ -118,7 +119,9 @@ deny = [
         "gpui-pre-platform",
         "gpui-pre-util",
         "gpui-pre-wgpu",
-        "gpui-kit-assets"
+        "gpui-kit-assets",
+        "lindera",
+        "lindera-dictionary"
     ], reason = "prefer thiserror for typed errors; anyhow only tolerated transitively via third-party deps we don't control" },
 ]
 
