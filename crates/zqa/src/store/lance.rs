@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::path::Path;
 use std::sync::Arc;
 
 use arrow_array::RecordBatch;
@@ -21,8 +22,12 @@ use crate::cli::errors::CLIError;
 use crate::config::Config;
 use crate::state::estimate_tokens;
 use crate::store::common::{VectorSearchStats, ZoteroStore};
-use crate::utils::arrow::{DbFields, get_schema, library_to_arrow};
-use crate::utils::library::{ZoteroItem, ZoteroItemMetadata, ZoteroItemSet, get_string};
+use crate::utils::arrow::{
+    DbFields, SCHEMA_VERSION, get_schema, library_to_arrow, zotero_columns_to_arrow,
+};
+use crate::utils::library::{
+    ZoteroItem, ZoteroItemMetadata, ZoteroItemSet, get_string, parse_library_metadata,
+};
 
 /// Bytes of query and paper text sent to the reranker in one search. Voyage's lite rerank models
 /// reject requests over 300K tokens, counting the query once per document. PDF text with
@@ -76,7 +81,8 @@ impl LanceZoteroStore {
             embedding_config.clone(),
             schema,
             DbFields::PdfText.as_ref().to_string(),
-        );
+        )
+        .with_schema_version(SCHEMA_VERSION);
 
         if let Ok(uri) = std::env::var("LANCEDB_URI") {
             backend = backend.with_uri(uri);
@@ -156,6 +162,90 @@ impl LanceZoteroStore {
             .insert_items(batches, Some(&[DbFields::LibraryKey.as_ref()]))
             .await
             .map_err(Into::into)
+    }
+
+    /// Bring a store created by an earlier version of `zqa` up to [`SCHEMA_VERSION`]. This does
+    /// nothing if the store does not exist or is already up to date.
+    ///
+    /// Call this before anything else reads or writes the store. The version is recorded only once
+    /// every step has finished, so a step that was interrupted runs again on the next start and must
+    /// be safe to run twice.
+    ///
+    /// # Arguments
+    ///
+    /// * `library_path` - An optional override for the Zotero library directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`CLIError`] if the store is newer than this version of `zqa` supports, or if it
+    /// cannot be read or updated.
+    pub(crate) async fn migrate(&self, library_path: Option<&Path>) -> Result<(), CLIError> {
+        if !self.exists().await {
+            return Ok(());
+        }
+
+        let version = self.backend.schema_version().await?.unwrap_or(0);
+        if version > SCHEMA_VERSION {
+            return Err(CLIError::LanceError(format!(
+                "This index has schema version {version}, but this version of zqa only supports up to {SCHEMA_VERSION}. Please update zqa."
+            )));
+        }
+
+        if version < 1 && !self.migrate_to_v1(library_path).await? {
+            return Ok(());
+        }
+
+        if version < SCHEMA_VERSION {
+            self.backend.set_schema_version(SCHEMA_VERSION).await?;
+        }
+
+        Ok(())
+    }
+
+    /// Add the parent key, file hash, attachment title and generation columns, and fill them in from
+    /// Zotero. No embeddings are recomputed.
+    ///
+    /// Until Zotero can be read, each item is its own parent, with no file hash or attachment title.
+    ///
+    /// # Arguments
+    ///
+    /// * `library_path` - An optional override for the Zotero library directory.
+    ///
+    /// # Returns
+    ///
+    /// `false` if the columns exist but Zotero could not be read to fill them in.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`CLIError`] if the table cannot be read or updated.
+    async fn migrate_to_v1(&self, library_path: Option<&Path>) -> Result<bool, CLIError> {
+        // The columns may already exist from a run that could not read Zotero, so fill them in
+        // whether or not any were added.
+        self.backend
+            .add_missing_columns(&[
+                (DbFields::ParentKey.as_ref(), DbFields::LibraryKey.as_ref()),
+                (DbFields::FileHash.as_ref(), "CAST(NULL AS STRING)"),
+                (DbFields::AttachmentTitle.as_ref(), "CAST(NULL AS STRING)"),
+                (DbFields::Generation.as_ref(), "CAST(0 AS BIGINT)"),
+            ])
+            .await?;
+
+        let items = match parse_library_metadata(library_path, None, None) {
+            Ok(items) => items,
+            Err(e) => {
+                log::warn!("Could not read Zotero to fill in the new columns: {e}");
+                return Ok(false);
+            }
+        };
+
+        self.backend
+            .update_existing_rows(
+                zotero_columns_to_arrow(items.iter())?,
+                &[DbFields::LibraryKey.as_ref()],
+            )
+            .await?;
+
+        Ok(true)
     }
 
     /// Create or update retrieval indices for the LanceDB table.
@@ -479,6 +569,8 @@ mod tests {
     use zqa_macros::test_eq;
 
     use super::*;
+    use crate::common::test_support::{TestPaths, make_zotero_item};
+    use crate::utils::arrow::library_to_arrow_with_embeddings;
 
     #[test]
     fn test_rerank_prefixes_fit_budget() {
@@ -494,6 +586,97 @@ mod tests {
         test_eq!(
             rerank_prefixes(&["short"; 10], query_len),
             vec!["short"; 10]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_migrate_old_store() {
+        let paths = TestPaths::new();
+        let library = paths.path_options.library_path.as_deref();
+        let known = parse_library_metadata(library, None, None)
+            .unwrap()
+            .remove(0);
+        let embedding_config = EmbeddingProviderConfig::Gemini(zqa_rag::config::GeminiConfig {
+            embedding_dims: 4,
+            ..Default::default()
+        });
+        let store = LanceZoteroStore::from_embedding_config(embedding_config.clone())
+            .with_uri(&paths.db_uri);
+        let batch = |key: &str| {
+            library_to_arrow_with_embeddings(
+                &[make_zotero_item(key, key, "text")],
+                vec![vec![0.5; 4]],
+                &embedding_config,
+            )
+            .unwrap()
+        };
+
+        // A backend with no schema version and only the original columns writes an old store.
+        let old_columns = batch(&known.library_key).project(&[0, 1, 2, 3, 4]).unwrap();
+        LanceBackend::new(
+            embedding_config.clone(),
+            old_columns.schema(),
+            DbFields::PdfText.into(),
+        )
+        .with_uri(&paths.db_uri)
+        .insert_items(vec![old_columns], None)
+        .await
+        .unwrap();
+
+        // Without Zotero, the store is readable but stays unversioned, so the next start tries again.
+        store
+            .migrate(Some(Path::new("/nonexistent")))
+            .await
+            .unwrap();
+        test_eq!(store.backend.schema_version().await.unwrap(), None);
+        let stored = store.existing_item_metadata().await.unwrap();
+        test_eq!(stored[0].parent_key, known.library_key);
+
+        store.migrate(library).await.unwrap();
+        test_eq!(store.backend.schema_version().await.unwrap(), Some(1));
+        let stored = store.existing_item_metadata().await.unwrap();
+        test_eq!(stored[0].parent_key, known.parent_key);
+        test_eq!(stored[0].attachment_title, known.attachment_title);
+
+        let db = store.backend.connect().await.unwrap();
+        let tbl = db
+            .open_table(LANCE_DATA_TABLE_NAME)
+            .execute()
+            .await
+            .unwrap();
+        test_eq!(*tbl.schema().await.unwrap(), get_schema(&embedding_config));
+
+        store.upsert_batches(vec![batch("NEW")]).await.unwrap();
+        test_eq!(store.library_keys().await.unwrap().len(), 2);
+
+        store
+            .backend
+            .set_schema_version(SCHEMA_VERSION + 1)
+            .await
+            .unwrap();
+        assert!(store.migrate(library).await.is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_new_store_records_schema_version() {
+        let paths = TestPaths::new();
+        let embedding_config = EmbeddingProviderConfig::Gemini(zqa_rag::config::GeminiConfig {
+            embedding_dims: 4,
+            ..Default::default()
+        });
+        let store = LanceZoteroStore::from_embedding_config(embedding_config.clone())
+            .with_uri(&paths.db_uri);
+        let batch = library_to_arrow_with_embeddings(
+            &[make_zotero_item("KEY", "PARENT", "text")],
+            vec![vec![0.5; 4]],
+            &embedding_config,
+        )
+        .unwrap();
+        store.upsert_batches(vec![batch]).await.unwrap();
+
+        test_eq!(
+            store.backend.schema_version().await.unwrap(),
+            Some(SCHEMA_VERSION)
         );
     }
 }

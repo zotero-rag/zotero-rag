@@ -220,9 +220,9 @@ pub fn spawn_engine(
                         let message = format!("Startup failed: {e}\n");
                         let _ = event_tx.unbounded_send(UiEvent::Engine(EngineEvent::Error { message }));
 
-                        // Without a store, commands would run against the placeholder, so stop the
-                        // engine, as the CLI exits.
-                        if matches!(e, CLIError::ConfigError(_)) {
+                        // Without a usable store, commands would run against the placeholder, so
+                        // stop the engine, as the CLI exits.
+                        if matches!(e, CLIError::ConfigError(_) | CLIError::MigrationError(_)) {
                             return;
                         }
                     }

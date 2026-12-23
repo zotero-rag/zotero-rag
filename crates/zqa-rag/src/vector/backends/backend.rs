@@ -167,4 +167,31 @@ pub trait VectorBackend: Send + Sync {
         items: Vec<Self::Record>,
         merge_on: Option<&[&str]>,
     ) -> Result<(), Self::Error>;
+
+    /// Update the rows that match ones in `batch`, ignoring items in `batch` that are not in the
+    /// database. Columns missing from `batch` keep their values.
+    ///
+    /// # Arguments
+    ///
+    /// * `batch` - The items with the new values. These must include the `merge_on` columns.
+    /// * `merge_on` - The columns that identify a row.
+    async fn update_existing_rows(
+        &self,
+        batch: Self::Record,
+        merge_on: &[&str],
+    ) -> Result<(), Self::Error>;
+
+    /// Get the schema version recorded for the database.
+    ///
+    /// # Returns
+    ///
+    /// The recorded version, or `None` if the database has never had one.
+    async fn schema_version(&self) -> Result<Option<i64>, Self::Error>;
+
+    /// Record the schema version of the database.
+    ///
+    /// # Arguments
+    ///
+    /// * `version` - The version that the database now has.
+    async fn set_schema_version(&self, version: i64) -> Result<(), Self::Error>;
 }

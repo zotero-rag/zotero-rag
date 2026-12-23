@@ -18,6 +18,7 @@ use lancedb::database::CreateTableMode;
 use lancedb::embeddings::EmbeddingDefinition;
 use lancedb::index::scalar::FtsIndexBuilder;
 use lancedb::query::{ExecutableQuery, QueryBase};
+use lancedb::table::NewColumnTransform;
 use lancedb::{Connection, Error as LanceDbError, connect};
 use thiserror::Error;
 
@@ -46,6 +47,7 @@ enum MetadataTableColumns {
     DataTableVersion,
     EmbeddingProvider,
     EmbeddingModel,
+    SchemaVersion,
 }
 
 impl MetadataTableColumns {
@@ -56,6 +58,7 @@ impl MetadataTableColumns {
             Self::DataTableVersion => "data_table_version",
             Self::EmbeddingProvider => "embedding_provider",
             Self::EmbeddingModel => "embedding_model",
+            Self::SchemaVersion => "schema_version",
         }
     }
 }
@@ -108,6 +111,8 @@ pub struct LanceBackend {
     /// Override for the database URI. When `None`, the backend uses the [`LANCEDB_URI`] default,
     /// which is relative to the current working directory.
     uri: Option<String>,
+    /// Version of `schema`, recorded when this backend creates the data table.
+    schema_version: Option<i64>,
 }
 
 /// Metadata about the LanceDB database.
@@ -156,6 +161,9 @@ impl fmt::Display for LanceMetadata {
 /// Get the database metadata for a newly-created DB. This data is stored in
 /// [`LANCE_META_TABLE_NAME`] and updated on operations that modify the data table version.
 fn get_initial_metadata(config: &EmbeddingProviderConfig) -> Result<RecordBatch, LanceError> {
+    // The schema version is left out on purpose: this also runs for an old store whose metadata table
+    // is missing, and recording the current version would skip its migration.
+    //
     // LanceDB allows useful operations such as schema updates, and each of those is
     // associated with a new table version. In the future, we might switch to a different
     // schema, such as with different types (which LanceDB also supports); in this case,
@@ -221,6 +229,7 @@ impl LanceBackend {
             schema,
             source_col,
             uri: None,
+            schema_version: None,
         }
     }
 
@@ -231,6 +240,13 @@ impl LanceBackend {
     #[must_use]
     pub fn with_uri(mut self, uri: impl Into<String>) -> Self {
         self.uri = Some(uri.into());
+        self
+    }
+
+    /// Sets the schema version to record when this backend creates the data table.
+    #[must_use]
+    pub fn with_schema_version(mut self, version: i64) -> Self {
+        self.schema_version = Some(version);
         self
     }
 
@@ -263,6 +279,60 @@ impl LanceBackend {
             .await?;
 
         Ok(())
+    }
+
+    /// Add the supplied missing columns to the store.
+    ///
+    /// # Arguments
+    ///
+    /// * `columns` - A slice of `(column_name, default_expr)` pairs, where `default_expr` is a SQL
+    ///   expression that defines the new column. See [`NewColumnTransform::SqlExpressions`] for details.
+    ///
+    /// # Returns
+    ///
+    /// Whether new columns were added: `false` if all the specified columns already existed.
+    ///
+    /// # Errors
+    ///
+    /// * [`LanceError::ConnectionError`] if the DB could not be connected to.
+    /// * [`LanceError::InvalidStateError`] if the table could not be opened or the schema could not
+    ///   be obtained.
+    /// * [`LanceError::TableUpdateError`] if the operation failed.
+    pub async fn add_missing_columns(&self, columns: &[(&str, &str)]) -> Result<bool, LanceError> {
+        let db = self
+            .connect()
+            .await
+            .map_err(|e| LanceError::ConnectionError(e.to_string()))?;
+        let tbl = db
+            .open_table(LANCE_DATA_TABLE_NAME)
+            .execute()
+            .await
+            .map_err(|_| {
+                LanceError::InvalidStateError(format!(
+                    "The table {LANCE_DATA_TABLE_NAME} does not exist"
+                ))
+            })?;
+        let schema = tbl.schema().await.map_err(|e| {
+            LanceError::InvalidStateError(format!("Could not get the table schema: {e}"))
+        })?;
+
+        let missing: Vec<(String, String)> = columns
+            .iter()
+            .filter(|(name, _)| schema.column_with_name(name).is_none())
+            .map(|&(name, expr)| (name.into(), expr.into()))
+            .collect();
+        if missing.is_empty() {
+            return Ok(false);
+        }
+
+        tbl.add_columns()
+            .transform(NewColumnTransform::SqlExpressions(missing))
+            .execute()
+            .await
+            .map_err(|e| LanceError::TableUpdateError(e.to_string()))?;
+        self.sync_table_version(&db).await?;
+
+        Ok(true)
     }
 }
 
@@ -988,8 +1058,117 @@ impl VectorBackend for LanceBackend {
                 .map_err(|e| LanceError::TableUpdateError(e.to_string()))?;
 
             self.sync_table_version(&db).await?;
+            if let Some(version) = self.schema_version {
+                self.set_schema_version(version).await?;
+            }
         }
         log::debug!("LanceDB write completed in {:.2?}", start.elapsed());
+        Ok(())
+    }
+
+    /// Update the rows in the store that match ones in `batch`, ignoring new rows. Columns
+    /// missing from `batch` keep their values.
+    ///
+    /// # Arguments
+    ///
+    /// * `batch` - A [`RecordBatch`] of items with the new data.
+    /// * `merge_on` - A reference to an array of keys to merge on.
+    ///
+    /// # Errors
+    ///
+    /// * [`LanceError::ConnectionError`] if the DB could not be connected to.
+    /// * [`LanceError::InvalidStateError`] if the table could not be opened.
+    /// * [`LanceError::TableUpdateError`] if the operation failed.
+    async fn update_existing_rows(
+        &self,
+        batch: Self::Record,
+        merge_on: &[&str],
+    ) -> Result<(), Self::Error> {
+        let db = self
+            .connect()
+            .await
+            .map_err(|e| LanceError::ConnectionError(e.to_string()))?;
+        let tbl = db
+            .open_table(LANCE_DATA_TABLE_NAME)
+            .execute()
+            .await
+            .map_err(|_| {
+                LanceError::InvalidStateError(format!(
+                    "The table {LANCE_DATA_TABLE_NAME} does not exist"
+                ))
+            })?;
+
+        let schema = batch.schema();
+        let reader = RecordBatchIterator::new([Ok(batch)], schema);
+        let mut merge = tbl.merge_insert(merge_on);
+
+        // Unlike `insert_items` above, without `when_not_matched_insert_all`, rows that are not in
+        // the table are ignored.
+        merge.when_matched_update_all(None);
+        merge
+            .execute(Box::new(reader))
+            .await
+            .map_err(|e| LanceError::TableUpdateError(e.to_string()))?;
+
+        self.sync_table_version(&db).await
+    }
+
+    /// Read the schema version from the metadata table.
+    ///
+    /// # Returns
+    ///
+    /// The recorded version, or `None` if the metadata table has no `schema_version` column.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`LanceError`] if the metadata table cannot be created or read.
+    async fn schema_version(&self) -> Result<Option<i64>, Self::Error> {
+        let db = self.connect().await?;
+        ensure_metadata_table(&db, &self.config).await?;
+
+        let tbl = db.open_table(LANCE_META_TABLE_NAME).execute().await?;
+        let batches: Vec<RecordBatch> = tbl.query().execute().await?.try_collect().await?;
+
+        Ok(batches
+            .iter()
+            .filter_map(|b| b.column_by_name(MetadataTableColumns::SchemaVersion.as_str()))
+            .filter_map(|array| array.as_primitive_opt::<Int64Type>())
+            .flat_map(|values| values.iter().flatten())
+            .next())
+    }
+
+    /// Record the schema version in the metadata table, adding the column if it is missing.
+    ///
+    /// # Arguments
+    ///
+    /// * `version` - The version that the data table now has.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`LanceError`] if the metadata table cannot be updated.
+    async fn set_schema_version(&self, version: i64) -> Result<(), Self::Error> {
+        let db = self.connect().await?;
+        ensure_metadata_table(&db, &self.config).await?;
+
+        let tbl = db.open_table(LANCE_META_TABLE_NAME).execute().await?;
+        let column = MetadataTableColumns::SchemaVersion.as_str();
+
+        if tbl.schema().await?.column_with_name(column).is_some() {
+            tbl.update()
+                .column(column, version.to_string())
+                .execute()
+                .await?;
+        } else {
+            let expr = format!("CAST({version} AS BIGINT)");
+            tbl.add_columns()
+                .transform(NewColumnTransform::SqlExpressions(vec![(
+                    column.into(),
+                    expr,
+                )]))
+                .execute()
+                .await?;
+        }
+
         Ok(())
     }
 }

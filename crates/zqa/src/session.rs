@@ -20,7 +20,7 @@ use crate::config::Config;
 use crate::io::EngineEvent;
 use crate::state::SavedChatHistory;
 use crate::store::lance::LanceZoteroStore;
-use crate::{start, store_or_placeholder};
+use crate::{open_store, start, store_or_placeholder};
 
 /// An embeddable driver around the zqa command handlers.
 ///
@@ -82,8 +82,8 @@ impl Session {
     /// wrote.
     ///
     /// Unless the user chose to quit, the store is then built from the final config, even if a
-    /// startup step failed. A startup error other than [`CLIError::ConfigError`] therefore leaves
-    /// the session ready for commands.
+    /// startup step failed. A startup error other than [`CLIError::ConfigError`] or
+    /// [`CLIError::MigrationError`] therefore leaves the session ready for commands.
     ///
     /// # Returns
     ///
@@ -96,6 +96,8 @@ impl Session {
     ///   the pending batches can't be counted.
     /// * Returns [`CLIError::ConfigError`] if the config still has no section for its embedding
     ///   provider after setup. The session has no usable store then, so it should not run commands.
+    /// * Returns [`CLIError::MigrationError`] if a store from an earlier version could not be migrated.
+    ///   The session should not run commands then either.
     pub async fn start(&mut self) -> Result<bool, CLIError> {
         let started = start(&mut self.ctx, true).await;
         if matches!(started, Ok(false)) {
@@ -103,7 +105,7 @@ impl Session {
         }
 
         // Replace the placeholder from `store_or_placeholder` with the store for the final config.
-        self.ctx.store = LanceZoteroStore::from_config(&self.ctx.config)?;
+        self.ctx.store = open_store(&self.ctx).await?;
 
         started
     }

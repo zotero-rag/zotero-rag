@@ -3,7 +3,7 @@ type: Crate
 title: zqa CLI
 description: The interactive application that processes Zotero libraries, manages sessions, and orchestrates search and RAG queries.
 tags: [cli, zotero, rag]
-timestamp: 2026-12-10T17:51:50-05:00
+timestamp: 2026-12-25T15:29:55-05:00
 ---
 
 # Startup and state
@@ -19,8 +19,7 @@ then:
    placeholder store when the configuration cannot build one yet.
 4. Runs the startup checks inside `render_while`, so their prompts and
    messages render like any other command output.
-5. Rebuilds the real `LanceZoteroStore` from the possibly updated
-   configuration, even when startup reported an error.
+5. Calls `open_store`, which builds the real `LanceZoteroStore` from the possibly updated configuration and [migrates it](#store-schema-and-migration), even when startup reported an error.
 
 The startup checks are:
 
@@ -109,6 +108,25 @@ The store is the application-specific layer over [zqa-rag](/rag.md)'s
 `LanceBackend`. Its records include Zotero library keys, titles, PDF paths, and
 PDF text. `LanceZoteroStore` reads the database location from `LANCEDB_URI`.
 
+# Store schema and migration
+
+`get_schema` in `utils/arrow.rs` defines the columns, and `SCHEMA_VERSION` is its version. Besides the title, path, text, and embedding, each row has:
+
+| Column | Contents |
+| --- | --- |
+| `library_key` | Zotero key of the PDF attachment. Identifies the row. |
+| `parent_key` | Zotero key of the paper the PDF belongs to, so PDFs of the same paper share it. A migrated row holds its own `library_key` here until it is filled in from Zotero. |
+| `file_hash` | File hash from Zotero, or null if Zotero has none. |
+| `attachment_title` | Title of the attachment in Zotero, or null. |
+| `generation` | Always 0 for now. |
+
+`LanceZoteroStore::migrate` runs at startup, before any command. If the store's version is lower than `SCHEMA_VERSION`, it runs the missing steps and then records the new version. Migrating to version 1 adds the last four columns and fills them in from Zotero without recomputing embeddings.
+
+- If Zotero cannot be read, `migrate` logs a warning and leaves the version unrecorded, so the next start tries again. Until then, each PDF counts as its own paper.
+- If the store is newer than this `zqa` supports, or the migration fails, startup returns `CLIError::MigrationError` and no commands run.
+
+To change the schema, increase `SCHEMA_VERSION` and add a step to `migrate`. An interrupted step runs again at the next start, so it must be safe to run twice.
+
 # Query execution
 
 `/search` retrieves up to ten results through the local store and optionally
@@ -153,7 +171,7 @@ internals.
 | Method | Behavior |
 | --- | --- |
 | `Session::new(config, event_tx)` | Creates a session that emits `EngineEvent`s to an optional `mpsc::Sender`. |
-| `start()` | Runs the startup checks and rebuilds the store; returns `CLIError::ConfigError` if the final configuration still cannot build one. |
+| `start()` | Runs the startup checks, then rebuilds and migrates the store; returns `CLIError::ConfigError` if the final configuration still cannot build one, or `CLIError::MigrationError` if the store cannot be [migrated](#store-schema-and-migration). |
 | `dispatch(&str)` | Runs one command; returns a `Send` future resolving to `Result<bool, CLIError>` (`false` after `/quit`). |
 | `resume_conversation(&SavedChatHistory)` | Saves the current conversation and loads another. |
 | `reload_config(Config)` | Validates the active providers, keeps the database URI, rebuilds the store, and clears the exchange-rate cache. |
