@@ -15,8 +15,8 @@ exclude = [
 ]
 
 [dependencies]
-arrow-array = { version = "^57.2.0", default-features = false }
-arrow-schema = { version = "^57.2.0", default-features = false}
+arrow-array = { version = "^59.2.0", default-features = false }
+arrow-schema = { version = "^59.2.0", default-features = false}
 async-trait = "0.1.89"
 chrono = "^0.4.44"
 clap = { version = "^4.6.0", default-features = false, features = ["derive", "help", "usage", "suggestions", "error-context", "std"] }
@@ -28,7 +28,7 @@ futures = "0.3"
 humantime = "2.2.0"
 iana-time-zone = "0.1.65"
 indicatif = "^0.18.4"
-lancedb = { version = "^0.27.0", default-features = false  }
+lancedb = { version = "^0.42.1", default-features = false  }
 log = "0.4.27"
 nucleo-matcher = "0.3.1"
 quick-xml = { version = "0.42.0", features = ["serialize"] }
