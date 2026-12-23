@@ -1,5 +1,8 @@
 # Update Log
 
+## 2026-12-25
+* **Update**: Documented the store's columns, schema versioning, and startup migration
+
 ## 2026-12-10
 * **Update**: Absorbed 250+ commits: EngineEvent architecture and Session API, native replay and AgentEvent in zqa-rag, GUI history/settings/prompts, pricing tiers, config env handling moved to zqa, PDF math-rule and Type 3 fixes, dist profile and CI changes
 

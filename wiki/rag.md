@@ -3,7 +3,7 @@ type: Crate
 title: zqa-rag
 description: The reusable library for provider clients, embeddings, reranking, and LanceDB-backed vector retrieval.
 tags: [rag, providers, lancedb]
-timestamp: 2026-12-10T17:51:50-05:00
+timestamp: 2026-12-25T15:29:55-05:00
 ---
 
 # Responsibilities
@@ -171,13 +171,18 @@ Rerankers implement the `Rerank` trait, which returns result ordering for a
 query and candidate texts.
 
 `VectorBackend` is the generic persistence boundary: it defines connection,
-indexing, insertion, deduplication, metadata, and vector-search operations.
+indexing, insertion, updates to existing rows, deduplication, metadata, schema
+versioning, and vector-search operations.
 `vector_search` returns the records plus the query embedding's input tokens.
 `LanceBackend` is the current implementation. It stores data and metadata
 tables, records the embedding provider and model, and tracks data-table version
 drift so health checks can detect out-of-band updates. Its default location is
 the `LANCEDB_URI` constant (`data/lancedb-table`); `LanceBackend::with_uri`
 takes another.
+
+`schema_version` and `set_schema_version` read and record the version of the application's schema. A store that has never had one returns `None`. `LanceBackend` keeps the version in a `schema_version` column of the metadata table, and `LanceBackend::with_schema_version` sets the version to record when the backend creates the data table. The application decides what each version means and runs the migrations. [The CLI](/cli.md) describes the ones `zqa` has.
+
+`update_existing_rows` updates matching rows and ignores the rest of the batch. The batch can leave columns out, so callers can change metadata without recomputing embeddings.
 
 # Storage operations
 

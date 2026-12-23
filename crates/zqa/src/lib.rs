@@ -236,6 +236,30 @@ pub(crate) fn store_or_placeholder(config: &Config) -> LanceZoteroStore {
     })
 }
 
+/// Build the store for the final config, and migrate it if an earlier version of `zqa` created it.
+///
+/// # Arguments
+///
+/// * `context` - The context after startup, whose config and library path are used.
+///
+/// # Returns
+///
+/// The store, ready for commands.
+///
+/// # Errors
+///
+/// * [`CLIError::ConfigError`] if the config has no section for its embedding provider.
+/// * [`CLIError::MigrationError`] if the store could not be migrated. Commands must not run on it.
+pub(crate) async fn open_store(context: &Context) -> Result<LanceZoteroStore, CLIError> {
+    let store = LanceZoteroStore::from_config(&context.config)?;
+    store
+        .migrate(context.path_options.library_path.as_deref())
+        .await
+        .map_err(|e| CLIError::MigrationError(e.to_string()))?;
+
+    Ok(store)
+}
+
 /// Run the startup steps every frontend needs before its first command.
 ///
 /// In order, this:
@@ -412,7 +436,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // Replace the placeholder from `store_or_placeholder` with the store for the final config.
-    context.store = LanceZoteroStore::from_config(&context.config)?;
+    context.store = open_store(&context).await?;
 
     if let Some(command) = args.command {
         // Render the command's events to `stderr`, so `stdout` carries only its result.

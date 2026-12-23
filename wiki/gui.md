@@ -3,7 +3,7 @@ type: Crate
 title: zqa-gui
 description: The native GPUI desktop front-end that reuses the zqa engine, configuration, and LanceDB database.
 tags: [gui, gpui, rag]
-timestamp: 2026-12-10T17:51:50-05:00
+timestamp: 2026-12-25T15:29:55-05:00
 ---
 
 # Purpose
@@ -35,7 +35,9 @@ are forwarded before `Done` or `Cancelled`.
 
 The view tracks a `Phase` (`Starting`, `Ready`, `Running`, `Resuming`,
 `Stopping`, `ShuttingDown`, `Ended`), shown in the header. Only `Ready`
-accepts commands, so startup prompts appear before any command runs.
+accepts commands, so startup prompts appear before any command runs. The engine
+stops without sending `Started` if startup ends in `CLIError::ConfigError` or
+`CLIError::MigrationError`, since there is no usable store.
 
 The GUI opens the same LanceDB database and reads the same
 [runtime configuration](/configuration.md) as the CLI, so real queries need the

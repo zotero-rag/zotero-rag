@@ -32,6 +32,8 @@ pub enum CLIError {
     LLMError(String),
     #[error("Mutex poisoning error: {0}")]
     LockPoisoningError(String),
+    #[error("Could not update the index for this version of zqa: {0}")]
+    MigrationError(String),
     #[error("Error from readline: {0}")]
     ReadlineError(String),
     #[error("Serialization error: {0}")]

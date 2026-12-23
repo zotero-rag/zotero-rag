@@ -3,7 +3,9 @@ use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::Float32Type;
-use arrow_array::{Array, FixedSizeListArray, Float32Array, Int64Array, RecordBatch, StringArray};
+use arrow_array::{
+    Array, ArrayRef, FixedSizeListArray, Float32Array, Int64Array, RecordBatch, StringArray,
+};
 use arrow_schema;
 use thiserror::Error;
 use tokio::sync::mpsc;
@@ -14,7 +16,11 @@ use zqa_rag::vector::backends::lance::LanceError;
 use super::library::{LibraryParsingError, parse_library};
 use crate::io::EngineEvent;
 use crate::store::lance::LanceZoteroStore;
-use crate::utils::library::ZoteroItem;
+use crate::utils::library::{ZoteroItem, ZoteroItemMetadata};
+
+/// Version of the schema returned by [`get_schema`]. When you change the schema, increase this and
+/// add a step to `LanceZoteroStore::migrate`. Stores without a recorded version are version 0.
+pub(crate) const SCHEMA_VERSION: i64 = 1;
 
 /// An enum containing the fields stored by our application in `LanceDB`, in order. Implementations
 /// `as_ref()` and `into()` are provided to convert this to `&str` and `String` respectively.
@@ -191,6 +197,40 @@ pub fn library_to_arrow(
     embedded_items_to_arrow(items, embeddings.as_fixed_size_list(), embedding_config)
 }
 
+/// Build a `RecordBatch` with only the library key and the columns copied from Zotero without
+/// parsing the PDF, for example to update rows that are already stored.
+///
+/// # Arguments
+///
+/// * `items` - The metadata to convert.
+///
+/// # Returns
+///
+/// A `RecordBatch` with one row per item.
+///
+/// # Errors
+///
+/// * `ArrowError::ArrowSchemaError` if creating the `RecordBatch` fails.
+pub(crate) fn zotero_columns_to_arrow<'a>(
+    items: impl Iterator<Item = &'a ZoteroItemMetadata> + Clone,
+) -> Result<RecordBatch, ArrowError> {
+    let library_keys = StringArray::from_iter_values(items.clone().map(|i| &i.library_key));
+    let parent_keys = StringArray::from_iter_values(items.clone().map(|i| &i.parent_key));
+    let file_hashes: StringArray = items.clone().map(|i| i.file_hash.as_deref()).collect();
+    let attachment_titles: StringArray = items.map(|i| i.attachment_title.as_deref()).collect();
+
+    Ok(RecordBatch::try_from_iter_with_nullable([
+        (
+            DbFields::LibraryKey,
+            Arc::new(library_keys) as ArrayRef,
+            false,
+        ),
+        (DbFields::ParentKey, Arc::new(parent_keys), false),
+        (DbFields::FileHash, Arc::new(file_hashes), true),
+        (DbFields::AttachmentTitle, Arc::new(attachment_titles), true),
+    ])?)
+}
+
 /// Build a `RecordBatch` from items and their computed embeddings, leaving out the items whose
 /// embedding is null because the provider failed to embed them.
 ///
@@ -267,10 +307,6 @@ fn embedded_items_to_arrow(
                 .ok_or(ArrowError::PathEncodingError)
         })
         .collect::<Result<Vec<&str>, ArrowError>>()?;
-    let library_keys: StringArray = embedded
-        .iter()
-        .map(|item| Some(item.metadata.library_key.as_str()))
-        .collect();
     let titles: StringArray = embedded
         .iter()
         .map(|item| Some(item.metadata.title.as_str()))
@@ -278,18 +314,6 @@ fn embedded_items_to_arrow(
     let pdf_texts: StringArray = embedded
         .iter()
         .map(|item| Some(item.text.as_str()))
-        .collect();
-    let parent_keys: StringArray = embedded
-        .iter()
-        .map(|item| Some(item.metadata.parent_key.as_str()))
-        .collect();
-    let file_hashes: StringArray = embedded
-        .iter()
-        .map(|item| item.metadata.file_hash.as_deref())
-        .collect();
-    let attachment_titles: StringArray = embedded
-        .iter()
-        .map(|item| item.metadata.attachment_title.as_deref())
         .collect();
     let embeddings = FixedSizeListArray::new(
         Arc::new(arrow_schema::Field::new(
@@ -301,6 +325,8 @@ fn embedded_items_to_arrow(
         Arc::new(embedding_values),
         None,
     );
+    let zotero_columns = zotero_columns_to_arrow(embedded.iter().map(|item| &item.metadata))?;
+    let zotero_column = |field: DbFields| Arc::clone(&zotero_columns[field.as_ref()]);
 
     let failed_idx = failed.into_iter().map(|(idx, _)| idx).collect();
 
@@ -308,14 +334,14 @@ fn embedded_items_to_arrow(
         RecordBatch::try_new(
             Arc::new(get_schema(embedding_config)),
             vec![
-                Arc::new(library_keys),
+                zotero_column(DbFields::LibraryKey),
                 Arc::new(titles),
                 Arc::new(StringArray::from(file_paths)),
                 Arc::new(pdf_texts),
                 Arc::new(embeddings),
-                Arc::new(parent_keys),
-                Arc::new(file_hashes),
-                Arc::new(attachment_titles),
+                zotero_column(DbFields::ParentKey),
+                zotero_column(DbFields::FileHash),
+                zotero_column(DbFields::AttachmentTitle),
                 // TODO: Set the `generation` correctly
                 Arc::new(Int64Array::from(vec![0; embedded.len()])),
             ],
