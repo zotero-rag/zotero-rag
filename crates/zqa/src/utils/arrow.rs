@@ -141,14 +141,14 @@ pub fn get_schema(embedding_config: &EmbeddingProviderConfig) -> arrow_schema::S
             ),
             false,
         ),
-        arrow_schema::Field::new(DbFields::ParentKey, arrow_schema::DataType::Utf8, true),
+        arrow_schema::Field::new(DbFields::ParentKey, arrow_schema::DataType::Utf8, false),
         arrow_schema::Field::new(DbFields::FileHash, arrow_schema::DataType::Utf8, true),
         arrow_schema::Field::new(
             DbFields::AttachmentTitle,
             arrow_schema::DataType::Utf8,
             true,
         ),
-        arrow_schema::Field::new(DbFields::Generation, arrow_schema::DataType::Int64, true),
+        arrow_schema::Field::new(DbFields::Generation, arrow_schema::DataType::Int64, false),
     ])
 }
 
@@ -281,7 +281,7 @@ fn embedded_items_to_arrow(
         .collect();
     let parent_keys: StringArray = embedded
         .iter()
-        .map(|item| item.metadata.parent_key.as_deref())
+        .map(|item| Some(item.metadata.parent_key.as_str()))
         .collect();
     let file_hashes: StringArray = embedded
         .iter()
@@ -317,7 +317,7 @@ fn embedded_items_to_arrow(
                 Arc::new(file_hashes),
                 Arc::new(attachment_titles),
                 // TODO: Set the `generation` correctly
-                Arc::new(Int64Array::new_null(embedded.len())),
+                Arc::new(Int64Array::from(vec![0; embedded.len()])),
             ],
         )?,
         failed_idx,
@@ -547,6 +547,7 @@ mod tests {
             let batch = library_to_arrow_with_embeddings(
                 &[make_zotero_item(
                     "configured",
+                    "configured",
                     "Text with precomputed embeddings",
                 )],
                 vec![vec![0.5; embedding_config.dims()]],
@@ -583,10 +584,10 @@ mod tests {
         // way), an empty-text row, and a blank-text row with a nonzero vector are all left out.
         let batch = library_to_arrow_with_embeddings(
             &[
-                make_zotero_item("ok", "Some text"),
-                make_zotero_item("legacy", "Text whose embedding failed"),
-                make_zotero_item("empty", ""),
-                make_zotero_item("blank", " \n "),
+                make_zotero_item("ok", "ok", "Some text"),
+                make_zotero_item("legacy", "legacy", "Text whose embedding failed"),
+                make_zotero_item("empty", "empty", ""),
+                make_zotero_item("blank", "blank", " \n "),
             ],
             vec![
                 vec![0.5; dims],
@@ -611,7 +612,11 @@ mod tests {
 
         // Parsing the legacy item again replaces its stored row.
         let batch = library_to_arrow_with_embeddings(
-            &[make_zotero_item("legacy", "Text whose embedding failed")],
+            &[make_zotero_item(
+                "legacy",
+                "legacy",
+                "Text whose embedding failed",
+            )],
             vec![vec![0.5; dims]],
             &embedding_config,
         )
@@ -634,7 +639,7 @@ mod tests {
                 title: format!("Paper {key}"),
                 file_path: "paper.pdf".into(),
                 authors: None,
-                parent_key: Some(format!("parent-{key}")),
+                parent_key: format!("parent-{key}"),
                 file_hash: None,
                 attachment_title: Some(format!("PDF {key}")),
             },

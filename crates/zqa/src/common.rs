@@ -360,14 +360,14 @@ pub(crate) mod test_support {
     use crate::utils::library::{ZoteroItem, ZoteroItemMetadata};
 
     /// Build a Zotero item with placeholder metadata.
-    pub(crate) fn make_zotero_item(library_key: &str, text: &str) -> ZoteroItem {
+    pub(crate) fn make_zotero_item(library_key: &str, parent_key: &str, text: &str) -> ZoteroItem {
         ZoteroItem {
             metadata: ZoteroItemMetadata {
                 library_key: library_key.into(),
                 title: format!("Paper {library_key}"),
                 file_path: format!("/tmp/{library_key}.pdf").into(),
                 authors: None,
-                parent_key: None,
+                parent_key: parent_key.into(),
                 file_hash: None,
                 attachment_title: None,
             },

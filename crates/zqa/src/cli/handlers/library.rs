@@ -519,7 +519,7 @@ mod tests {
 
         let embedding_config = ctx.store.get_embedding_config();
         let stale_row = library_to_arrow_with_embeddings(
-            &[make_zotero_item("STALEKEY", "text")],
+            &[make_zotero_item("STALEKEY", "STALEKEY", "text")],
             vec![vec![0.1; embedding_config.dims()]],
             &embedding_config,
         )
@@ -538,8 +538,8 @@ mod tests {
 
         let stale_rows = library_to_arrow_with_embeddings(
             &[
-                make_zotero_item("STALEKEY1", "text 1"),
-                make_zotero_item("STALEKEY2", "text 2"),
+                make_zotero_item("STALEKEY1", "STALEKEY1", "text 1"),
+                make_zotero_item("STALEKEY2", "STALEKEY2", "text 2"),
             ],
             vec![
                 vec![0.1; embedding_config.dims()],
