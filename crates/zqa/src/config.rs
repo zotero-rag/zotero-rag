@@ -1202,6 +1202,44 @@ impl OpenRouterConfig {
     }
 }
 
+/// An error that represents a failure to read the base user directory. This is only created
+/// when `directories::UserDirs::new` fails.
+#[derive(Debug, Error)]
+pub struct BaseDirError;
+
+impl Display for BaseDirError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Failed to read base directory.")
+    }
+}
+
+/// Get the config directory for the application.
+///
+/// # Returns
+///
+/// If successful, a `PathBuf` with the path to the config directory.
+///
+/// # Errors
+///
+/// * `BaseDirError` - If `directories::UserDirs::new` fails.
+pub fn get_config_dir() -> Result<PathBuf, BaseDirError> {
+    let base_dir = directories::UserDirs::new().ok_or(BaseDirError)?;
+    Ok(base_dir.home_dir().join(".config").join("zqa"))
+}
+
+/// Get the default `config.toml` file path for the application.
+///
+/// # Returns
+///
+/// The path `~/.config/zqa/config.toml` resolved from the user's home directory.
+///
+/// # Errors
+///
+/// * `BaseDirError` - If `directories::UserDirs::new` fails.
+pub fn get_config_path() -> Result<PathBuf, BaseDirError> {
+    Ok(get_config_dir()?.join("config.toml"))
+}
+
 #[cfg(test)]
 mod tests {
     use zqa_macros::test_eq;
@@ -1543,42 +1581,4 @@ mod tests {
             "GBP"
         );
     }
-}
-
-/// An error that represents a failure to read the base user directory. This is only created
-/// when `directories::UserDirs::new` fails.
-#[derive(Debug, Error)]
-pub struct BaseDirError;
-
-impl Display for BaseDirError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Failed to read base directory.")
-    }
-}
-
-/// Get the config directory for the application.
-///
-/// # Returns
-///
-/// If successful, a `PathBuf` with the path to the config directory.
-///
-/// # Errors
-///
-/// * `BaseDirError` - If `directories::UserDirs::new` fails.
-pub fn get_config_dir() -> Result<PathBuf, BaseDirError> {
-    let base_dir = directories::UserDirs::new().ok_or(BaseDirError)?;
-    Ok(base_dir.home_dir().join(".config").join("zqa"))
-}
-
-/// Get the default `config.toml` file path for the application.
-///
-/// # Returns
-///
-/// The path `~/.config/zqa/config.toml` resolved from the user's home directory.
-///
-/// # Errors
-///
-/// * `BaseDirError` - If `directories::UserDirs::new` fails.
-pub fn get_config_path() -> Result<PathBuf, BaseDirError> {
-    Ok(get_config_dir()?.join("config.toml"))
 }
