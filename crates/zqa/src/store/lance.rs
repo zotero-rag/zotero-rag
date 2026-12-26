@@ -175,13 +175,18 @@ impl LanceZoteroStore {
     ///
     /// * `library_path` - An optional override for the Zotero library directory.
     ///
+    /// # Returns
+    ///
+    /// Whether the store was migrated. If so, call [`Self::update_indices`], since migrating drops
+    /// rows from the indices.
+    ///
     /// # Errors
     ///
     /// Returns a [`CLIError`] if the store is newer than this version of `zqa` supports, or if it
     /// cannot be read or updated.
-    pub(crate) async fn migrate(&self, library_path: Option<&Path>) -> Result<(), CLIError> {
+    pub(crate) async fn migrate(&self, library_path: Option<&Path>) -> Result<bool, CLIError> {
         if !self.exists().await {
-            return Ok(());
+            return Ok(false);
         }
 
         let version = self.backend.schema_version().await?.unwrap_or(0);
@@ -191,15 +196,16 @@ impl LanceZoteroStore {
             )));
         }
 
+        if version == SCHEMA_VERSION {
+            return Ok(false);
+        }
+
         if version < 1 && !self.migrate_to_v1(library_path).await? {
-            return Ok(());
+            return Ok(false);
         }
 
-        if version < SCHEMA_VERSION {
-            self.backend.set_schema_version(SCHEMA_VERSION).await?;
-        }
-
-        Ok(())
+        self.backend.set_schema_version(SCHEMA_VERSION).await?;
+        Ok(true)
     }
 
     /// Add the parent key, file hash, attachment title and generation columns, and fill them in from
@@ -252,6 +258,15 @@ impl LanceZoteroStore {
             .await?;
 
         Ok(true)
+    }
+
+    /// Add the rows that the existing indices do not cover to them, without creating indices.
+    ///
+    /// # Errors
+    ///
+    /// * [`CLIError::LanceError`] if the indices could not be updated.
+    pub(crate) async fn update_indices(&self) -> Result<(), CLIError> {
+        self.backend.update_indices().await.map_err(Into::into)
     }
 
     /// Create or update retrieval indices for the LanceDB table.
@@ -641,13 +656,14 @@ mod tests {
         // Without any Zotero items, the store is readable but stays unversioned, so the next start
         // tries again.
         for unusable in [Path::new("/nonexistent"), &empty_library] {
-            store.migrate(Some(unusable)).await.unwrap();
+            assert!(!store.migrate(Some(unusable)).await.unwrap());
             test_eq!(store.backend.schema_version().await.unwrap(), None);
             let stored = store.existing_item_metadata().await.unwrap();
             test_eq!(stored[0].parent_key, known.library_key);
         }
 
-        store.migrate(library).await.unwrap();
+        assert!(store.migrate(library).await.unwrap());
+        assert!(!store.migrate(library).await.unwrap());
         test_eq!(store.backend.schema_version().await.unwrap(), Some(1));
         let stored = store.existing_item_metadata().await.unwrap();
         test_eq!(stored[0].parent_key, known.parent_key);

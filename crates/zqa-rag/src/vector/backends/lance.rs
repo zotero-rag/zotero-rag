@@ -281,6 +281,25 @@ impl LanceBackend {
         Ok(())
     }
 
+    /// Add the rows that the existing indices do not cover to them. This does not create indices.
+    ///
+    /// Searches still find rows that are not in the indices, but more slowly.
+    ///
+    /// # Errors
+    ///
+    /// * [`LanceError::Other`] if the DB could not be connected to, or the table could not be opened
+    ///   or optimized.
+    /// * [`LanceError::TableUpdateError`] if the metadata table does not exist and could not be
+    ///   created.
+    pub async fn update_indices(&self) -> Result<(), LanceError> {
+        let db = self.connect().await?;
+        let tbl = db.open_table(LANCE_DATA_TABLE_NAME).execute().await?;
+        tbl.optimize(OptimizeAction::Index(OptimizeOptions::default()))
+            .await?;
+
+        self.sync_table_version(&db).await
+    }
+
     /// Add the supplied missing columns to the store.
     ///
     /// # Arguments
@@ -584,11 +603,7 @@ impl VectorBackend for LanceBackend {
             .await?;
         }
 
-        // Add the rows written since the indices were last updated.
-        tbl.optimize(OptimizeAction::Index(OptimizeOptions::default()))
-            .await?;
-
-        self.sync_table_version(&db).await
+        self.update_indices().await
     }
 
     /// Connect to the Lance database and add the embedding `embedding_name` to the database's
@@ -1069,6 +1084,9 @@ impl VectorBackend for LanceBackend {
     /// Update the rows in the store that match ones in `batch`, ignoring new rows. Columns
     /// missing from `batch` keep their values.
     ///
+    /// LanceDB drops the updated rows from the indices, even if no indexed column changed. Call
+    /// [`LanceBackend::update_indices`] afterwards to add them back.
+    ///
     /// # Arguments
     ///
     /// * `batch` - A [`RecordBatch`] of items with the new data.
@@ -1107,11 +1125,6 @@ impl VectorBackend for LanceBackend {
         merge.when_matched_update_all(None);
         merge
             .execute(Box::new(reader))
-            .await
-            .map_err(|e| LanceError::TableUpdateError(e.to_string()))?;
-
-        // The merge drops the updated rows from the indices, even if no indexed column changed.
-        tbl.optimize(OptimizeAction::Index(OptimizeOptions::default()))
             .await
             .map_err(|e| LanceError::TableUpdateError(e.to_string()))?;
 
@@ -1822,9 +1835,10 @@ mod tests {
         let indices = tbl.list_indices().await.unwrap();
         test_eq!(indices.len(), 2);
 
-        // Updating rows keeps them in the indices.
+        // Updated rows drop out of the indices until the indices are updated.
         let updated = record_batch.project(&[0, 1]).unwrap();
         test_ok!(backend.update_existing_rows(updated, &["id"]).await);
+        test_ok!(backend.update_indices().await);
 
         // The backend writes through its own connection, so refresh this handle to see the changes.
         tbl.checkout_latest().await.unwrap();
