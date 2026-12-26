@@ -461,13 +461,6 @@ pub(crate) mod test_support {
     /// Create a context with mock LLM responses and no event sender.
     /// Tests that inspect output can install an event sender on the returned context.
     pub(crate) fn create_test_context(llm_responses: Vec<String>) -> Context {
-        let schema = arrow_schema::Schema::new(vec![
-            arrow_schema::Field::new("library_key", arrow_schema::DataType::Utf8, false),
-            arrow_schema::Field::new("title", arrow_schema::DataType::Utf8, false),
-            arrow_schema::Field::new("file_path", arrow_schema::DataType::Utf8, false),
-            arrow_schema::Field::new("pdf_text", arrow_schema::DataType::Utf8, false),
-        ]);
-
         let config = get_config(MockConfig {
             responses: llm_responses,
         });
@@ -477,7 +470,7 @@ pub(crate) mod test_support {
         Context {
             state: State::default(),
             event_tx: None,
-            store: LanceZoteroStore::from_schema(embedding_config, schema.into()),
+            store: LanceZoteroStore::from_embedding_config(embedding_config),
             config,
             path_options: PathOptions::default(),
         }

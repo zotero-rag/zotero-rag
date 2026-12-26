@@ -56,7 +56,7 @@ pub trait ZoteroStore: Send + Sync {
     -> Result<Vec<ZoteroItem>, Self::StoreError>;
     /// Deletes the items with the given keys from the store.
     async fn delete_by_library_keys(&self, keys: &[String]) -> Result<(), Self::StoreError>;
-    /// Deletes duplicate items from the store based on their title. Returns the number of items
-    /// deleted.
+    /// Deletes duplicate papers from the store based on their title. If several papers share a title,
+    /// all PDFs of one of them are kept. Returns the number of items deleted.
     async fn dedup_by_title(&self) -> Result<usize, Self::StoreError>;
 }
