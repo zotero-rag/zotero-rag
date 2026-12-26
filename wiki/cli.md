@@ -124,6 +124,7 @@ PDF text. `LanceZoteroStore` reads the database location from `LANCEDB_URI`.
 
 - If Zotero cannot be read or has no items, `migrate` logs a warning and leaves the version unrecorded, so the next start tries again. Until then, each PDF counts as its own paper.
 - If the store is newer than this `zqa` supports, or the migration fails, startup returns `CLIError::MigrationError` and no commands run.
+- If the migration succeeds but the search indices cannot be updated, `open_store` sends a `Warning` event and startup continues. Searches are slower until `/index` succeeds.
 
 To change the schema, increase `SCHEMA_VERSION` and add a step to `migrate`. An interrupted step runs again at the next start, so it must be safe to run twice.
 

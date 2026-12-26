@@ -238,6 +238,9 @@ pub(crate) fn store_or_placeholder(config: &Config) -> LanceZoteroStore {
 
 /// Build the store for the final config, and migrate it if an earlier version of `zqa` created it.
 ///
+/// If the migration succeeds but the search indices cannot be updated, this sends an
+/// [`EngineEvent::Warning`] and still returns the store.
+///
 /// # Arguments
 ///
 /// * `context` - The context after startup, whose config and library path are used.
@@ -250,12 +253,25 @@ pub(crate) fn store_or_placeholder(config: &Config) -> LanceZoteroStore {
 ///
 /// * [`CLIError::ConfigError`] if the config has no section for its embedding provider.
 /// * [`CLIError::MigrationError`] if the store could not be migrated. Commands must not run on it.
+/// * [`CLIError::ChannelSendError`] if the event receiver is closed.
 pub(crate) async fn open_store(context: &Context) -> Result<LanceZoteroStore, CLIError> {
     let store = LanceZoteroStore::from_config(&context.config)?;
-    store
+    let migrated = store
         .migrate(context.path_options.library_path.as_deref())
         .await
         .map_err(|e| CLIError::MigrationError(e.to_string()))?;
+
+    // The migrated rows are already saved and searches still find them, so a failure here should
+    // not keep the user out.
+    if migrated && let Err(e) = store.update_indices().await {
+        context
+            .emit(EngineEvent::Warning {
+                message: format!(
+                    "Could not update the search indexes, so searches may be slower. Run /index to try again. {e}\n"
+                ),
+            })
+            .await?;
+    }
 
     Ok(store)
 }
@@ -436,7 +452,16 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // Replace the placeholder from `store_or_placeholder` with the store for the final config.
-    context.store = open_store(&context).await?;
+    let (store, _) = render_while(
+        open_store(&context),
+        &mut event_rx,
+        &mut std::io::stdin().lock(),
+        &mut startup_out,
+        &mut stderr(),
+        &mut TerminalProgress::new(),
+    )
+    .await?;
+    context.store = store?;
 
     if let Some(command) = args.command {
         // Render the command's events to `stderr`, so `stdout` carries only its result.
