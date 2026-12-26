@@ -86,4 +86,4 @@ Each provider has a typed config struct (e.g., `AnthropicConfig`, `OpenAIConfig`
 
 ## MSRV
 
-Rust **1.91** (edition 2024).
+Rust **1.95** (edition 2024).

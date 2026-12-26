@@ -221,12 +221,16 @@ fn is_lock_error(e: &rusqlite::Error) -> bool {
 /// Metadata for items in the Zotero library.
 #[derive(Debug, Clone, Serialize)]
 pub struct ZoteroItemMetadata {
+    /// Zotero key of the PDF attachment. This is unique to each PDF.
     pub library_key: String,
     pub title: String,
     pub file_path: PathBuf,
     pub authors: Option<Vec<String>>,
+    /// Zotero key of the paper that the PDF is attached to. PDFs of the same paper share it.
     pub parent_key: String,
+    /// Hash of the PDF file as recorded by Zotero, or `None` if Zotero has not recorded one.
     pub file_hash: Option<String>,
+    /// Title of the attachment itself, such as "Full Text PDF". The paper's title is in `title`.
     pub attachment_title: Option<String>,
 }
 

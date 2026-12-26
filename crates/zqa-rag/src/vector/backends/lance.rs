@@ -1139,7 +1139,10 @@ impl VectorBackend for LanceBackend {
     ///
     /// # Errors
     ///
-    /// Returns a [`LanceError`] if the metadata table cannot be created or read.
+    /// * [`LanceError::Other`] if the DB could not be connected to, or the metadata table could not be
+    ///   read.
+    /// * [`LanceError::TableUpdateError`] if the metadata table does not exist and could not be
+    ///   created.
     async fn schema_version(&self) -> Result<Option<i64>, Self::Error> {
         let db = self.connect().await?;
         ensure_metadata_table(&db, &self.config).await?;
@@ -1163,7 +1166,10 @@ impl VectorBackend for LanceBackend {
     ///
     /// # Errors
     ///
-    /// Returns a [`LanceError`] if the metadata table cannot be updated.
+    /// * [`LanceError::Other`] if the DB could not be connected to, or the metadata table could not be
+    ///   opened or updated.
+    /// * [`LanceError::TableUpdateError`] if the metadata table does not exist and could not be
+    ///   created.
     async fn set_schema_version(&self, version: i64) -> Result<(), Self::Error> {
         let db = self.connect().await?;
         ensure_metadata_table(&db, &self.config).await?;
