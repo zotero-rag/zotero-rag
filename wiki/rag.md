@@ -182,7 +182,7 @@ takes another.
 
 `schema_version` and `set_schema_version` read and record the version of the application's schema. A store that has never had one returns `None`. `LanceBackend` keeps the version in a `schema_version` column of the metadata table, and `LanceBackend::with_schema_version` sets the version to record when the backend creates the data table. The application decides what each version means and runs the migrations. [The CLI](/cli.md) describes the ones `zqa` has.
 
-`update_existing_rows` updates matching rows and ignores the rest of the batch. The batch can leave columns out, so callers can change metadata without recomputing embeddings.
+`update_existing_rows` updates matching rows and ignores the rest of the batch. The batch can leave columns out, so callers can change metadata without recomputing embeddings. `LanceBackend` also updates the existing indices afterwards, because LanceDB drops the updated rows from them.
 
 # Storage operations
 

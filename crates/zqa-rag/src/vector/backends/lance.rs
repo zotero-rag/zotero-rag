@@ -18,7 +18,7 @@ use lancedb::database::CreateTableMode;
 use lancedb::embeddings::EmbeddingDefinition;
 use lancedb::index::scalar::FtsIndexBuilder;
 use lancedb::query::{ExecutableQuery, QueryBase};
-use lancedb::table::NewColumnTransform;
+use lancedb::table::{NewColumnTransform, OptimizeAction, OptimizeOptions};
 use lancedb::{Connection, Error as LanceDbError, connect};
 use thiserror::Error;
 
@@ -584,11 +584,11 @@ impl VectorBackend for LanceBackend {
             .await?;
         }
 
-        self.sync_table_version(&db).await?;
+        // Add the rows written since the indices were last updated.
+        tbl.optimize(OptimizeAction::Index(OptimizeOptions::default()))
+            .await?;
 
-        // If both indices already existed before this run, they could be optimized here
-        // but optimization is optional and can be done separately.
-        Ok(())
+        self.sync_table_version(&db).await
     }
 
     /// Connect to the Lance database and add the embedding `embedding_name` to the database's
@@ -1107,6 +1107,11 @@ impl VectorBackend for LanceBackend {
         merge.when_matched_update_all(None);
         merge
             .execute(Box::new(reader))
+            .await
+            .map_err(|e| LanceError::TableUpdateError(e.to_string()))?;
+
+        // The merge drops the updated rows from the indices, even if no indexed column changed.
+        tbl.optimize(OptimizeAction::Index(OptimizeOptions::default()))
             .await
             .map_err(|e| LanceError::TableUpdateError(e.to_string()))?;
 
@@ -1797,7 +1802,7 @@ mod tests {
         let backend =
             LanceBackend::new(embedding_config, record_batch.schema(), "text".into()).with_uri(uri);
         let db = backend.connect().await.unwrap();
-        db.create_table(LANCE_DATA_TABLE_NAME, vec![record_batch])
+        db.create_table(LANCE_DATA_TABLE_NAME, vec![record_batch.clone()])
             .execute()
             .await
             .unwrap();
@@ -1809,9 +1814,40 @@ mod tests {
         let result = backend.create_or_update_indices("text", "embeddings").await;
         test_ok!(result);
 
-        // Second call should be idempotent when indices already exist.
+        let tbl = db
+            .open_table(LANCE_DATA_TABLE_NAME)
+            .execute()
+            .await
+            .unwrap();
+        let indices = tbl.list_indices().await.unwrap();
+        test_eq!(indices.len(), 2);
+
+        // Updating rows keeps them in the indices.
+        let updated = record_batch.project(&[0, 1]).unwrap();
+        test_ok!(backend.update_existing_rows(updated, &["id"]).await);
+
+        // The backend writes through its own connection, so refresh this handle to see the changes.
+        tbl.checkout_latest().await.unwrap();
+
+        for index in &indices {
+            let stats = tbl.index_stats(&index.name).await.unwrap().unwrap();
+            test_eq!(stats.num_unindexed_rows, 0);
+        }
+
+        // Second call should index the rows added since the first.
+        tbl.add(vec![record_batch.slice(0, 10)])
+            .execute()
+            .await
+            .unwrap();
         let result = backend.create_or_update_indices("text", "embeddings").await;
         test_ok!(result);
+
+        tbl.checkout_latest().await.unwrap();
+
+        for index in &indices {
+            let stats = tbl.index_stats(&index.name).await.unwrap().unwrap();
+            test_eq!(stats.num_unindexed_rows, 0);
+        }
     }
 
     #[tokio::test]
