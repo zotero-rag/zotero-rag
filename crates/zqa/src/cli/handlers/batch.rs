@@ -499,8 +499,8 @@ async fn handle_successful_batch_results(
 ///
 /// # Errors
 ///
-/// * `CLIError::CommandError` if an item needs Zotero and it cannot be read. Inserting the item
-///   anyway would keep it from being grouped with the other PDFs of its paper.
+/// * `CLIError::CommandError` if an item needs Zotero and it cannot be read or has no items.
+///   Inserting the item anyway would keep it from being grouped with the other PDFs of its paper.
 fn to_zotero_items(
     items: &[&BatchItem],
     library_path: Option<&Path>,
