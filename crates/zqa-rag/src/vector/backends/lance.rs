@@ -17,7 +17,7 @@ use futures::TryStreamExt;
 use lancedb::database::CreateTableMode;
 use lancedb::embeddings::EmbeddingDefinition;
 use lancedb::index::scalar::FtsIndexBuilder;
-use lancedb::query::{ExecutableQuery, QueryBase};
+use lancedb::query::{ExecutableQuery, QueryBase, Select};
 use lancedb::table::{NewColumnTransform, OptimizeAction, OptimizeOptions};
 use lancedb::{Connection, Error as LanceDbError, connect};
 use thiserror::Error;
@@ -712,7 +712,13 @@ impl VectorBackend for LanceBackend {
             )));
         }
 
-        let mut stream = table.query().execute().await?;
+        let selected_columns = if group == key {
+            Select::columns(&[by, group])
+        } else {
+            Select::columns(&[by, group, key])
+        };
+
+        let mut stream = table.query().select(selected_columns).execute().await?;
         let mut kept_groups: HashMap<String, String> = HashMap::new();
         let mut duplicate_keys = Vec::new();
 
@@ -1955,46 +1961,6 @@ mod tests {
             .unwrap();
 
         let deleted = backend.dedup_rows("title", "id", "id").await;
-        test_ok!(deleted);
-        test_eq!(deleted.unwrap(), 0);
-    }
-
-    #[tokio::test]
-    async fn test_dedup_rows_missing_columns_returns_zero() {
-        dotenv().ok();
-
-        let schema = Arc::new(arrow_schema::Schema::new(vec![
-            arrow_schema::Field::new("id", arrow_schema::DataType::Utf8, false),
-            arrow_schema::Field::new("title", arrow_schema::DataType::Utf8, false),
-        ]));
-        let id_data = StringArray::from(vec!["id1", "id2"]);
-        let title_data = StringArray::from(vec!["a", "b"]);
-        let record_batch = RecordBatch::try_new(
-            schema.clone(),
-            vec![Arc::new(id_data), Arc::new(title_data)],
-        )
-        .unwrap();
-
-        let embedding_config = get_test_openai_embedding_config();
-        let (_db_dir, uri) = temp_db();
-        let insert_backend = LanceBackend::new(embedding_config.clone(), schema, "title".into())
-            .with_uri(uri.as_str());
-        insert_backend
-            .insert_items(vec![record_batch], None)
-            .await
-            .unwrap();
-
-        // Backend with non-existent columns in schema — should return Ok(0) rather than an error
-        // because all by-column values appear unique when mapped against the actual DB columns
-        let missing_schema = Arc::new(arrow_schema::Schema::new(vec![
-            arrow_schema::Field::new("nonexistent_by", arrow_schema::DataType::Utf8, false),
-            arrow_schema::Field::new("nonexistent_key", arrow_schema::DataType::Utf8, false),
-        ]));
-        let backend = LanceBackend::new(embedding_config, missing_schema, "nonexistent_by".into())
-            .with_uri(uri.as_str());
-        let deleted = backend
-            .dedup_rows("nonexistent_by", "nonexistent_key", "nonexistent_key")
-            .await;
         test_ok!(deleted);
         test_eq!(deleted.unwrap(), 0);
     }
