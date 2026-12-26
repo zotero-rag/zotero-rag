@@ -516,6 +516,13 @@ fn to_zotero_items(
             .into_iter()
             .map(|metadata| (metadata.library_key.clone(), metadata))
             .collect();
+
+        // As in `migrate_to_v1`, an empty library more likely means that the library path is wrong.
+        if library.is_empty() {
+            return Err(CLIError::CommandError(
+                "Found no items in Zotero, which is needed to import this batch. Nothing was imported, so you can run /batch check again.".into(),
+            ));
+        }
     }
 
     Ok(items
