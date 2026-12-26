@@ -77,7 +77,8 @@ pub trait VectorBackend: Send + Sync {
 
     /// Delete groups of rows that duplicate another group. When several groups share a `by` value,
     /// all rows of the first one found are kept, and the rows of the others with that value are
-    /// deleted. Rows of the same group are never duplicates of each other.
+    /// deleted. Rows of the same group are never duplicates of each other. All three columns must
+    /// be non-null strings.
     ///
     /// # Arguments
     ///
