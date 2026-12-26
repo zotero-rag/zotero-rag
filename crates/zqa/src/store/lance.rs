@@ -574,14 +574,26 @@ impl ZoteroStore for LanceZoteroStore {
             .map_err(Into::into)
     }
 
-    /// Deduplicates items in the store by title, keeping the first occurrence.
+    /// Deletes duplicate papers by title, keeping all PDFs of the first paper found.
     ///
     /// # Errors
     ///
-    /// Returns a [`CLIError`] if the deduplication fails.
+    /// * [`CLIError::CommandError`] if [`LanceZoteroStore::migrate`] has not filled in the parent keys
+    ///   yet. PDFs of the same paper can't be told apart from duplicates until then.
+    /// * [`CLIError::LanceError`] if the deduplication fails.
     async fn dedup_by_title(&self) -> Result<usize, Self::StoreError> {
+        if self.exists().await && self.backend.schema_version().await?.is_none() {
+            return Err(CLIError::CommandError(
+                "The index does not know which PDFs belong to the same paper yet. Make sure that zqa can read your Zotero library, then restart it.".into(),
+            ));
+        }
+
         self.backend
-            .dedup_rows(DbFields::Title.as_ref(), DbFields::LibraryKey.as_ref())
+            .dedup_rows(
+                DbFields::Title.as_ref(),
+                DbFields::ParentKey.as_ref(),
+                DbFields::LibraryKey.as_ref(),
+            )
             .await
             .map_err(Into::into)
     }
@@ -662,6 +674,11 @@ mod tests {
             test_eq!(store.backend.schema_version().await.unwrap(), None);
             let stored = store.existing_item_metadata().await.unwrap();
             test_eq!(stored[0].parent_key, known.library_key);
+
+            assert!(matches!(
+                store.dedup_by_title().await,
+                Err(CLIError::CommandError(_))
+            ));
         }
 
         assert!(store.migrate(library).await.unwrap());

@@ -122,11 +122,15 @@ PDF text. `LanceZoteroStore` reads the database location from `LANCEDB_URI`.
 
 `LanceZoteroStore::migrate` runs at startup, before any command. If the store's version is lower than `SCHEMA_VERSION`, it runs the missing steps and then records the new version. Migrating to version 1 adds the last four columns and fills them in from Zotero without recomputing embeddings.
 
-- If Zotero cannot be read or has no items, `migrate` logs a warning and leaves the version unrecorded, so the next start tries again. Until then, each PDF counts as its own paper.
+- If Zotero cannot be read or has no items, `migrate` logs a warning and leaves the version unrecorded, so the next start tries again. Until then, each PDF counts as its own paper, and `/dedup` refuses to run because it could delete PDFs of the same paper.
 - If the store is newer than this `zqa` supports, or the migration fails, startup returns `CLIError::MigrationError` and no commands run.
 - If the migration succeeds but the search indices cannot be updated, `open_store` sends a `Warning` event and startup continues. Searches are slower until `/index` succeeds.
 
 To change the schema, increase `SCHEMA_VERSION` and add a step to `migrate`. An interrupted step runs again at the next start, so it must be safe to run twice.
+
+# Deduplication
+
+`/dedup` compares papers by title. If several Zotero items share a title, it keeps every PDF of the first one it finds and deletes the rows of the others. Two PDFs of the same item (the same `parent_key`) are never duplicates.
 
 # Query execution
 

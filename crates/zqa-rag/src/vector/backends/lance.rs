@@ -1,7 +1,7 @@
 //! LanceDB vector backend implementation.
 
 use core::fmt;
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -670,12 +670,14 @@ impl VectorBackend for LanceBackend {
         Ok(())
     }
 
-    /// Deduplicate rows in the LanceDB table based on a 'by' column, keeping only the first
-    /// occurrence of each unique 'by' value and deleting the duplicates.
+    /// Delete groups of rows in the LanceDB table that duplicate another group. When several groups
+    /// share a `by` value, all rows of the first one found are kept, and the rows of the others with
+    /// that value are deleted.
     ///
     /// # Arguments
     ///
     /// * `by` - Column name to deduplicate by
+    /// * `group` - Column name that identifies a row's group
     /// * `key` - Column name to use as the key for deletion
     ///
     /// # Returns
@@ -687,9 +689,9 @@ impl VectorBackend for LanceBackend {
     /// * `LanceError::InvalidStateError` if the table cannot be opened
     /// * `LanceError::ConnectionError` if the database connection fails
     /// * `LanceError::InvalidStateError` if the table doesn't exist
-    /// * `LanceError::ParameterError` if the key column is not found in the rows
+    /// * `LanceError::ParameterError` if one of the columns is not in the schema
     /// * `LanceError::Other` for other LanceDB errors
-    async fn dedup_rows(&self, by: &str, key: &str) -> Result<usize, Self::Error> {
+    async fn dedup_rows(&self, by: &str, group: &str, key: &str) -> Result<usize, Self::Error> {
         let db = self.connect().await?;
         let table = db
             .open_table(LANCE_DATA_TABLE_NAME)
@@ -701,23 +703,32 @@ impl VectorBackend for LanceBackend {
                 ))
             })?;
 
-        if self.schema.column_with_name(by).is_none() || self.schema.column_with_name(key).is_none()
+        if let Some(missing) = [by, group, key]
+            .into_iter()
+            .find(|column| self.schema.column_with_name(column).is_none())
         {
             return Err(LanceError::ParameterError(format!(
-                "column '{by}' or '{key}' not found in schema"
+                "column '{missing}' not found in schema"
             )));
         }
 
         let mut stream = table.query().execute().await?;
-        let mut seen_by_values = HashSet::new();
+        let mut kept_groups: HashMap<String, String> = HashMap::new();
         let mut duplicate_keys = Vec::new();
 
         while let Some(batch) = stream.try_next().await? {
             let by_values = get_column_from_batch(&batch, by);
+            let group_values = get_column_from_batch(&batch, group);
             let key_values = get_column_from_batch(&batch, key);
 
-            for (by_val, key_val) in by_values.into_iter().zip(key_values) {
-                if !seen_by_values.insert(by_val) {
+            for ((by_val, group_val), key_val) in
+                by_values.into_iter().zip(group_values).zip(key_values)
+            {
+                let kept_group = kept_groups
+                    .entry(by_val)
+                    .or_insert_with(|| group_val.clone());
+
+                if *kept_group != group_val {
                     duplicate_keys.push(key_val);
                 }
             }
@@ -1877,13 +1888,20 @@ mod tests {
         let schema = Arc::new(arrow_schema::Schema::new(vec![
             arrow_schema::Field::new("id", arrow_schema::DataType::Utf8, false),
             arrow_schema::Field::new("title", arrow_schema::DataType::Utf8, false),
+            arrow_schema::Field::new("parent", arrow_schema::DataType::Utf8, false),
         ]));
-        // "dup_title" appears twice — one duplicate should be removed
+        // Parents "p2" and "p3" share a title, so the row of "p3" is a duplicate. Both rows of "p2"
+        // should stay.
         let id_data = StringArray::from(vec!["id1", "id2", "id3", "id4"]);
-        let title_data = StringArray::from(vec!["unique_a", "dup_title", "unique_b", "dup_title"]);
+        let title_data = StringArray::from(vec!["unique", "dup_title", "dup_title", "dup_title"]);
+        let parent_data = StringArray::from(vec!["p1", "p2", "p3", "p2"]);
         let record_batch = RecordBatch::try_new(
             schema.clone(),
-            vec![Arc::new(id_data), Arc::new(title_data)],
+            vec![
+                Arc::new(id_data),
+                Arc::new(title_data),
+                Arc::new(parent_data),
+            ],
         )
         .unwrap();
 
@@ -1896,14 +1914,19 @@ mod tests {
             .await
             .unwrap();
 
-        let deleted = backend.dedup_rows("title", "id").await;
+        let deleted = backend.dedup_rows("title", "parent", "id").await;
         test_ok!(deleted);
         test_eq!(deleted.unwrap(), 1);
 
-        // Verify 3 rows remain after dedup
-        let remaining = backend.get_items(&["id".to_string()]).await.unwrap();
-        let total_rows: usize = remaining.iter().map(RecordBatch::num_rows).sum();
-        test_eq!(total_rows, 3);
+        let mut remaining: Vec<String> = backend
+            .get_items(&["id".to_string()])
+            .await
+            .unwrap()
+            .iter()
+            .flat_map(|batch| get_column_from_batch(batch, "id"))
+            .collect();
+        remaining.sort();
+        test_eq!(remaining, vec!["id1", "id2", "id4"]);
     }
 
     #[tokio::test]
@@ -1931,7 +1954,7 @@ mod tests {
             .await
             .unwrap();
 
-        let deleted = backend.dedup_rows("title", "id").await;
+        let deleted = backend.dedup_rows("title", "id", "id").await;
         test_ok!(deleted);
         test_eq!(deleted.unwrap(), 0);
     }
@@ -1970,7 +1993,7 @@ mod tests {
         let backend = LanceBackend::new(embedding_config, missing_schema, "nonexistent_by".into())
             .with_uri(uri.as_str());
         let deleted = backend
-            .dedup_rows("nonexistent_by", "nonexistent_key")
+            .dedup_rows("nonexistent_by", "nonexistent_key", "nonexistent_key")
             .await;
         test_ok!(deleted);
         test_eq!(deleted.unwrap(), 0);

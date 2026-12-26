@@ -75,17 +75,21 @@ pub trait VectorBackend: Send + Sync {
     ///   `col` column.
     async fn delete_rows(&self, col: &str, keys: &[String]) -> Result<(), Self::Error>;
 
-    /// Deduplicate rows in the database based on the given column and key.
+    /// Delete groups of rows that duplicate another group. When several groups share a `by` value,
+    /// all rows of the first one found are kept, and the rows of the others with that value are
+    /// deleted. Rows of the same group are never duplicates of each other.
     ///
     /// # Arguments
     ///
     /// * `by` - The column to deduplicate rows by.
-    /// * `key` - The column to use as the key for deletion.
+    /// * `group` - The column that identifies a row's group. Pass `key` to treat each row as its own
+    ///   group.
+    /// * `key` - The column to use as the key for deletion. Its values must be unique.
     ///
     /// # Returns
     ///
     /// The number of rows deleted.
-    async fn dedup_rows(&self, by: &str, key: &str) -> Result<usize, Self::Error>;
+    async fn dedup_rows(&self, by: &str, group: &str, key: &str) -> Result<usize, Self::Error>;
 
     /// Get all items from the database.
     ///
