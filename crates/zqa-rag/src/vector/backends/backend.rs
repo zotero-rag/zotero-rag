@@ -75,9 +75,9 @@ pub trait VectorBackend: Send + Sync {
     ///   `col` column.
     async fn delete_rows(&self, col: &str, keys: &[String]) -> Result<(), Self::Error>;
 
-    /// Delete groups of rows that duplicate another group. When several groups share a `by` value,
-    /// all rows of the first one found are kept, and the rows of the others with that value are
-    /// deleted. Rows of the same group are never duplicates of each other. All three columns must
+    /// Delete groups of rows that duplicate other groups. A group is a duplicate if groups found
+    /// before it, and kept, already have all of its `by` values. Each group is kept or deleted as a
+    /// whole, so rows of the same group are never duplicates of each other. All three columns must
     /// be non-null strings.
     ///
     /// # Arguments

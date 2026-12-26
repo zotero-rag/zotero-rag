@@ -1,7 +1,7 @@
 //! LanceDB vector backend implementation.
 
 use core::fmt;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -670,9 +670,9 @@ impl VectorBackend for LanceBackend {
         Ok(())
     }
 
-    /// Delete groups of rows in the LanceDB table that duplicate another group. When several groups
-    /// share a `by` value, all rows of the first one found are kept, and the rows of the others with
-    /// that value are deleted.
+    /// Delete groups of rows in the LanceDB table that duplicate other groups. A group is a duplicate
+    /// if groups found before it, and kept, already have all of its `by` values. Each group is kept
+    /// or deleted as a whole.
     ///
     /// # Arguments
     ///
@@ -719,8 +719,9 @@ impl VectorBackend for LanceBackend {
         };
 
         let mut stream = table.query().select(selected_columns).execute().await?;
-        let mut kept_groups: HashMap<String, String> = HashMap::new();
-        let mut duplicate_keys = Vec::new();
+        let mut group_indices: HashMap<String, usize> = HashMap::new();
+        // The `by` values and keys of each group, in the order the groups were found.
+        let mut groups: Vec<(HashSet<String>, Vec<String>)> = Vec::new();
 
         while let Some(batch) = stream.try_next().await? {
             let by_values = get_column_from_batch(&batch, by);
@@ -730,13 +731,25 @@ impl VectorBackend for LanceBackend {
             for ((by_val, group_val), key_val) in
                 by_values.into_iter().zip(group_values).zip(key_values)
             {
-                let kept_group = kept_groups
-                    .entry(by_val)
-                    .or_insert_with(|| group_val.clone());
-
-                if *kept_group != group_val {
-                    duplicate_keys.push(key_val);
+                let index = *group_indices.entry(group_val).or_insert(groups.len());
+                if index == groups.len() {
+                    groups.push(Default::default());
                 }
+
+                let (by_values, keys) = &mut groups[index];
+                by_values.insert(by_val);
+                keys.push(key_val);
+            }
+        }
+
+        let mut kept_by_values = HashSet::new();
+        let mut duplicate_keys = Vec::new();
+
+        for (by_values, keys) in groups {
+            if by_values.is_subset(&kept_by_values) {
+                duplicate_keys.extend(keys);
+            } else {
+                kept_by_values.extend(by_values);
             }
         }
 
@@ -1897,10 +1910,17 @@ mod tests {
             arrow_schema::Field::new("parent", arrow_schema::DataType::Utf8, false),
         ]));
         // Parents "p2" and "p3" share a title, so the row of "p3" is a duplicate. Both rows of "p2"
-        // should stay.
-        let id_data = StringArray::from(vec!["id1", "id2", "id3", "id4"]);
-        let title_data = StringArray::from(vec!["unique", "dup_title", "dup_title", "dup_title"]);
-        let parent_data = StringArray::from(vec!["p1", "p2", "p3", "p2"]);
+        // should stay. So should both rows of "p4", since only one of its titles is a duplicate.
+        let id_data = StringArray::from(vec!["id1", "id2", "id3", "id4", "id5", "id6"]);
+        let title_data = StringArray::from(vec![
+            "unique",
+            "dup_title",
+            "dup_title",
+            "dup_title",
+            "dup_title",
+            "renamed",
+        ]);
+        let parent_data = StringArray::from(vec!["p1", "p2", "p3", "p2", "p4", "p4"]);
         let record_batch = RecordBatch::try_new(
             schema.clone(),
             vec![
@@ -1932,7 +1952,7 @@ mod tests {
             .flat_map(|batch| get_column_from_batch(batch, "id"))
             .collect();
         remaining.sort();
-        test_eq!(remaining, vec!["id1", "id2", "id4"]);
+        test_eq!(remaining, vec!["id1", "id2", "id4", "id5", "id6"]);
     }
 
     #[tokio::test]
