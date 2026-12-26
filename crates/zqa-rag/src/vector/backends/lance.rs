@@ -712,6 +712,7 @@ impl VectorBackend for LanceBackend {
             )));
         }
 
+        // Lance rejects a projection with duplicate column names
         let selected_columns = if group == key {
             Select::columns(&[by, group])
         } else {
