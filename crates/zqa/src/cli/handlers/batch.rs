@@ -351,6 +351,7 @@ fn update_hash_cache(
 ///     * writing out the serialized data failed
 /// * `CLIError::SerializationError` if JSON serialization failed.
 /// * `CLIError::ChannelSendError` if the event receiver is closed.
+/// * `CLIError::CommandError` if Zotero cannot be read or the library is empty.
 #[allow(clippy::too_many_lines)]
 async fn handle_successful_batch_results(
     ctx: &mut Context,
@@ -661,6 +662,7 @@ async fn retry_items(ctx: &mut Context, items: Vec<BatchItem>) -> Result<(), CLI
 /// * `CLIError::SerializationError` if JSON serialization failed.
 /// * `CLIError::ChannelSendError` if the event receiver is closed.
 /// * `CLIError::ChannelRecvError` if the frontend drops a prompt without replying.
+/// * `CLIError::CommandError` if Zotero cannot be read or the library is empty.
 #[allow(clippy::too_many_lines)]
 async fn prompt_and_fetch_batch_results(
     ctx: &mut Context,
