@@ -182,8 +182,9 @@ impl LanceZoteroStore {
     ///
     /// # Errors
     ///
-    /// Returns a [`CLIError`] if the store is newer than this version of `zqa` supports, or if it
-    /// cannot be read or updated.
+    /// * [`CLIError::LanceError`] if the store is newer than this version of `zqa` supports, or if it
+    ///   cannot be read or updated.
+    /// * [`CLIError::ArrowError`] if the Zotero metadata cannot be converted to a `RecordBatch`.
     pub(crate) async fn migrate(&self, library_path: Option<&Path>) -> Result<bool, CLIError> {
         if !self.exists().await {
             return Ok(false);
@@ -223,7 +224,8 @@ impl LanceZoteroStore {
     ///
     /// # Errors
     ///
-    /// Returns a [`CLIError`] if the table cannot be read or updated.
+    /// * [`CLIError::LanceError`] if the table cannot be read or updated.
+    /// * [`CLIError::ArrowError`] if the Zotero metadata cannot be converted to a `RecordBatch`.
     async fn migrate_to_v1(&self, library_path: Option<&Path>) -> Result<bool, CLIError> {
         // The columns may already exist from a run that could not read Zotero, so fill them in
         // whether or not any were added.
