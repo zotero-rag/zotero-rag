@@ -122,7 +122,7 @@ PDF text. `LanceZoteroStore` reads the database location from `LANCEDB_URI`.
 
 `LanceZoteroStore::migrate` runs at startup, before any command. If the store's version is lower than `SCHEMA_VERSION`, it runs the missing steps and then records the new version. Migrating to version 1 adds the last four columns and fills them in from Zotero without recomputing embeddings.
 
-- If Zotero cannot be read, `migrate` logs a warning and leaves the version unrecorded, so the next start tries again. Until then, each PDF counts as its own paper.
+- If Zotero cannot be read or has no items, `migrate` logs a warning and leaves the version unrecorded, so the next start tries again. Until then, each PDF counts as its own paper.
 - If the store is newer than this `zqa` supports, or the migration fails, startup returns `CLIError::MigrationError` and no commands run.
 
 To change the schema, increase `SCHEMA_VERSION` and add a step to `migrate`. An interrupted step runs again at the next start, so it must be safe to run twice.

@@ -205,7 +205,7 @@ impl LanceZoteroStore {
     /// Add the parent key, file hash, attachment title and generation columns, and fill them in from
     /// Zotero. No embeddings are recomputed.
     ///
-    /// Until Zotero can be read, each item is its own parent, with no file hash or attachment title.
+    /// Until they are filled in, each item is its own parent, with no file hash or attachment title.
     ///
     /// # Arguments
     ///
@@ -213,7 +213,7 @@ impl LanceZoteroStore {
     ///
     /// # Returns
     ///
-    /// `false` if the columns exist but Zotero could not be read to fill them in.
+    /// `false` if the columns exist but Zotero could not be read, or had no items, to fill them in.
     ///
     /// # Errors
     ///
@@ -231,6 +231,12 @@ impl LanceZoteroStore {
             .await?;
 
         let items = match parse_library_metadata(library_path, None, None) {
+            // An empty library more likely means that the library path is wrong, or that Zotero has
+            // not synced yet, so wait for a start that finds items.
+            Ok(items) if items.is_empty() => {
+                log::warn!("Found no items in Zotero to fill in the new columns from");
+                return Ok(false);
+            }
             Ok(items) => items,
             Err(e) => {
                 log::warn!("Could not read Zotero to fill in the new columns: {e}");
@@ -623,14 +629,23 @@ mod tests {
         .await
         .unwrap();
 
-        // Without Zotero, the store is readable but stays unversioned, so the next start tries again.
-        store
-            .migrate(Some(Path::new("/nonexistent")))
-            .await
+        let empty_library = paths.dir.path().join("empty");
+        std::fs::create_dir(&empty_library).unwrap();
+        let empty_db = empty_library.join("zotero.sqlite");
+        std::fs::copy(library.unwrap().join("zotero.sqlite"), &empty_db).unwrap();
+        rusqlite::Connection::open(&empty_db)
+            .unwrap()
+            .execute("DELETE FROM itemAttachments", [])
             .unwrap();
-        test_eq!(store.backend.schema_version().await.unwrap(), None);
-        let stored = store.existing_item_metadata().await.unwrap();
-        test_eq!(stored[0].parent_key, known.library_key);
+
+        // Without any Zotero items, the store is readable but stays unversioned, so the next start
+        // tries again.
+        for unusable in [Path::new("/nonexistent"), &empty_library] {
+            store.migrate(Some(unusable)).await.unwrap();
+            test_eq!(store.backend.schema_version().await.unwrap(), None);
+            let stored = store.existing_item_metadata().await.unwrap();
+            test_eq!(stored[0].parent_key, known.library_key);
+        }
 
         store.migrate(library).await.unwrap();
         test_eq!(store.backend.schema_version().await.unwrap(), Some(1));
