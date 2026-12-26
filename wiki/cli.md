@@ -130,7 +130,9 @@ To change the schema, increase `SCHEMA_VERSION` and add a step to `migrate`. An 
 
 # Deduplication
 
-`/dedup` compares papers by title. If several Zotero items share a title, it keeps every PDF of the first one it finds and deletes the rows of the others. Two PDFs of the same item (the same `parent_key`) are never duplicates.
+`/dedup` compares papers by title. If several Zotero items share a title, it keeps every PDF of the first one it finds and deletes the rows of the others. Two PDFs of the same item (the same `parent_key`) are never duplicates. If the PDFs of an item have different titles in the store, which can happen while `/process` is catching up on a rename, the item is deleted only if all of those titles are duplicates.
+
+The stored `parent_key` is not updated when a PDF moves to another item in Zotero, for example when you merge two items. `/dedup` still sees two papers then, and can delete one of the PDFs. The next `/process` indexes it again under the right item.
 
 # Query execution
 
