@@ -88,7 +88,9 @@ use crate::io::EngineEvent;
 use crate::state::get_state_dir;
 use crate::store::common::ZoteroStore;
 use crate::utils::arrow::library_to_arrow_with_embeddings;
-use crate::utils::library::{ZoteroItem, ZoteroItemMetadata, parse_library};
+use crate::utils::library::{
+    ZoteroItem, ZoteroItemMetadata, parse_library, parse_library_metadata,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct BatchItem {
@@ -460,10 +462,8 @@ async fn handle_successful_batch_results(
     .await?;
 
     // Build batch to insert into the LanceDB store
-    let (items, embeddings): (Vec<ZoteroItem>, Vec<Vec<f32>>) = to_insert
-        .into_iter()
-        .map(|(item, embedding)| (item.into(), embedding))
-        .unzip();
+    let (batch_items, embeddings): (Vec<&BatchItem>, Vec<Vec<f32>>) = to_insert.into_iter().unzip();
+    let items = to_zotero_items(&batch_items, ctx.path_options.library_path.as_deref())?;
 
     let embedding_config = ctx
         .config
@@ -480,6 +480,60 @@ async fn handle_successful_batch_results(
     ctx.store.create_or_update_indices().await?;
 
     persist_hash_cache(&mut cache_file, &updated_cache)
+}
+
+/// Convert batch items to [`ZoteroItem`]s, reading the parent key, file hash, and attachment title
+/// from Zotero for items whose batch file does not have them.
+///
+/// Zotero is read only if an item needs it. An item that is no longer in Zotero is its own parent.
+///
+/// # Arguments
+///
+/// * `items` - The batch items to convert.
+/// * `library_path` - An optional override for the Zotero library directory.
+///
+/// # Returns
+///
+/// The converted items, in the same order as `items`.
+///
+/// # Errors
+///
+/// * `CLIError::CommandError` if an item needs Zotero and it cannot be read. Inserting the item
+///   anyway would keep it from being grouped with the other PDFs of its paper.
+fn to_zotero_items(
+    items: &[&BatchItem],
+    library_path: Option<&Path>,
+) -> Result<Vec<ZoteroItem>, CLIError> {
+    let mut library: HashMap<String, ZoteroItemMetadata> = HashMap::new();
+
+    if items.iter().any(|item| item.parent_key.is_none()) {
+        library = parse_library_metadata(library_path, None, None)
+            .map_err(|e| {
+                CLIError::CommandError(format!(
+                    "Could not read Zotero, which is needed to import this batch. Nothing was imported, so you can run /batch check again. {e}"
+                ))
+            })?
+            .into_iter()
+            .map(|metadata| (metadata.library_key.clone(), metadata))
+            .collect();
+    }
+
+    Ok(items
+        .iter()
+        .map(|&item| {
+            let mut zotero_item = ZoteroItem::from(item);
+
+            if item.parent_key.is_none()
+                && let Some(current) = library.remove(&item.library_key)
+            {
+                zotero_item.metadata.parent_key = current.parent_key;
+                zotero_item.metadata.file_hash = current.file_hash;
+                zotero_item.metadata.attachment_title = current.attachment_title;
+            }
+
+            zotero_item
+        })
+        .collect())
 }
 
 /// Replace the contents of a locked hash-cache file and release the lock after writing.
@@ -1144,6 +1198,7 @@ pub(crate) async fn handle_batch_cmd(
 mod tests {
     use std::fs;
     use std::future::{Future, ready};
+    use std::path::Path;
 
     use chrono::{Duration, Utc};
     use serial_test::serial;
@@ -1160,13 +1215,13 @@ mod tests {
     use super::{
         BatchEmbeddingMetadata, BatchItem, CacheEntry, HashCache, get_pending_batches, get_seq_id,
         handle_batch_cancel_cmd, handle_batch_check_status_cmd, handle_batch_create_cmd,
-        prompt_and_fetch_batch_results, update_hash_cache, write_batch_metadata,
+        prompt_and_fetch_batch_results, to_zotero_items, update_hash_cache, write_batch_metadata,
     };
     use crate::common::test_support::{
-        capture_events, create_test_context, make_zotero_item, respond_to_events,
+        TestPaths, capture_events, create_test_context, make_zotero_item, respond_to_events,
     };
     use crate::io::EngineEvent;
-    use crate::utils::library::{ZoteroItem, ZoteroItemMetadata};
+    use crate::utils::library::{ZoteroItem, ZoteroItemMetadata, parse_library_metadata};
 
     /// A [`CacheEntry`] for a VoyageAI batch with the given model and sequence number.
     fn entry(model: &str, seq: usize) -> CacheEntry {
@@ -1559,6 +1614,35 @@ mod tests {
         let a: BatchItem = make_zotero_item("K", "K", "one").into();
         let b: BatchItem = make_zotero_item("K", "K", "two").into();
         assert_ne!(a.hash, b.hash);
+    }
+
+    #[test]
+    fn to_zotero_items_fills_missing_fields_from_zotero() {
+        let paths = TestPaths::new();
+        let library = paths.path_options.library_path.as_deref();
+        let missing = Some(Path::new("/nonexistent"));
+        let known = parse_library_metadata(library, None, None)
+            .unwrap()
+            .remove(0);
+
+        let item = |key: &str, parent_key: Option<&str>| BatchItem {
+            parent_key: parent_key.map(Into::into),
+            ..make_zotero_item(key, key, "text").into()
+        };
+        let old = item(&known.library_key, None);
+        let removed = item("REMOVED", None);
+        let new = item("NEW", Some("PARENT"));
+
+        let items = to_zotero_items(&[&old, &removed, &new], library).unwrap();
+        test_eq!(items[0].metadata.parent_key, known.parent_key);
+        test_eq!(items[0].metadata.file_hash, known.file_hash);
+        test_eq!(items[0].metadata.attachment_title, known.attachment_title);
+        test_eq!(items[1].metadata.parent_key, "REMOVED");
+        test_eq!(items[2].metadata.parent_key, "PARENT");
+
+        // Only items without a parent key need Zotero.
+        assert!(to_zotero_items(&[&new], missing).is_ok());
+        assert!(to_zotero_items(&[&old], missing).is_err());
     }
 
     fn make_metadata_at(when: chrono::DateTime<Utc>, items_count: usize) -> BatchEmbeddingMetadata {
