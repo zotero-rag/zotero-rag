@@ -19,9 +19,9 @@ pub struct VectorSearchStats {
 #[derive(Clone)]
 pub struct PaperMatch {
     /// The PDF of the paper that matched best.
-    pub(crate) item: ZoteroItem,
+    pub item: ZoteroItem,
     /// The paper's other stored PDFs, such as its supplementary material, whether or not they matched.
-    pub(crate) other_pdfs: Vec<ZoteroItemMetadata>,
+    pub other_pdfs: Vec<ZoteroItemMetadata>,
 }
 
 /// Shows the paper's title, authors, and item ID. If the paper has several PDFs, this names the one that
