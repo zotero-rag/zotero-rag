@@ -425,8 +425,8 @@ pub(crate) fn get_column_from_batch(batch: &RecordBatch, column: usize) -> Vec<S
 
 /// Filter `library_items` down to items that are not already stored.
 ///
-/// Presence is tested only by checking the `library_key`. Callers should [`refresh_stale_metadata`]
-/// first.
+/// Items are matched by `library_key` only, so an item that was renamed or moved in Zotero does not
+/// count as new. Use [`refresh_stale_metadata`] to update those in the store.
 ///
 /// # Arguments
 ///
@@ -458,7 +458,8 @@ pub(crate) fn filter_new_library_items(
 
 /// Assuming an existing `LanceDB` database exists, returns a list of items present in the Zotero
 /// library but not in the database. The primary use case for this is to update the DB with new
-/// items. Note that this does not take into account removed items.
+/// items. Note that this does not take into account removed items, or stored items whose metadata has
+/// changed in Zotero; the next `/process` handles both.
 ///
 /// # Arguments
 ///

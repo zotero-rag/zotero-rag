@@ -112,8 +112,10 @@ fn take_next_items(
 /// This parses the library, extracts text from each file, generates embeddings, and stores the
 /// records in LanceDB. Items that could not be embedded are not stored, so a later `/process`
 /// picks them up again. Before parsing, rows whose attachment is no longer in the Zotero library are
-/// deleted (see [`remove_stale_library_items`]); if that fails, a warning is emitted and processing
-/// continues.
+/// deleted (see [`remove_stale_library_items`]), and rows whose metadata changed in Zotero are updated
+/// without parsing the PDF again (see [`refresh_stale_metadata`]). Rows that were updated or added are
+/// then added to the existing search indices. If any of these steps fails, a warning is emitted and
+/// processing continues.
 ///
 /// # Arguments
 ///
