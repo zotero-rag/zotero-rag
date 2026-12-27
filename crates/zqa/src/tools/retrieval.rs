@@ -257,6 +257,10 @@ mod tests {
             unreachable!("search pricing does not read metadata")
         }
 
+        async fn update_item_metadata(&self, _: &[ZoteroItemMetadata]) -> Result<(), CLIError> {
+            unreachable!("search pricing does not update metadata")
+        }
+
         async fn existing_item_metadata(&self) -> Result<Vec<ZoteroItemMetadata>, CLIError> {
             unreachable!("search pricing does not read metadata")
         }

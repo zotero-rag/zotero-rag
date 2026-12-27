@@ -261,9 +261,31 @@ pub(crate) async fn open_store(context: &Context) -> Result<LanceZoteroStore, CL
         .await
         .map_err(|e| CLIError::MigrationError(e.to_string()))?;
 
-    // The migrated rows are already saved and searches still find them, so a failure here should
-    // not keep the user out.
-    if migrated && let Err(e) = store.update_indices().await {
+    if migrated {
+        update_indices_or_warn(&store, context).await?;
+    }
+
+    Ok(store)
+}
+
+/// Add rows that were just written to `store` to its search indices.
+///
+/// The rows are already saved and searches still find them without the indices, only more slowly. If
+/// the update fails, this sends an [`EngineEvent::Warning`] so that the caller can carry on.
+///
+/// # Arguments
+///
+/// * `store` - The store whose indices to update.
+/// * `context` - The context whose event sender receives the warning.
+///
+/// # Errors
+///
+/// * [`CLIError::ChannelSendError`] if the event receiver is closed.
+pub(crate) async fn update_indices_or_warn(
+    store: &LanceZoteroStore,
+    context: &Context,
+) -> Result<(), CLIError> {
+    if let Err(e) = store.update_indices().await {
         context
             .emit(EngineEvent::Warning {
                 message: format!(
@@ -273,7 +295,7 @@ pub(crate) async fn open_store(context: &Context) -> Result<LanceZoteroStore, CL
             .await?;
     }
 
-    Ok(store)
+    Ok(())
 }
 
 /// Run the startup steps every frontend needs before its first command.

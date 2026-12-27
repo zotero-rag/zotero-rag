@@ -23,7 +23,7 @@ use crate::config::Config;
 use crate::state::estimate_tokens;
 use crate::store::common::{VectorSearchStats, ZoteroStore};
 use crate::utils::arrow::{
-    DbFields, SCHEMA_VERSION, get_schema, library_to_arrow, zotero_columns_to_arrow,
+    DbFields, SCHEMA_VERSION, get_schema, item_metadata_to_arrow, library_to_arrow,
 };
 use crate::utils::library::{
     ZoteroItem, ZoteroItemMetadata, ZoteroItemSet, get_string, parse_library_metadata,
@@ -252,14 +252,7 @@ impl LanceZoteroStore {
             }
         };
 
-        self.backend
-            .update_existing_rows(
-                zotero_columns_to_arrow(items.iter())?,
-                &[DbFields::LibraryKey.as_ref()],
-            )
-            .await?;
-
-        Ok(true)
+        self.update_item_metadata(&items).await.map(|()| true)
     }
 
     /// Add the rows that the existing indices do not cover to them, without creating indices.
@@ -379,6 +372,33 @@ impl ZoteroStore for LanceZoteroStore {
                 rerank_usage: Some(rerank_usage),
             },
         ))
+    }
+
+    /// Updates the metadata of items that are already in the store, matching them by `library_key`.
+    /// Items that are not in the store are ignored, and the stored text and embeddings are kept.
+    ///
+    /// This also writes `file_hash`, which should describe the PDF that the stored text came from. If
+    /// you haven't parsed the PDF again, pass the hash that is already stored.
+    ///
+    /// LanceDB drops the updated rows from the search indices. Call [`Self::update_indices`] afterwards
+    /// to add them back.
+    ///
+    /// # Arguments
+    ///
+    /// * `items` - The items with their new metadata.
+    ///
+    /// # Errors
+    ///
+    /// * [`CLIError::ArrowError`] if the metadata could not be converted to a `RecordBatch`.
+    /// * [`CLIError::LanceError`] if the rows cannot be updated.
+    async fn update_item_metadata(&self, items: &[ZoteroItemMetadata]) -> Result<(), CLIError> {
+        self.backend
+            .update_existing_rows(
+                item_metadata_to_arrow(items.iter())?,
+                &[DbFields::LibraryKey.as_ref()],
+            )
+            .await
+            .map_err(Into::into)
     }
 
     /// Return metadata for Zotero items that already exist in the store. Items with blank text or

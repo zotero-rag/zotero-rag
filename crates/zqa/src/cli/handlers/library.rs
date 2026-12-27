@@ -14,10 +14,11 @@ use crate::common::Context;
 use crate::io::{EngineEvent, StyledSpan, TextStyle};
 use crate::state::get_state_dir;
 use crate::store::common::ZoteroStore;
+use crate::update_indices_or_warn;
 use crate::utils::arrow::{ArrowError, library_to_arrow};
 use crate::utils::library::{
     ZoteroItemMetadata, filter_new_library_items, parse_library_items, parse_library_metadata,
-    remove_stale_library_items,
+    refresh_stale_metadata, remove_stale_library_items,
 };
 
 /// Emit table statistics for the current LanceDB database.
@@ -172,6 +173,19 @@ pub(crate) async fn handle_process_cmd(
             }
         }
 
+        match refresh_stale_metadata(&ctx.store, &library_items).await {
+            Ok(0) => {}
+            // Updated rows drop out of the indices, so add them back now: the user can still decline
+            // to parse the new items.
+            Ok(_) => update_indices_or_warn(&ctx.store, ctx).await?,
+            Err(e) => {
+                ctx.emit(EngineEvent::Warning {
+                    message: format!("Failed to update metadata from Zotero: {e}\n"),
+                })
+                .await?;
+            }
+        }
+
         match filter_new_library_items(&ctx.store, library_items).await {
             Ok(items) => items,
             Err(parse_err) => {
@@ -230,6 +244,10 @@ pub(crate) async fn handle_process_cmd(
         .await?;
 
         return Ok(());
+    }
+
+    if indexed > 0 {
+        update_indices_or_warn(&ctx.store, ctx).await?;
     }
 
     if !failed_idx.is_empty() {
@@ -559,6 +577,35 @@ mod tests {
                 if message.contains("Removed 2 items that are no longer in your Zotero library.")
         )));
         assert_eq!(ctx.store.library_keys().await.unwrap().len(), 7);
+
+        // An item that was renamed and moved in Zotero gets its new metadata, but is not parsed
+        // again. The old file hash stays, since it belongs to the stored text.
+        let current = parse_library_metadata(Some(library), None, None)
+            .unwrap()
+            .remove(0);
+        let mut old_item = make_zotero_item(&current.library_key, "OLDPARENT", "stored text");
+        old_item.metadata.title = "Old title".into();
+        old_item.metadata.file_path = "old.pdf".into();
+        old_item.metadata.file_hash = Some("old hash".into());
+
+        let old_row = library_to_arrow_with_embeddings(
+            &[old_item],
+            vec![vec![0.1; embedding_config.dims()]],
+            &embedding_config,
+        )
+        .unwrap();
+        ctx.store.upsert_batches(vec![old_row]).await.unwrap();
+        test_ok!(paths.process(None, &mut ctx).await);
+
+        let refreshed = ctx
+            .store
+            .get_items_by_keys(std::slice::from_ref(&current.library_key))
+            .await
+            .unwrap()
+            .remove(0);
+        assert!(!refreshed.metadata.is_stale(&current));
+        test_eq!(refreshed.metadata.file_hash.as_deref(), Some("old hash"));
+        test_eq!(refreshed.text, "stored text");
     }
 
     #[tokio::test]
