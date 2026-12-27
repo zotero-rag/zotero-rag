@@ -35,6 +35,7 @@ Format your response in exactly the below format:
 <reference>An APA-style citation to the current paper</reference>
 <excerpt>An excerpt here</excerpt>
 <excerpt>Another excerpt here</excerpt>
+<file>File name, if one is given</file>
 
 Note that if the user requests references to be in a different format (e.g., MLA, Chicago), you should use that
 reference format instead of APA."
