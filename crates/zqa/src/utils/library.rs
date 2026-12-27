@@ -219,12 +219,19 @@ fn is_lock_error(e: &rusqlite::Error) -> bool {
 }
 
 /// Metadata for items in the Zotero library.
+///
+/// Note that the `PartialEq` implementation only compares the Zotero identity via the
+/// `library_key`, and not every attribute. To check if one source's metadata is stale, use the
+/// `is_stale` method instead.
 #[derive(Debug, Clone, Serialize)]
 pub struct ZoteroItemMetadata {
     /// Zotero key of the PDF attachment. This is unique to each PDF.
     pub library_key: String,
+    /// The paper's title.
     pub title: String,
+    /// Disk path to the PDF.
     pub file_path: PathBuf,
+    /// If available in the Zotero DB, the list of authors.
     pub authors: Option<Vec<String>>,
     /// Zotero key of the paper that the PDF is attached to. PDFs of the same paper share it.
     pub parent_key: String,
@@ -236,7 +243,7 @@ pub struct ZoteroItemMetadata {
 
 impl PartialEq for ZoteroItemMetadata {
     fn eq(&self, other: &Self) -> bool {
-        self.library_key == other.library_key && self.title == other.title
+        self.library_key == other.library_key
     }
 }
 
@@ -245,7 +252,37 @@ impl Eq for ZoteroItemMetadata {}
 impl Hash for ZoteroItemMetadata {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         state.write(self.library_key.as_bytes());
-        state.write(self.title.as_bytes());
+    }
+}
+
+impl ZoteroItemMetadata {
+    /// Whether the `current` item has different values for the columns that can be updated without
+    /// parsing the PDF again. This is different from the comparison run by `PartialEq` and `Eq`:
+    /// those test whether the item is the same as far as Zotero is concerned (by only checking the
+    /// `library_key`), while this tests if we can update the metadata in the store from the assumed
+    /// newer metadata in Zotero.
+    ///
+    /// # Arguments
+    ///
+    /// * `current` - The item metadata to compare to.
+    pub(crate) fn is_stale(&self, current: &Self) -> bool {
+        // List every field, so that adding one means needing to decide here whether to compare it.
+        let Self {
+            title,
+            parent_key,
+            attachment_title,
+            library_key: _,
+            file_path,
+            authors: _,
+            file_hash: _,
+        } = self;
+
+        // Compare the fields that determine whether the store's metadata is stale.
+        // `authors` has no column in the store, so we don't compare it yet.
+        *title != current.title
+            || *parent_key != current.parent_key
+            || *attachment_title != current.attachment_title
+            || *file_path != current.file_path
     }
 }
 
@@ -388,6 +425,9 @@ pub(crate) fn get_column_from_batch(batch: &RecordBatch, column: usize) -> Vec<S
 
 /// Filter `library_items` down to items that are not already present in `store`.
 ///
+/// Presence is tested only by checking the `library_key`. Callers should [`refresh_stale_metadata`]
+/// first.
+///
 /// # Arguments
 ///
 /// * `store` - The vector store to compare against.
@@ -449,6 +489,61 @@ pub async fn get_new_library_items<T: ZoteroStore>(
 ) -> Result<Vec<ZoteroItemMetadata>, LibraryParsingError> {
     let library_items = parse_library_metadata(library_path, None, None)?;
     filter_new_library_items(store, library_items).await
+}
+
+/// Update `store`'s metadata from `library_meta`, which are assumed to be fresh.
+///
+/// For items that are considered stale (see [`ZoteroItemMetadata::is_stale`]), this copies the new
+/// metadata to the store, except for the file hash, which has to keep describing the PDF that the
+/// stored text came from.
+///
+/// # Arguments
+///
+/// * `store` - The vector store to compare against.
+/// * `library_meta` - Fresh metadata from Zotero's DB.
+///
+/// # Returns
+///
+/// The number of updated items.
+///
+/// # Errors
+///
+/// * [`LibraryParsingError::LanceDBError`] if the store could not be queried for metadata or if it
+///   could not be updated.
+pub(crate) async fn refresh_stale_metadata<T: ZoteroStore>(
+    store: &T,
+    library_meta: &[ZoteroItemMetadata],
+) -> Result<usize, LibraryParsingError> {
+    let current: HashSet<&ZoteroItemMetadata> = library_meta.iter().collect();
+
+    let changed: Vec<ZoteroItemMetadata> = store
+        .existing_item_metadata()
+        .await
+        .map_err(|e| LibraryParsingError::LanceDBError(e.to_string()))?
+        .into_iter()
+        .filter_map(|stored| {
+            let item = *current.get(&stored)?;
+
+            stored.is_stale(item).then(|| ZoteroItemMetadata {
+                // Keep the stored file hash, since it describes the PDF that was last parsed.
+                file_hash: stored.file_hash.clone(),
+                ..item.clone()
+            })
+        })
+        .collect();
+
+    if changed.is_empty() {
+        return Ok(0);
+    }
+
+    store
+        .update_item_metadata(&changed)
+        .await
+        .map_err(|e| LibraryParsingError::LanceDBError(e.to_string()))?;
+
+    log::debug!("Updated metadata for {} stale items", changed.len());
+
+    Ok(changed.len())
 }
 
 /// Delete rows from `store` whose Zotero attachment no longer appears in `library_items`, for

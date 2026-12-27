@@ -3,7 +3,7 @@ type: Crate
 title: zqa CLI
 description: The interactive application that processes Zotero libraries, manages sessions, and orchestrates search and RAG queries.
 tags: [cli, zotero, rag]
-timestamp: 2026-12-25T15:29:55-05:00
+timestamp: 2026-12-26T23:57:10-05:00
 ---
 
 # Startup and state
@@ -44,7 +44,7 @@ running.
 
 | Command | Purpose |
 | --- | --- |
-| `/process` | Read new Zotero items, parse their PDFs, add embeddings to the local store, and remove stale items. |
+| `/process` | Read new Zotero items, parse their PDFs, add embeddings to the local store, refresh the metadata of stored items, and remove stale items. |
 | `/search <query>` | Run vector retrieval and print paper titles without generation. |
 | Natural-language input | Run a full RAG query; inputs shorter than ten characters are rejected as accidental prompts. |
 | `/index`, `/dedup`, `/stats` | Maintain and inspect the local vector store. |
@@ -101,6 +101,9 @@ embeds them, and asks `LanceZoteroStore` to upsert them.
 - 100 or more new items trigger a confirmation prompt.
 - `remove_stale_library_items` deletes store rows whose items are gone from
   Zotero. A failure is a warning; processing continues.
+- `refresh_stale_metadata` updates the title, PDF path, `parent_key`, and `attachment_title` of stored rows that differ from Zotero, without parsing or embedding the PDF again. It keeps the stored `file_hash`, which describes the PDF that was last parsed. A failure is a warning; processing continues.
+- Only items whose `library_key` is not in the store count as new. Rows with blank text or an all-zero embedding are treated as missing, so they are parsed again.
+- After refreshing rows and after saving new ones, `/process` adds them to the existing search indices. If that fails, it sends a `Warning` event and searches are slower until `/index` succeeds. Only `/index` and `/batch` imports create the indices.
 - Items whose embedding fails are left out of the store and listed in the
   summary (up to five titles), so the next `/process` picks them up again.
 
@@ -130,9 +133,9 @@ To change the schema, increase `SCHEMA_VERSION` and add a step to `migrate`. An 
 
 # Deduplication
 
-`/dedup` compares papers by title. If several Zotero items share a title, it keeps every PDF of the first one it finds and deletes the rows of the others. Two PDFs of the same item (the same `parent_key`) are never duplicates. If the PDFs of an item have different titles in the store, which can happen while `/process` is catching up on a rename, the item is deleted only if all of those titles are duplicates.
+`/dedup` compares papers by title. If several Zotero items share a title, it keeps every PDF of the first one it finds and deletes the rows of the others. Two PDFs of the same item (the same `parent_key`) are never duplicates. If the PDFs of an item have different titles in the store, the item is deleted only if all of those titles are duplicates. This can happen after a rename, because `/process` does not refresh rows that are waiting to be parsed again.
 
-The stored `parent_key` is not updated when a PDF moves to another item in Zotero, for example when you merge two items. `/dedup` still sees two papers then, and can delete one of the PDFs. The next `/process` indexes it again under the right item.
+`/dedup` uses the stored `parent_key` and does not read Zotero. After you merge two items or move a PDF to another item, run `/process` first to update the store. Otherwise `/dedup` still sees two papers and can delete one of the PDFs, which the next `/process` indexes again under the right item.
 
 # Query execution
 

@@ -210,11 +210,17 @@ pub fn library_to_arrow(
 ///
 /// # Errors
 ///
+/// * `ArrowError::PathEncodingError` if an item's path is not valid Unicode.
 /// * `ArrowError::ArrowSchemaError` if creating the `RecordBatch` fails.
-pub(crate) fn zotero_columns_to_arrow<'a>(
+pub(crate) fn item_metadata_to_arrow<'a>(
     items: impl Iterator<Item = &'a ZoteroItemMetadata> + Clone,
 ) -> Result<RecordBatch, ArrowError> {
     let library_keys = StringArray::from_iter_values(items.clone().map(|i| &i.library_key));
+    let titles = StringArray::from_iter_values(items.clone().map(|i| &i.title));
+    let file_paths = items
+        .clone()
+        .map(|i| i.file_path.to_str().ok_or(ArrowError::PathEncodingError))
+        .collect::<Result<Vec<&str>, ArrowError>>()?;
     let parent_keys = StringArray::from_iter_values(items.clone().map(|i| &i.parent_key));
     let file_hashes: StringArray = items.clone().map(|i| i.file_hash.as_deref()).collect();
     let attachment_titles: StringArray = items.map(|i| i.attachment_title.as_deref()).collect();
@@ -223,6 +229,12 @@ pub(crate) fn zotero_columns_to_arrow<'a>(
         (
             DbFields::LibraryKey,
             Arc::new(library_keys) as ArrayRef,
+            false,
+        ),
+        (DbFields::Title, Arc::new(titles), false),
+        (
+            DbFields::FilePath,
+            Arc::new(StringArray::from(file_paths)),
             false,
         ),
         (DbFields::ParentKey, Arc::new(parent_keys), false),
@@ -298,19 +310,6 @@ fn embedded_items_to_arrow(
     };
 
     let embedded: Vec<&ZoteroItem> = embedded.into_iter().map(|(_, item)| item).collect();
-    let file_paths = embedded
-        .iter()
-        .map(|item| {
-            item.metadata
-                .file_path
-                .to_str()
-                .ok_or(ArrowError::PathEncodingError)
-        })
-        .collect::<Result<Vec<&str>, ArrowError>>()?;
-    let titles: StringArray = embedded
-        .iter()
-        .map(|item| Some(item.metadata.title.as_str()))
-        .collect();
     let pdf_texts: StringArray = embedded
         .iter()
         .map(|item| Some(item.text.as_str()))
@@ -325,8 +324,8 @@ fn embedded_items_to_arrow(
         Arc::new(embedding_values),
         None,
     );
-    let zotero_columns = zotero_columns_to_arrow(embedded.iter().map(|item| &item.metadata))?;
-    let zotero_column = |field: DbFields| Arc::clone(&zotero_columns[field.as_ref()]);
+    let metadata_columns = item_metadata_to_arrow(embedded.iter().map(|item| &item.metadata))?;
+    let metadata_column = |field: DbFields| Arc::clone(&metadata_columns[field.as_ref()]);
 
     let failed_idx = failed.into_iter().map(|(idx, _)| idx).collect();
 
@@ -334,14 +333,14 @@ fn embedded_items_to_arrow(
         RecordBatch::try_new(
             Arc::new(get_schema(embedding_config)),
             vec![
-                zotero_column(DbFields::LibraryKey),
-                Arc::new(titles),
-                Arc::new(StringArray::from(file_paths)),
+                metadata_column(DbFields::LibraryKey),
+                metadata_column(DbFields::Title),
+                metadata_column(DbFields::FilePath),
                 Arc::new(pdf_texts),
                 Arc::new(embeddings),
-                zotero_column(DbFields::ParentKey),
-                zotero_column(DbFields::FileHash),
-                zotero_column(DbFields::AttachmentTitle),
+                metadata_column(DbFields::ParentKey),
+                metadata_column(DbFields::FileHash),
+                metadata_column(DbFields::AttachmentTitle),
                 // TODO: Set the `generation` correctly
                 Arc::new(Int64Array::from(vec![0; embedded.len()])),
             ],

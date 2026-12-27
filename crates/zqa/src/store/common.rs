@@ -26,6 +26,15 @@ pub trait ZoteroStore: Send + Sync {
     async fn exists(&self) -> bool;
     /// Returns the metadata associated with the store.
     async fn get_metadata(&self) -> Result<Self::Metadata, Self::StoreError>;
+    /// Updates the metadata of items that are already in the store, matching them by `library_key`.
+    /// Items that are not in the store are ignored, and the stored text and embeddings are kept.
+    ///
+    /// This also writes `file_hash`, which should describe the PDF that the stored text came from. If
+    /// you haven't parsed the PDF again, pass the hash that is already stored.
+    async fn update_item_metadata(
+        &self,
+        items: &[ZoteroItemMetadata],
+    ) -> Result<(), Self::StoreError>;
     /// Returns the metadata for existing items in the store. This is useful for operations
     /// such as set differences (e.g., finding newly-added items). Implementations may leave out
     /// stored items that should be parsed again.
