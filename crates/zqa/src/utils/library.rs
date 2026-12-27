@@ -423,34 +423,25 @@ pub(crate) fn get_column_from_batch(batch: &RecordBatch, column: usize) -> Vec<S
         .collect()
 }
 
-/// Filter `library_items` down to items that are not already present in `store`.
+/// Filter `library_items` down to items that are not already stored.
 ///
 /// Presence is tested only by checking the `library_key`. Callers should [`refresh_stale_metadata`]
 /// first.
 ///
 /// # Arguments
 ///
-/// * `store` - The vector store to compare against.
+/// * `stored` - The stored items to compare against (from [`ZoteroStore::existing_item_metadata`]).
 /// * `library_items` - Candidate Zotero library items (from [`parse_library_metadata`]).
 ///
 /// # Returns
 ///
-/// The subset of `library_items` not yet present in `store`.
-///
-/// # Errors
-///
-/// * [`LibraryParsingError::LanceDBError`] if fetching existing item metadata from `store` fails.
-pub(crate) async fn filter_new_library_items<T: ZoteroStore>(
-    store: &T,
+/// The subset of `library_items` not in `stored`.
+pub(crate) fn filter_new_library_items(
+    stored: &[ZoteroItemMetadata],
     library_items: Vec<ZoteroItemMetadata>,
-) -> Result<Vec<ZoteroItemMetadata>, LibraryParsingError> {
-    let metadata_vecs = store
-        .existing_item_metadata()
-        .await
-        .map_err(|e| LibraryParsingError::LanceDBError(e.to_string()))?;
-
+) -> Vec<ZoteroItemMetadata> {
     let library_count = library_items.len();
-    let db_items_set: HashSet<_> = metadata_vecs.iter().collect();
+    let db_items_set: HashSet<_> = stored.iter().collect();
 
     let new_items = library_items
         .into_iter()
@@ -458,10 +449,11 @@ pub(crate) async fn filter_new_library_items<T: ZoteroStore>(
         .collect::<Vec<_>>();
     log::debug!(
         "Library filtering: metadata_items={library_count}, existing_items={}, new_items={}",
-        metadata_vecs.len(),
+        stored.len(),
         new_items.len()
     );
-    Ok(new_items)
+
+    new_items
 }
 
 /// Assuming an existing `LanceDB` database exists, returns a list of items present in the Zotero
@@ -488,7 +480,12 @@ pub async fn get_new_library_items<T: ZoteroStore>(
     library_path: Option<&Path>,
 ) -> Result<Vec<ZoteroItemMetadata>, LibraryParsingError> {
     let library_items = parse_library_metadata(library_path, None, None)?;
-    filter_new_library_items(store, library_items).await
+    let stored = store
+        .existing_item_metadata()
+        .await
+        .map_err(|e| LibraryParsingError::LanceDBError(e.to_string()))?;
+
+    Ok(filter_new_library_items(&stored, library_items))
 }
 
 /// Update `store`'s metadata from `library_meta`, which are assumed to be fresh.
@@ -499,7 +496,8 @@ pub async fn get_new_library_items<T: ZoteroStore>(
 ///
 /// # Arguments
 ///
-/// * `store` - The vector store to compare against.
+/// * `store` - The vector store to update.
+/// * `stored` - The stored items to compare against (from [`ZoteroStore::existing_item_metadata`]).
 /// * `library_meta` - Fresh metadata from Zotero's DB.
 ///
 /// # Returns
@@ -508,21 +506,18 @@ pub async fn get_new_library_items<T: ZoteroStore>(
 ///
 /// # Errors
 ///
-/// * [`LibraryParsingError::LanceDBError`] if the store could not be queried for metadata or if it
-///   could not be updated.
+/// * [`LibraryParsingError::LanceDBError`] if the store could not be updated.
 pub(crate) async fn refresh_stale_metadata<T: ZoteroStore>(
     store: &T,
+    stored: &[ZoteroItemMetadata],
     library_meta: &[ZoteroItemMetadata],
 ) -> Result<usize, LibraryParsingError> {
     let current: HashSet<&ZoteroItemMetadata> = library_meta.iter().collect();
 
-    let changed: Vec<ZoteroItemMetadata> = store
-        .existing_item_metadata()
-        .await
-        .map_err(|e| LibraryParsingError::LanceDBError(e.to_string()))?
-        .into_iter()
+    let changed: Vec<ZoteroItemMetadata> = stored
+        .iter()
         .filter_map(|stored| {
-            let item = *current.get(&stored)?;
+            let item = *current.get(stored)?;
 
             stored.is_stale(item).then(|| ZoteroItemMetadata {
                 // Keep the stored file hash, since it describes the PDF that was last parsed.
