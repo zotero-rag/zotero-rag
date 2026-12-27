@@ -37,6 +37,21 @@ pub(crate) enum DbFields {
     Generation,
 }
 
+impl DbFields {
+    /// The fields that make up a [`ZoteroItemMetadata`]. This leaves out the PDF text and embedding,
+    /// which are large, so prefer selecting these when you only need the metadata.
+    pub(crate) const fn metadata_fields() -> [Self; 6] {
+        [
+            Self::LibraryKey,
+            Self::Title,
+            Self::FilePath,
+            Self::ParentKey,
+            Self::FileHash,
+            Self::AttachmentTitle,
+        ]
+    }
+}
+
 impl AsRef<str> for DbFields {
     fn as_ref(&self) -> &str {
         match self {
@@ -682,6 +697,13 @@ mod tests {
             Arc::new(Float32Array::from(vec![0.5; 12])),
             Some(vec![true, false, true].into()),
         );
+        // The store reads and writes the same metadata columns.
+        let metadata_batch = item_metadata_to_arrow([&item("a").metadata].into_iter()).unwrap();
+        let metadata_schema = metadata_batch.schema();
+        let written: Vec<&String> = metadata_schema.fields().iter().map(|f| f.name()).collect();
+        let read: [String; 6] = DbFields::metadata_fields().map(Into::into);
+        test_eq!(written, read.iter().collect::<Vec<_>>());
+
         let (batch, failed_idx) = embedded_items_to_arrow(
             &[item("a"), item("b"), item("c")],
             &embeddings,

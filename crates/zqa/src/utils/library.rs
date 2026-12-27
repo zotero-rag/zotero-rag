@@ -256,6 +256,28 @@ impl Hash for ZoteroItemMetadata {
 }
 
 impl ZoteroItemMetadata {
+    /// Read the metadata of a stored item. The store has no authors, so `authors` is `None`.
+    ///
+    /// # Arguments
+    ///
+    /// * `batch` - A `RecordBatch` from the store with at least the metadata columns.
+    /// * `row` - The 0-indexed row to read.
+    ///
+    /// # Panics
+    ///
+    /// * If a column that can't be null is missing from `batch`.
+    pub(crate) fn from_row(batch: &RecordBatch, row: usize) -> Self {
+        Self {
+            library_key: get_string(batch, DbFields::LibraryKey, row).unwrap(),
+            title: get_string(batch, DbFields::Title, row).unwrap(),
+            file_path: get_string(batch, DbFields::FilePath, row).unwrap().into(),
+            authors: None,
+            parent_key: get_string(batch, DbFields::ParentKey, row).unwrap(),
+            file_hash: get_string(batch, DbFields::FileHash, row),
+            attachment_title: get_string(batch, DbFields::AttachmentTitle, row),
+        }
+    }
+
     /// Whether the `current` item has different values for the columns that can be updated without
     /// parsing the PDF again. This is different from the comparison run by `PartialEq` and `Eq`:
     /// those test whether the item is the same as far as Zotero is concerned (by only checking the
@@ -365,15 +387,7 @@ impl From<Vec<RecordBatch>> for ZoteroItemSet {
             .iter()
             .flat_map(|batch| {
                 (0..batch.num_rows()).map(move |row| ZoteroItem {
-                    metadata: ZoteroItemMetadata {
-                        library_key: get_string(batch, DbFields::LibraryKey, row).unwrap(),
-                        title: get_string(batch, DbFields::Title, row).unwrap(),
-                        file_path: get_string(batch, DbFields::FilePath, row).unwrap().into(),
-                        authors: None,
-                        parent_key: get_string(batch, DbFields::ParentKey, row).unwrap(),
-                        attachment_title: get_string(batch, DbFields::AttachmentTitle, row),
-                        file_hash: get_string(batch, DbFields::FileHash, row),
-                    },
+                    metadata: ZoteroItemMetadata::from_row(batch, row),
                     text: get_string(batch, DbFields::PdfText, row).unwrap(),
                 })
             })
