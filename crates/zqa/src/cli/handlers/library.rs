@@ -173,7 +173,20 @@ pub(crate) async fn handle_process_cmd(
             }
         }
 
-        match refresh_stale_metadata(&ctx.store, &library_items).await {
+        // Reading these scans every row, so share them between the steps below. The refresh doesn't
+        // change which items are stored.
+        let stored = match ctx.store.existing_item_metadata().await {
+            Ok(items) => items,
+            Err(e) => {
+                ctx.emit(EngineEvent::Error {
+                    message: format!("Could not read the stored items: {e}\n"),
+                })
+                .await?;
+                return Ok(());
+            }
+        };
+
+        match refresh_stale_metadata(&ctx.store, &stored, &library_items).await {
             Ok(0) => {}
             // Updated rows drop out of the indices, so add them back now: the user can still decline
             // to parse the new items.
@@ -186,16 +199,7 @@ pub(crate) async fn handle_process_cmd(
             }
         }
 
-        match filter_new_library_items(&ctx.store, library_items).await {
-            Ok(items) => items,
-            Err(parse_err) => {
-                ctx.emit(EngineEvent::Error {
-                    message: format!("Could not parse library metadata: {parse_err}\n"),
-                })
-                .await?;
-                return Ok(());
-            }
-        }
+        filter_new_library_items(&stored, library_items)
     } else {
         library_items
     };
