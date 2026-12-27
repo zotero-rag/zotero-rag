@@ -27,8 +27,6 @@ are relevant*. In such cases, if the citation uses numbers, change the numbering
 format, preferably in the APA style. Write all your references at the end of your response, after a
 \"References:\" header. If the user specifically requests a different citation style such as
 MLA, you should use that instead.
-4. Some text from the paper's Appendix or Supplementary Material may be in this text. Do not use
-excerpts from this material.
 
 Format your response in exactly the below format:
 
@@ -48,7 +46,9 @@ reference format instead of APA."
 /// # Arguments
 ///
 /// * `query` - The user query to answer
-/// * `pdf_text` - The full text of the research paper
+/// * `pdf_text` - The full text of the PDF
+/// * `metadata` - The metadata of the PDF. A paper can have several PDFs, so the prompt names this one
+///   if it has an attachment title.
 ///
 /// # Returns
 ///
@@ -60,6 +60,10 @@ pub fn get_extraction_prompt(query: &str, pdf_text: &str, metadata: &ZoteroItemM
         |list| list.join("; "),
     );
     let title = &metadata.title;
+    let (file, source) = metadata.attachment_title.as_ref().map_or_else(
+        || (String::new(), "the paper"),
+        |name| (format!("\n    <file>{name}</file>"), "this file"),
+    );
 
     format!(
         "Here is the user query: <user_query>{query}</user_query>.
@@ -67,10 +71,10 @@ pub fn get_extraction_prompt(query: &str, pdf_text: &str, metadata: &ZoteroItemM
 Below is some information about the paper:
 <metadata>
     <title>{title}</title>
-    <authors>{authors}</authors>
+    <authors>{authors}</authors>{file}
 </metadata>
 
-Below is the full text of the paper:
+Below is the full text of {source}:
 
 <pdf_text>
 {pdf_text}
@@ -163,9 +167,23 @@ on the side of *inclusion*. It is better to erroneously include a paper than to 
 
 #[cfg(test)]
 mod tests {
-    use super::{get_summarize_system_prompt, get_title_prompt};
+    use super::{get_extraction_prompt, get_summarize_system_prompt, get_title_prompt};
+    use crate::common::test_support::make_zotero_item;
     use crate::tools::retrieval::RETRIEVAL_TOOL_NAME;
     use crate::tools::summarization::SUMMARIZATION_TOOL_NAME;
+
+    #[test]
+    fn extraction_prompt_names_the_file() {
+        let mut metadata = make_zotero_item("KEY", "PAPER", "").metadata;
+        let prompt = get_extraction_prompt("query", "text", &metadata);
+        assert!(!prompt.contains("<file>"));
+        assert!(prompt.contains("the full text of the paper:"));
+
+        metadata.attachment_title = Some("Supplementary Material".into());
+        let prompt = get_extraction_prompt("query", "text", &metadata);
+        assert!(prompt.contains("<file>Supplementary Material</file>"));
+        assert!(prompt.contains("the full text of this file:"));
+    }
 
     #[test]
     fn summarize_prompt_requires_retrieval_before_answering() {

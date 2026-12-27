@@ -13,7 +13,7 @@ use zqa_rag::pricing::BilledUsage;
 use zqa_rag::reranking::common::RerankProviderConfig;
 
 use crate::state::{UsageMetadata, get_model_usage};
-use crate::store::common::ZoteroStore;
+use crate::store::common::{PaperMatch, ZoteroStore};
 use crate::tools::summarization::SUMMARIZATION_TOOL_NAME;
 use crate::utils::library::get_authors;
 
@@ -95,7 +95,8 @@ where
         format!(
             "Searches the user's Zotero library and returns the top matching papers \
              ({DEFAULT_RETRIEVAL_LIMIT} by default, up to {MAX_RETRIEVAL_LIMIT}) as metadata only: \
-             title, authors, and paper ID. To retrieve paper passages, call \
+             title, authors, and paper ID. If a paper has other PDFs, such as supplementary \
+             material, their IDs are listed too. To retrieve paper passages, call \
              `{SUMMARIZATION_TOOL_NAME}` with promising IDs."
         )
     }
@@ -116,7 +117,7 @@ where
     /// # Returns
     ///
     /// A JSON object with a `results` key mapping to a list of formatted strings,
-    /// each containing the title, authors, and item ID of a matching paper.
+    /// one per matching paper (see the `Display` implementation of [`PaperMatch`]).
     /// Returns an error string if argument deserialization, vector search, or author
     /// retrieval fails.
     fn call(
@@ -134,7 +135,7 @@ where
                 .limit
                 .unwrap_or(DEFAULT_RETRIEVAL_LIMIT)
                 .clamp(1, MAX_RETRIEVAL_LIMIT);
-            let (results, stats) = store
+            let (papers, stats) = store
                 .vector_search(input.query, limit, reranker_config.as_ref())
                 .await
                 .map_err(|e| format!("Search failed: {e}"))?;
@@ -162,10 +163,19 @@ where
 
             let author_lookup_start = Instant::now();
             // While Zotero is open, this copies its database and may wait between attempts.
-            let (results, author_result) = tokio::task::spawn_blocking(move || {
-                let mut results = results;
-                let author_result = get_authors(&mut results, library_path.as_deref());
-                (results, author_result)
+            let (papers, author_result) = tokio::task::spawn_blocking(move || {
+                let (mut items, other_pdfs): (Vec<_>, Vec<_>) = papers
+                    .into_iter()
+                    .map(|paper| (paper.item, paper.other_pdfs))
+                    .unzip();
+                let author_result = get_authors(&mut items, library_path.as_deref());
+                let papers: Vec<PaperMatch> = items
+                    .into_iter()
+                    .zip(other_pdfs)
+                    .map(|(item, other_pdfs)| PaperMatch { item, other_pdfs })
+                    .collect();
+
+                (papers, author_result)
             })
             .await
             .map_err(|e| format!("Author lookup failed: {e}"))?;
@@ -178,21 +188,7 @@ where
                 format!("Failed to get authors: {e}")
             })?;
 
-            let tool_results = results
-                .iter()
-                .map(|item| {
-                    let authors: String = item
-                        .metadata
-                        .authors
-                        .as_deref()
-                        .map_or("Unknown".into(), |v| v.join(", "));
-
-                    format!(
-                        "Title: {}\nAuthors: {}\nItem ID: {}",
-                        item.metadata.title, authors, item.metadata.library_key
-                    )
-                })
-                .collect::<Vec<_>>();
+            let tool_results: Vec<String> = papers.iter().map(ToString::to_string).collect();
 
             Ok(json!({
                 "results": tool_results
@@ -238,7 +234,7 @@ mod tests {
             _query: String,
             limit: usize,
             _reranker_config: Option<&RerankProviderConfig>,
-        ) -> Result<(Vec<ZoteroItem>, VectorSearchStats), CLIError> {
+        ) -> Result<(Vec<PaperMatch>, VectorSearchStats), CLIError> {
             self.limits.lock().unwrap().push(limit);
             Ok((
                 Vec::new(),
@@ -336,7 +332,8 @@ mod tests {
             tool.description(),
             format!(
                 "Searches the user's Zotero library and returns the top matching papers \
-                 (10 by default, up to 50) as metadata only: title, authors, and paper ID. To \
+                 (10 by default, up to 50) as metadata only: title, authors, and paper ID. If a \
+                 paper has other PDFs, such as supplementary material, their IDs are listed too. To \
                  retrieve paper passages, call `{SUMMARIZATION_TOOL_NAME}` with promising IDs."
             )
         );

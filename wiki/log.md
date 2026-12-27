@@ -2,6 +2,7 @@
 
 ## 2026-12-26
 * **Update**: Documented how `/process` refreshes stored metadata and updates the search indices
+* **Update**: Documented how searches group PDFs by paper
 
 ## 2026-12-25
 * **Update**: Documented the store's columns, schema versioning, and startup migration

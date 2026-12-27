@@ -139,8 +139,13 @@ To change the schema, increase `SCHEMA_VERSION` and add a step to `migrate`. An 
 
 # Query execution
 
-`/search` retrieves up to ten results through the local store and optionally
-reranks them.
+`/search` prints the titles of up to ten papers, one per line. A paper with several PDFs is listed once.
+
+`/search` and `retrieval_tool` both use `LanceZoteroStore::vector_search`, which returns papers instead of PDFs:
+
+- It fetches the `2 * limit` closest PDFs and keeps those of the first `limit` papers, grouped by `parent_key`. If a reranker is configured, it reranks only those.
+- Each paper is ranked by its best PDF and returned with the metadata of its other stored PDFs. All of this comes from the store, not from Zotero.
+- `retrieval_tool` gives the model the item ID of the best PDF and lists the IDs of the others. Item IDs are attachment keys, which `summarization_tool` accepts. If the attachment has a title, the extraction prompt names the file, so the model can tell a supplement from the paper.
 
 A natural-language query sends the user's text unchanged, with the summarize
 system prompt, to the generation model. `build_query_tools` always registers

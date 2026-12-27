@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -21,12 +21,12 @@ use zqa_rag::vector::checkhealth::{HealthCheckResult, HealthCheckable};
 use crate::cli::errors::CLIError;
 use crate::config::Config;
 use crate::state::estimate_tokens;
-use crate::store::common::{VectorSearchStats, ZoteroStore};
+use crate::store::common::{PaperMatch, VectorSearchStats, ZoteroStore};
 use crate::utils::arrow::{
     DbFields, SCHEMA_VERSION, get_schema, item_metadata_to_arrow, library_to_arrow,
 };
 use crate::utils::library::{
-    ZoteroItem, ZoteroItemMetadata, ZoteroItemSet, get_string, parse_library_metadata,
+    ZoteroItem, ZoteroItemMetadata, ZoteroItemSet, parse_library_metadata,
 };
 
 /// Bytes of query and paper text sent to the reranker in one search. Voyage's lite rerank models
@@ -34,6 +34,21 @@ use crate::utils::library::{
 /// equations, references, and tables can tokenize at about 2 bytes per token, so this stays under
 /// that cap. Rerank cost also grows with the text sent.
 const RERANK_BYTE_BUDGET: usize = 600_000;
+
+/// Keep only the PDFs of the first `limit` papers in `items`. A paper can keep several PDFs.
+///
+/// # Arguments
+///
+/// * `items` - The PDFs found by a search, best match first.
+/// * `limit` - The maximum number of papers.
+fn keep_first_papers(items: &mut Vec<ZoteroItem>, limit: usize) {
+    let mut papers = HashSet::new();
+
+    items.retain(|item| {
+        let paper = &item.metadata.parent_key;
+        papers.contains(paper) || (papers.len() < limit && papers.insert(paper.clone()))
+    });
+}
 
 /// Cut each paper's text to an equal share of [`RERANK_BYTE_BUDGET`], so that one rerank request
 /// stays within it however many papers the search returns.
@@ -255,6 +270,74 @@ impl LanceZoteroStore {
         self.update_item_metadata(&items).await.map(|()| true)
     }
 
+    /// Merge the PDFs of the same paper, and look up each paper's other stored PDFs.
+    ///
+    /// # Arguments
+    ///
+    /// * `items` - The PDFs found by a search, best match first.
+    ///
+    /// # Returns
+    ///
+    /// One match per paper, in the order of each paper's best PDF. Its other PDFs are sorted by key.
+    ///
+    /// # Errors
+    ///
+    /// * [`CLIError::LanceError`] if the other PDFs cannot be fetched from LanceDB.
+    async fn group_by_paper(
+        &self,
+        mut items: Vec<ZoteroItem>,
+    ) -> Result<Vec<PaperMatch>, CLIError> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut papers = HashSet::new();
+        items.retain(|item| papers.insert(item.metadata.parent_key.clone()));
+
+        let parent_keys = papers
+            .iter()
+            .map(|key| format!("'{}'", key.replace('\'', "''")))
+            .collect::<Vec<_>>()
+            .join(", ");
+
+        // Select only the metadata, since the texts and embeddings are large.
+        let batches: Vec<RecordBatch> = self
+            .backend
+            .connect()
+            .await?
+            .open_table(LANCE_DATA_TABLE_NAME)
+            .execute()
+            .await?
+            .query()
+            .only_if(format!("{} IN ({parent_keys})", DbFields::ParentKey))
+            .select(Select::columns(
+                &DbFields::metadata_fields().each_ref().map(AsRef::as_ref),
+            ))
+            .execute()
+            .await?
+            .try_collect()
+            .await?;
+
+        let mut pdfs: HashMap<String, Vec<ZoteroItemMetadata>> = HashMap::new();
+        for batch in &batches {
+            for row in 0..batch.num_rows() {
+                let pdf = ZoteroItemMetadata::from_row(batch, row);
+                pdfs.entry(pdf.parent_key.clone()).or_default().push(pdf);
+            }
+        }
+
+        Ok(items
+            .into_iter()
+            .map(|item| {
+                let mut other_pdfs = pdfs.remove(&item.metadata.parent_key).unwrap_or_default();
+                other_pdfs.retain(|pdf| pdf.library_key != item.metadata.library_key);
+                other_pdfs.sort_unstable_by(|a, b| a.library_key.cmp(&b.library_key));
+
+                PaperMatch { item, other_pdfs }
+            })
+            .collect())
+    }
+
     /// Add the rows that the existing indices do not cover to them, without creating indices.
     ///
     /// # Errors
@@ -286,29 +369,35 @@ impl ZoteroStore for LanceZoteroStore {
         self.backend.db_exists().await
     }
 
-    /// Perform vector search and optional reranking.
+    /// Perform vector search and optional reranking, and group the results by paper.
+    ///
+    /// This looks at the `2 * limit` closest PDFs, so it can return fewer than `limit` papers if many
+    /// of those belong to the same paper. Only the PDFs of the first `limit` papers are reranked.
     ///
     /// # Errors
     ///
-    /// Returns a [`CLIError`] if search or reranking fails.
+    /// Returns a [`CLIError`] if search or reranking fails, or if the papers' other PDFs cannot be
+    /// fetched.
     async fn vector_search(
         &self,
         query: String,
         limit: usize,
         reranker_config: Option<&RerankProviderConfig>,
-    ) -> Result<(Vec<ZoteroItem>, VectorSearchStats), CLIError> {
+    ) -> Result<(Vec<PaperMatch>, VectorSearchStats), CLIError> {
         let (items, reported_tokens) =
-            <Self as ZoteroStore>::vector_search_raw(self, &query, limit).await?;
+            <Self as ZoteroStore>::vector_search_raw(self, &query, limit * 2).await?;
         let embedding_tokens = reported_tokens.unwrap_or_else(|| estimate_tokens(query.len()));
         let raw_count = items.len();
 
-        let filtered_items: Vec<ZoteroItem> = items
+        let mut filtered_items: Vec<ZoteroItem> = items
             .into_iter()
             .filter(|item| !item.text.trim().is_empty())
             .collect();
+        let nonempty_count = filtered_items.len();
+        keep_first_papers(&mut filtered_items, limit);
 
         log::debug!(
-            "Library retrieval: limit={limit}, raw_results={raw_count}, nonempty_results={}, reranker_configured={}",
+            "Library retrieval: limit={limit}, raw_results={raw_count}, nonempty_results={nonempty_count}, kept_results={}, reranker_configured={}",
             filtered_items.len(),
             reranker_config.is_some()
         );
@@ -327,7 +416,7 @@ impl ZoteroStore for LanceZoteroStore {
         let Some(reranker) = reranker_config else {
             log::debug!("Library retrieval: reranking disabled");
             return Ok((
-                filtered_items,
+                self.group_by_paper(filtered_items).await?,
                 VectorSearchStats {
                     embedding_tokens,
                     rerank_usage: None,
@@ -366,7 +455,7 @@ impl ZoteroStore for LanceZoteroStore {
         );
 
         Ok((
-            reranked_items,
+            self.group_by_paper(reranked_items).await?,
             VectorSearchStats {
                 embedding_tokens,
                 rerank_usage: Some(rerank_usage),
@@ -412,14 +501,7 @@ impl ZoteroStore for LanceZoteroStore {
     async fn existing_item_metadata(&self) -> Result<Vec<ZoteroItemMetadata>, CLIError> {
         let db_items = self
             .backend
-            .get_items(&[
-                DbFields::LibraryKey.into(),
-                DbFields::Title.into(),
-                DbFields::FilePath.into(),
-                DbFields::ParentKey.into(),
-                DbFields::FileHash.into(),
-                DbFields::AttachmentTitle.into(),
-            ])
+            .get_items(&DbFields::metadata_fields().map(Into::into))
             .await?;
 
         let tbl = self
@@ -474,19 +556,8 @@ impl ZoteroStore for LanceZoteroStore {
         Ok(db_items
             .iter()
             .flat_map(|batch| (0..batch.num_rows()).map(move |row| (batch, row)))
-            .filter_map(|(batch, row)| {
-                let library_key = get_string(batch, DbFields::LibraryKey, row).unwrap();
-
-                (!recheck_keys.contains(&library_key)).then(|| ZoteroItemMetadata {
-                    library_key,
-                    title: get_string(batch, DbFields::Title, row).unwrap(),
-                    file_path: get_string(batch, DbFields::FilePath, row).unwrap().into(),
-                    authors: None,
-                    parent_key: get_string(batch, DbFields::ParentKey, row).unwrap(),
-                    file_hash: get_string(batch, DbFields::FileHash, row),
-                    attachment_title: get_string(batch, DbFields::AttachmentTitle, row),
-                })
-            })
+            .map(|(batch, row)| ZoteroItemMetadata::from_row(batch, row))
+            .filter(|item| !recheck_keys.contains(&item.library_key))
             .collect())
     }
 
@@ -641,6 +712,59 @@ mod tests {
         test_eq!(
             rerank_prefixes(&["short"; 10], query_len),
             vec!["short"; 10]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_search_results_are_grouped_by_paper() {
+        let paths = TestPaths::new();
+        let embedding_config = EmbeddingProviderConfig::Gemini(zqa_rag::config::GeminiConfig {
+            embedding_dims: 4,
+            ..Default::default()
+        });
+        let store = LanceZoteroStore::from_embedding_config(embedding_config.clone())
+            .with_uri(&paths.db_uri);
+
+        let stored = [
+            make_zotero_item("MAIN", "PAPER1", "text"),
+            make_zotero_item("SUPPLEMENT", "PAPER1", "text"),
+            make_zotero_item("UNMATCHED", "PAPER1", "text"),
+            make_zotero_item("SINGLE", "PAPER2", "text"),
+            make_zotero_item("LAST", "PAPER3", "text"),
+        ];
+        let batch = library_to_arrow_with_embeddings(
+            &stored,
+            vec![vec![0.5; 4]; stored.len()],
+            &embedding_config,
+        )
+        .unwrap();
+        store.upsert_batches(vec![batch]).await.unwrap();
+
+        let [main, supplement, _, single, last] = stored;
+        let mut found = vec![supplement, single, last, main];
+
+        // The third paper is over the limit, but the first paper's second PDF is not.
+        keep_first_papers(&mut found, 2);
+        test_eq!(found.len(), 3);
+
+        let papers = store.group_by_paper(found).await.unwrap();
+        let keys: Vec<_> = papers
+            .iter()
+            .map(|paper| {
+                let others: Vec<_> = paper
+                    .other_pdfs
+                    .iter()
+                    .map(|pdf| pdf.library_key.as_str())
+                    .collect();
+                (paper.item.metadata.library_key.as_str(), others)
+            })
+            .collect();
+        test_eq!(
+            keys,
+            vec![
+                ("SUPPLEMENT", vec!["MAIN", "UNMATCHED"]),
+                ("SINGLE", vec![])
+            ]
         );
     }
 

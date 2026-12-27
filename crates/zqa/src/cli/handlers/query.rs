@@ -27,7 +27,7 @@ use crate::tools::mixins::ToolExt;
 use crate::tools::retrieval::RetrievalTool;
 use crate::tools::summarization::SummarizationTool;
 
-/// Perform a vector search and return the titles of the matching items.
+/// Perform a vector search and return the titles of the matching papers.
 ///
 /// The search timing is emitted as a secondary-text event. The titles are returned rather than
 /// emitted, so the caller decides where they go: the REPL emits them as text events, and the
@@ -41,7 +41,7 @@ use crate::tools::summarization::SummarizationTool;
 ///
 /// # Returns
 ///
-/// The titles of the matching items, best match first.
+/// The title of each matching paper, best match first.
 ///
 /// # Errors
 ///
@@ -80,7 +80,7 @@ pub(crate) async fn search_titles(
 
     Ok(search_results
         .into_iter()
-        .map(|item| item.metadata.title)
+        .map(|paper| paper.item.metadata.title)
         .collect())
 }
 
@@ -529,6 +529,20 @@ mod tests {
             })
             .sum();
         assert!(output_len > 20);
+
+        // This paper has two PDFs in the toy library, but is listed once.
+        let lines: Vec<&str> = events
+            .iter()
+            .filter_map(|event| match event {
+                EngineEvent::Text { message }
+                    if message.starts_with("Learning Rate Curriculum") =>
+                {
+                    Some(message.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        test_eq!(lines, vec!["Learning Rate Curriculum\n"]);
     }
 
     #[retry(3)]
