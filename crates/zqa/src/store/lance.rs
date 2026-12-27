@@ -29,7 +29,7 @@ use crate::utils::library::{
     ZoteroItem, ZoteroItemMetadata, ZoteroItemSet, parse_library_metadata,
 };
 
-/// Bytes of query and paper text sent to the reranker in one search. Voyage's lite rerank models
+/// Bytes of query and PDF text sent to the reranker in one search. Voyage's lite rerank models
 /// reject requests over 300K tokens, counting the query once per document. PDF text with
 /// equations, references, and tables can tokenize at about 2 bytes per token, so this stays under
 /// that cap. Rerank cost also grows with the text sent.
@@ -50,12 +50,12 @@ fn keep_first_papers(items: &mut Vec<ZoteroItem>, limit: usize) {
     });
 }
 
-/// Cut each paper's text to an equal share of [`RERANK_BYTE_BUDGET`], so that one rerank request
-/// stays within it however many papers the search returns.
+/// Cut each PDF's text to an equal share of [`RERANK_BYTE_BUDGET`], so that one rerank request
+/// stays within it however many PDFs the search returns.
 ///
 /// # Arguments
 ///
-/// * `texts` - The full text of each paper.
+/// * `texts` - The full text of each PDF.
 /// * `query_len` - Length of the query in bytes. Rerankers count the query once per document.
 ///
 /// # Returns
