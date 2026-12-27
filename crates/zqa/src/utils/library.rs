@@ -1199,6 +1199,12 @@ mod tests {
         assert!(start.elapsed() < Duration::from_secs(1));
         test_eq!(locked, unlocked);
 
+        // Items are equal if their keys match, so check separately that these are the committed titles.
+        let titles = |items: &[ZoteroItemMetadata]| -> Vec<String> {
+            items.iter().map(|item| item.title.clone()).collect()
+        };
+        test_eq!(titles(&locked), titles(&unlocked));
+
         let mut items: Vec<ZoteroItem> = locked
             .into_iter()
             .map(|metadata| ZoteroItem {
