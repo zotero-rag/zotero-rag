@@ -89,7 +89,8 @@ where
     ///
     /// A JSON object with a `"summaries"` key mapping to a list of summary strings,
     /// one per successfully processed paper, and an `"errors"` key mapping to a list
-    /// of error messages for papers that failed to summarize.
+    /// of error messages for papers that failed to summarize. PDFs with no text, such as
+    /// scans, are reported in `"errors"` without calling the LLM.
     fn call(
         &self,
         args: serde_json::Value,
@@ -110,11 +111,22 @@ where
                 results.len()
             );
 
+            let mut errors = Vec::new();
             let mut set = JoinSet::new();
+
             for item in results {
-                let client = llm_client.clone();
                 let text = item.text;
                 let metadata = item.metadata;
+
+                if text.trim().is_empty() {
+                    errors.push(format!(
+                        "The PDF with item ID {} has no extractable text",
+                        metadata.library_key
+                    ));
+                    continue;
+                }
+
+                let client = llm_client.clone();
                 let query_cloned = input.query.clone();
 
                 set.spawn(async move {
@@ -137,7 +149,6 @@ where
                 set.join_all().await;
 
             let mut summaries = Vec::new();
-            let mut errors = Vec::new();
 
             for result in summarization_results {
                 match result {
@@ -182,7 +193,7 @@ mod tests {
     use zqa_rag::providers::registry::provider_registry;
 
     use super::*;
-    use crate::common::test_support::{TestPaths, get_config};
+    use crate::common::test_support::{TestPaths, get_config, make_zotero_item};
     use crate::config::MockConfig;
     use crate::store::lance::LanceZoteroStore;
 
@@ -342,6 +353,9 @@ mod tests {
         let setup_result = paths.process(None, &mut setup_ctx).await;
         assert!(setup_result.is_ok(), "Failed to set up test database");
 
+        let blank = make_zotero_item("BLANK", "BLANK", " \n ");
+        setup_ctx.store.upsert_items(vec![blank]).await.unwrap();
+
         let (cost_tx, mut cost_rx) = tokio::sync::mpsc::unbounded_channel();
         let tool = make_tool_with_uri(
             vec![
@@ -358,7 +372,7 @@ mod tests {
 
         let args = json!({
             "query": "What is the main contribution of this paper?",
-            "ids": ["5KWS383N"]  // Known working test ID
+            "ids": ["5KWS383N", "BLANK"]  // The first is a known working test ID
         });
         let result = tool.call(args).await;
         test_ok!(result);
@@ -376,12 +390,10 @@ mod tests {
         let summaries = response.get("summaries").unwrap().as_array().unwrap();
         let errors = response.get("errors").unwrap().as_array().unwrap();
 
-        // Should have generated at least one summary and no errors
-        assert!(
-            !summaries.is_empty(),
-            "Should generate at least one summary"
-        );
-        assert!(errors.is_empty(), "Should have no errors for valid data");
+        // Only the PDF with text is summarized; the blank one is reported.
+        test_eq!(summaries.len(), 1);
+        test_eq!(errors.len(), 1);
+        test_contains!(errors[0].as_str().unwrap(), "BLANK");
 
         // The mock client reports no tokens, so only the number of updates is checked.
         let usage_updates = std::iter::from_fn(|| cost_rx.try_recv().ok()).count();
