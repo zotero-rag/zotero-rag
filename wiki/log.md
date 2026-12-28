@@ -1,5 +1,8 @@
 # Update Log
 
+## 2026-12-27
+* **Update**: Documented how PDFs with no extractable text are handled
+
 ## 2026-12-26
 * **Update**: Documented how `/process` refreshes stored metadata and updates the search indices
 * **Update**: Documented how searches group PDFs by paper

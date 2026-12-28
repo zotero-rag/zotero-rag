@@ -812,6 +812,11 @@ pub fn get_authors(
 enum ParseOutcome {
     /// PDF extraction succeeded, and the result is attached.
     Success(ZoteroItem),
+    /// The PDF has no extractable text, for example because it is a scan.
+    NoText {
+        /// The library key of the item.
+        library_key: String,
+    },
     /// The item in Zotero is not a PDF, and was not parsed.
     NotPdf,
     /// The item's metadata had an invalid path.
@@ -828,7 +833,7 @@ enum ParseOutcome {
 }
 
 /// Parses the Zotero library, also parsing PDF files if they exist on disk. If not, we currently
-/// discard those items.
+/// discard those items. PDFs with no extractable text are discarded too.
 ///
 /// # Arguments
 ///
@@ -861,7 +866,8 @@ pub async fn parse_library<T: ZoteroStore>(
         parse_library_metadata(library_path, start_from, limit)?
     };
 
-    parse_library_items(event_tx, metadata).await
+    let (items, _) = parse_library_items(event_tx, metadata).await?;
+    Ok(items)
 }
 
 /// Extract PDF text in parallel for each item in `metadata`, emitting progress and any extraction
@@ -875,7 +881,9 @@ pub async fn parse_library<T: ZoteroStore>(
 ///
 /// # Returns
 ///
-/// Successfully parsed [`ZoteroItem`]s.
+/// A tuple with:
+/// * the successfully parsed [`ZoteroItem`]s, which all have text;
+/// * the library keys of the PDFs that have no extractable text, such as scans.
 ///
 /// # Errors
 ///
@@ -884,7 +892,7 @@ pub async fn parse_library<T: ZoteroStore>(
 pub(crate) async fn parse_library_items(
     event_tx: Option<&mpsc::Sender<EngineEvent>>,
     metadata: Vec<ZoteroItemMetadata>,
-) -> Result<Vec<ZoteroItem>, LibraryParsingError> {
+) -> Result<(Vec<ZoteroItem>, Vec<String>), LibraryParsingError> {
     // Calls (from `parse_library`, which is `pub`, and `/process`) can overlap. Numbering keeps
     // each call's progress IDs unique.
     static NEXT_PARSE_ID: AtomicUsize = AtomicUsize::new(0);
@@ -894,7 +902,7 @@ pub(crate) async fn parse_library_items(
     if metadata.is_empty() {
         log::warn!("The library seems to be empty.");
 
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     }
 
     log::info!("Found library with {} new items.", metadata.len());
@@ -952,6 +960,12 @@ pub(crate) async fn parse_library_items(
                         log::debug!("Processing {path_str}");
 
                         match extract_text(path_str) {
+                            Ok(content) if content.text_content.trim().is_empty() => {
+                                log::warn!("No text in PDF {path_str}");
+                                ParseOutcome::NoText {
+                                    library_key: task.library_key,
+                                }
+                            }
                             Ok(content) => ParseOutcome::Success(ZoteroItem {
                                 metadata: task,
                                 text: content.text_content,
@@ -1004,6 +1018,7 @@ pub(crate) async fn parse_library_items(
     let mut completed = 0;
 
     // Failure type counts
+    let mut no_text_keys = Vec::new();
     let mut not_pdf = 0;
     let mut invalid_path = 0;
     let mut panicked_thread = 0;
@@ -1012,6 +1027,7 @@ pub(crate) async fn parse_library_items(
     while let Some(item) = outcome_rx.recv().await {
         match item {
             ParseOutcome::Success(item) => results.push(item),
+            ParseOutcome::NoText { library_key } => no_text_keys.push(library_key),
             ParseOutcome::NotPdf => not_pdf += 1,
             ParseOutcome::InvalidPath => invalid_path += 1,
             ParseOutcome::Panic => panicked_thread += 1,
@@ -1064,6 +1080,7 @@ pub(crate) async fn parse_library_items(
         let mut summary = format!("{fail_count} items could not be parsed:");
 
         for (count, reason) in [
+            (no_text_keys.len(), "had no extractable text"),
             (not_pdf, "were not PDFs"),
             (invalid_path, "had invalid file paths"),
             (panicked_thread, "had unexpected errors"),
@@ -1087,7 +1104,7 @@ pub(crate) async fn parse_library_items(
             .await;
     }
 
-    Ok(results)
+    Ok((results, no_text_keys))
 }
 
 #[cfg(test)]

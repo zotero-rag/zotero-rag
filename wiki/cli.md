@@ -103,6 +103,7 @@ embeds them, and asks `LanceZoteroStore` to upsert them.
   Zotero. A failure is a warning; processing continues.
 - `refresh_stale_metadata` updates the title, PDF path, `parent_key`, and `attachment_title` of stored rows that differ from Zotero, without parsing or embedding the PDF again. It keeps the stored `file_hash`, which describes the PDF that was last parsed. A failure is a warning; processing continues.
 - Only items whose `library_key` is not in the store count as new. Rows with blank text or an all-zero embedding are treated as missing, so they are parsed again.
+- PDFs with no extractable text, such as scans, are not stored: a blank row can rank above real papers in a vector search. `/process` and `/batch create` count them in the parse summary, `/batch check` drops them from older batches, and `/process` deletes a stored row if its PDF still has no text. They are parsed again on every run, in case the PDF has changed.
 - After refreshing rows and after saving new ones, `/process` adds them to the existing search indices. If that fails, it sends a `Warning` event and searches are slower until `/index` succeeds. Only `/index` and `/batch` imports create the indices.
 - Items whose embedding fails are left out of the store and listed in the
   summary (up to five titles), so the next `/process` picks them up again.

@@ -424,6 +424,8 @@ async fn handle_successful_batch_results(
     let to_insert = items_to_embeddings
         .into_iter()
         .filter(|(item, _)| !current_keys.contains(&item.library_key))
+        // Batches submitted by older versions can include PDFs with no text.
+        .filter(|(item, _)| !item.text.trim().is_empty())
         .filter(|(item, _)| {
             cache.get(&item.hash).is_none_or(|entry| {
                 entry.provider_id != batch.provider || entry.model != batch.model
@@ -445,7 +447,7 @@ async fn handle_successful_batch_results(
         // The user likely doesn't really care about the WAL semantics.
         ctx.emit(EngineEvent::Text {
             message:
-                "All items in the batch were duplicates or already up to date; no action taken.\n"
+                "All items in the batch were duplicates, already up to date, or had no text; no action taken.\n"
                     .into(),
         })
         .await?;
@@ -455,7 +457,7 @@ async fn handle_successful_batch_results(
 
     ctx.emit(EngineEvent::StatusUpdate {
         message: format!(
-            "{} items to insert, {num_up_to_date} items already up to date, {} items dropped as duplicates.\n",
+            "{} items to insert, {num_up_to_date} items already up to date, {} items dropped as duplicates or for having no text.\n",
             to_insert.len(),
             batch.items.len() - num_up_to_date - to_insert.len()
         ),

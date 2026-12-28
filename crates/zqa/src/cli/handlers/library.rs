@@ -111,10 +111,12 @@ fn take_next_items(
 ///
 /// This parses the library, extracts text from each file, generates embeddings, and stores the
 /// records in LanceDB. Items that could not be embedded are not stored, so a later `/process`
-/// picks them up again. Before parsing, rows whose attachment is no longer in the Zotero library are
-/// deleted (see [`remove_stale_library_items`]), and rows whose metadata changed in Zotero are updated
-/// without parsing the PDF again (see [`refresh_stale_metadata`]). Rows that were updated or added are
-/// then added to the existing search indices. If any of these steps fails, a warning is emitted and
+/// picks them up again. PDFs with no extractable text are not stored either, and a row that already
+/// exists for one is deleted, since it can't answer a search but can crowd out papers that do.
+/// Before parsing, rows whose attachment is no longer in the Zotero library are deleted (see
+/// [`remove_stale_library_items`]), and rows whose metadata changed in Zotero are updated without
+/// parsing the PDF again (see [`refresh_stale_metadata`]). Rows that were updated or added are then
+/// added to the existing search indices. If any of these steps fails, a warning is emitted and
 /// processing continues.
 ///
 /// # Arguments
@@ -224,7 +226,7 @@ pub(crate) async fn handle_process_cmd(
     }
 
     let item_metadata = take_next_items(item_metadata, attempted)?;
-    let items = parse_library_items(ctx.event_tx.as_ref(), item_metadata)
+    let (items, no_text_keys) = parse_library_items(ctx.event_tx.as_ref(), item_metadata)
         .await
         .map_err(ArrowError::from)?;
     log::info!("Finished parsing library items.");
@@ -250,6 +252,14 @@ pub(crate) async fn handle_process_cmd(
         .await?;
 
         return Ok(());
+    }
+
+    // Upserting creates the table if there was none, so this can only run after it.
+    if let Err(e) = ctx.store.delete_by_library_keys(&no_text_keys).await {
+        ctx.emit(EngineEvent::Warning {
+            message: format!("Could not remove stored items that have no text: {e}\n"),
+        })
+        .await?;
     }
 
     if indexed > 0 {
@@ -612,6 +622,33 @@ mod tests {
         assert!(!refreshed.metadata.is_stale(&current));
         test_eq!(refreshed.metadata.file_hash.as_deref(), Some("old hash"));
         test_eq!(refreshed.text, "stored text");
+
+        // A stored row with no text is deleted if its PDF still has none.
+        let no_text_item = parse_library_metadata(Some(broken_library.path()), None, None)
+            .unwrap()
+            .remove(0);
+        std::fs::create_dir_all(no_text_item.file_path.parent().unwrap()).unwrap();
+        std::fs::copy(library.join("../no_text.pdf"), &no_text_item.file_path).unwrap();
+        let no_text_row = library_to_arrow_with_embeddings(
+            &[make_zotero_item(&no_text_item.library_key, "PARENT", "")],
+            vec![vec![0.0; embedding_config.dims()]],
+            &embedding_config,
+        )
+        .unwrap();
+        ctx.store.upsert_batches(vec![no_text_row]).await.unwrap();
+
+        let (result, events) =
+            capture_events(&mut broken_ctx, async |ctx| paths.process(None, ctx).await).await;
+        test_ok!(result);
+        assert!(events.iter().any(|event| matches!(
+            event,
+            EngineEvent::Warning { message }
+                if message.contains("1 failed because they had no extractable text.")
+        )));
+
+        let stored_keys = broken_ctx.store.library_keys().await.unwrap();
+        test_eq!(stored_keys.len(), 6);
+        assert!(!stored_keys.contains(&no_text_item.library_key));
     }
 
     #[tokio::test]
