@@ -30,8 +30,8 @@ yanked = "deny"
 
 # Advisory IDs we have explicitly reviewed and chosen to accept. Every entry
 # must include a rationale. Most are "unmaintained" notices for transitive
-# crates we don't control; the zstd entries are vulnerabilities with no
-# compatible fix, each with a note on why it doesn't reach zqa's inputs.
+# crates we don't control; the zbus entry is a vulnerability with no
+# compatible fix, with a note on what it can affect.
 # Revisit this list whenever dependencies are updated.
 ignore = [
     # dotenv: unmaintained (author archived the repo). We use it directly in
@@ -50,6 +50,15 @@ ignore = [
     # https://rustsec.org/advisories/RUSTSEC-2026-0555
     { id = "RUSTSEC-2026-0542", reason = "humantime unmaintained (info only); pulled in transitively by lance and object_store via lancedb (as well as zqa)" },
     { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained (info only); pulled in transitively by arrow/datafusion/lancedb, gpui-kit, and lopdf (as well as zqa)" },
+
+    # zbus: denial of service. Another program on the D-Bus bus can send a
+    # message that makes zbus stop reading from its connection. Only zqa-gui on
+    # Linux uses it, through GPUI Kit, for accessibility, desktop portals,
+    # notifications, and the keyring, so those can stop working until a restart.
+    # The fix needs zbus 6.9, but accesskit_unix and atspi still require 5.x.
+    # Remove this once GPUI Kit's dependencies move to zbus 6.9 or later.
+    # https://rustsec.org/advisories/RUSTSEC-2026-0724
+    { id = "RUSTSEC-2026-0724", reason = "zbus denial of service; only affects D-Bus features of zqa-gui on Linux, and accesskit_unix and atspi don't support the fixed zbus 6.9 yet" },
 ]
 
 [licenses]
