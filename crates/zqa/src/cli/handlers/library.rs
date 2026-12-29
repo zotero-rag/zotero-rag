@@ -759,15 +759,8 @@ mod tests {
                 "kept",
                 false,
             ),
-            // Nothing shows that this PDF changed, so its current hash is adopted.
-            (
-                no_stored_hash,
-                None,
-                "kept",
-                no_stored_hash.file_hash.as_deref(),
-                "kept",
-                false,
-            ),
+            // Nothing shows that this PDF changed, so the hash of the file on disk is adopted.
+            (no_stored_hash, None, "kept", Some(new_hash), "kept", false),
         ];
 
         let mut ctx = paths.context(vec![]);

@@ -618,8 +618,9 @@ pub(crate) async fn save_items_with_same_text<T: ZoteroStore>(
 ///
 /// For items that are considered stale (see [`ZoteroItemMetadata::is_stale`]), this copies the new
 /// metadata to the store, except for the file hash, which has to keep describing the PDF that the
-/// stored text came from. An item with no stored hash gets the current one, so that later changes to
-/// its PDF can be found.
+/// stored text came from. An item with no stored hash gets the hash of the file on disk, so that later
+/// changes to its PDF can be found. Zotero's hash is not used for this, since it may belong to a
+/// version that has not been downloaded yet. If the file can't be read, the item still has no hash.
 ///
 /// # Arguments
 ///
@@ -648,7 +649,6 @@ pub(crate) async fn refresh_stale_metadata<T: ZoteroStore>(
             let file_hash = stored
                 .file_hash
                 .clone()
-                .or_else(|| item.file_hash.clone())
                 .or_else(|| hash_file(&item.file_path).ok());
 
             (stored.is_stale(item) || file_hash != stored.file_hash).then(|| ZoteroItemMetadata {
