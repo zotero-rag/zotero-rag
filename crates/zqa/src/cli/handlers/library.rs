@@ -194,7 +194,9 @@ pub(crate) async fn handle_process_cmd(
             }
         };
 
-        match refresh_stale_metadata(&ctx.store, &stored, &library_items).await {
+        match refresh_stale_metadata(ctx.event_tx.as_ref(), &ctx.store, &stored, &library_items)
+            .await
+        {
             Ok(0) => {}
             // Updated rows drop out of the indices, so add them back now: the user can still decline
             // to parse the new items.
@@ -207,7 +209,7 @@ pub(crate) async fn handle_process_cmd(
             }
         }
 
-        let changed = find_changed_items(&stored, &library_items);
+        let changed = find_changed_items(ctx.event_tx.as_ref(), &stored, &library_items).await;
         changed_keys = changed
             .iter()
             .map(|item| item.library_key.clone())

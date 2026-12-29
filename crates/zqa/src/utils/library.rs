@@ -3,6 +3,7 @@ use std::fmt::Write;
 use std::fs::File;
 use std::hash::Hash;
 use std::io::Read;
+use std::num::NonZeroUsize;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic;
@@ -13,11 +14,13 @@ use std::{env, fs, io, thread};
 use arrow_array::cast::AsArray;
 use arrow_array::{Array, ArrayAccessor, RecordBatch, StringArray};
 use directories::UserDirs;
+use futures::{StreamExt, stream};
 use md5::{Digest, Md5};
 use rusqlite::{Connection, ErrorCode, OpenFlags};
 use serde::Serialize;
 use thiserror::Error;
 use tokio::sync::mpsc;
+use tokio::task;
 use zqa_pdftools::parse::extract_text;
 
 use crate::io::EngineEvent;
@@ -525,6 +528,64 @@ fn hash_file(path: &Path) -> Result<String, io::Error> {
     Ok(format!("{:032x}", u128::from_be_bytes(digest.into())))
 }
 
+/// Hash files on several threads, showing a progress bar in the meantime.
+///
+/// Reading a whole library can take a while, so this runs on Tokio's blocking threads. The caller's
+/// task stays free to render events.
+///
+/// # Arguments
+///
+/// * `event_tx` - Where to send progress events, if anywhere.
+/// * `paths` - The files to hash.
+///
+/// # Returns
+///
+/// The hash of each file (see [`hash_file`]), in the order of `paths`, or `None` for files that can't
+/// be read.
+async fn hash_files(
+    event_tx: Option<&mpsc::Sender<EngineEvent>>,
+    paths: Vec<PathBuf>,
+) -> Vec<Option<String>> {
+    if paths.is_empty() {
+        return Vec::new();
+    }
+
+    let n_threads = thread::available_parallelism().map_or(1, NonZeroUsize::get);
+    let progress_id = String::from("hash-pdfs");
+    EngineEvent::ProgressStart {
+        id: progress_id.clone(),
+        label: "Checking PDFs for changes".into(),
+        total: Some(paths.len() as u64),
+    }
+    .maybe_send(event_tx)
+    .await;
+
+    let mut hashes = Vec::with_capacity(paths.len());
+    let mut results = stream::iter(paths)
+        .map(|path| task::spawn_blocking(move || hash_file(&path).ok()))
+        .buffered(n_threads);
+
+    while let Some(result) = results.next().await {
+        hashes.push(result.unwrap_or_else(|e| {
+            log::error!("Failed to hash a PDF: {e}");
+            None
+        }));
+
+        EngineEvent::ProgressUpdate {
+            id: progress_id.clone(),
+            completed: hashes.len() as u64,
+        }
+        .maybe_send(event_tx)
+        .await;
+    }
+
+    EngineEvent::ProgressComplete { id: progress_id }
+        .maybe_send(event_tx)
+        .await;
+
+    hashes
+}
+
 /// Find the stored items whose PDF has changed since it was parsed.
 ///
 /// A PDF is only read if the hash that Zotero recorded is missing or differs from the stored one.
@@ -534,31 +595,44 @@ fn hash_file(path: &Path) -> Result<String, io::Error> {
 ///
 /// # Arguments
 ///
+/// * `event_tx` - Where to send progress events while PDFs are read, if anywhere.
 /// * `stored` - The stored items to check (from [`ZoteroStore::existing_item_metadata`]).
 /// * `library_items` - Current Zotero library items (from [`parse_library_metadata`]).
 ///
 /// # Returns
 ///
 /// The current Zotero metadata of the items whose PDF should be parsed again.
-pub(crate) fn find_changed_items(
+pub(crate) async fn find_changed_items(
+    event_tx: Option<&mpsc::Sender<EngineEvent>>,
     stored: &[ZoteroItemMetadata],
     library_items: &[ZoteroItemMetadata],
 ) -> Vec<ZoteroItemMetadata> {
     let current: HashSet<&ZoteroItemMetadata> = library_items.iter().collect();
 
-    stored
+    let (candidates, stored_hashes): (Vec<&ZoteroItemMetadata>, Vec<&String>) = stored
         .iter()
         .filter_map(|stored| {
             let item = *current.get(stored)?;
             let stored_hash = stored.file_hash.as_ref()?;
 
-            if item.file_hash.as_ref() == Some(stored_hash) {
-                return None;
-            }
-
-            let disk_hash = hash_file(&item.file_path).ok()?;
-            (disk_hash != *stored_hash).then(|| item.clone())
+            (item.file_hash.as_ref() != Some(stored_hash)).then_some((item, stored_hash))
         })
+        .unzip();
+
+    let paths = candidates
+        .iter()
+        .map(|item| item.file_path.clone())
+        .collect();
+    let disk_hashes = hash_files(event_tx, paths).await;
+
+    candidates
+        .into_iter()
+        .zip(stored_hashes)
+        .zip(disk_hashes)
+        .filter(|((_, stored_hash), disk_hash)| {
+            disk_hash.as_ref().is_some_and(|hash| hash != *stored_hash)
+        })
+        .map(|((item, _), _)| item.clone())
         .collect()
 }
 
@@ -624,6 +698,7 @@ pub(crate) async fn save_items_with_same_text<T: ZoteroStore>(
 ///
 /// # Arguments
 ///
+/// * `event_tx` - Where to send progress events while PDFs are read, if anywhere.
 /// * `store` - The vector store to update.
 /// * `stored` - The stored items to compare against (from [`ZoteroStore::existing_item_metadata`]).
 /// * `library_meta` - Fresh metadata from Zotero's DB.
@@ -636,20 +711,33 @@ pub(crate) async fn save_items_with_same_text<T: ZoteroStore>(
 ///
 /// * [`LibraryParsingError::LanceDBError`] if the store could not be updated.
 pub(crate) async fn refresh_stale_metadata<T: ZoteroStore>(
+    event_tx: Option<&mpsc::Sender<EngineEvent>>,
     store: &T,
     stored: &[ZoteroItemMetadata],
     library_meta: &[ZoteroItemMetadata],
 ) -> Result<usize, LibraryParsingError> {
     let current: HashSet<&ZoteroItemMetadata> = library_meta.iter().collect();
 
-    let changed: Vec<ZoteroItemMetadata> = stored
+    let pairs: Vec<(&ZoteroItemMetadata, &ZoteroItemMetadata)> = stored
         .iter()
-        .filter_map(|stored| {
-            let item = *current.get(stored)?;
+        .filter_map(|stored| Some((stored, *current.get(stored)?)))
+        .collect();
+
+    let unhashed_paths = pairs
+        .iter()
+        .filter(|(stored, _)| stored.file_hash.is_none())
+        .map(|(_, item)| item.file_path.clone())
+        .collect();
+    let mut disk_hashes = hash_files(event_tx, unhashed_paths).await.into_iter();
+
+    let changed: Vec<ZoteroItemMetadata> = pairs
+        .into_iter()
+        .filter_map(|(stored, item)| {
+            // `disk_hashes` has one entry for each item without a stored hash, in the same order.
             let file_hash = stored
                 .file_hash
                 .clone()
-                .or_else(|| hash_file(&item.file_path).ok());
+                .or_else(|| disk_hashes.next().flatten());
 
             (stored.is_stale(item) || file_hash != stored.file_hash).then(|| ZoteroItemMetadata {
                 file_hash,
