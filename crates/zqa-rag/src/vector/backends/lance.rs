@@ -1823,7 +1823,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_create_or_update_indexes() {
-        // IVF-PQ index creation requires at least 256 rows
+        // Training the IVF-PQ index requires at least 256 rows. With fewer, Lance records an empty
+        // index and trains it once more data arrives.
         let row_count = 256;
         // Keep index training independent of live APIs and production embedding dimensions.
         let embedding_dims = 16;
