@@ -571,6 +571,9 @@ fn persist_hash_cache(file: &mut fs::File, cache: &HashCache) -> Result<(), CLIE
 /// Given a set of items, submit a batch request based on the configuration in `ctx`, and write the
 /// batch metadata file in the state dir.
 ///
+/// Items with no text are left out, since there is nothing to embed. If no items are left, nothing is
+/// submitted or written.
+///
 /// # Arguments
 ///
 /// * `ctx` - The app's context object
@@ -584,7 +587,19 @@ fn persist_hash_cache(file: &mut fs::File, cache: &HashCache) -> Result<(), CLIE
 ///     * writing to the state directory failed. This is typically caused by permission issues.
 ///     * writing out the serialized data failed
 /// * `CLIError::ChannelSendError` if the event receiver is closed.
-async fn retry_items(ctx: &mut Context, items: Vec<BatchItem>) -> Result<(), CLIError> {
+async fn retry_items(ctx: &mut Context, mut items: Vec<BatchItem>) -> Result<(), CLIError> {
+    // Batches submitted by older versions can include PDFs with no text.
+    items.retain(|item| !item.text.trim().is_empty());
+
+    if items.is_empty() {
+        ctx.emit(EngineEvent::StatusUpdate {
+            message: "None of the items to submit have text, so no batch was created.\n".into(),
+        })
+        .await?;
+
+        return Ok(());
+    }
+
     let cfg = ctx.config.get_embedding_config();
     let Some(cfg) = cfg else {
         // `CommandError` variants don't exit the CLI
@@ -1214,7 +1229,7 @@ mod tests {
     use chrono::{Duration, Utc};
     use serial_test::serial;
     use tempfile::tempdir;
-    use zqa_macros::{test_contains, test_eq};
+    use zqa_macros::{test_contains, test_eq, test_ok};
     use zqa_rag::capabilities::{BatchAPIProvider, BatchJobState};
     use zqa_rag::embedding::common::{
         BatchEmbeddingError, BatchEmbeddingRequest, BatchEmbeddingResult, BatchEmbeddingResults,
@@ -1232,6 +1247,7 @@ mod tests {
         TestPaths, capture_events, create_test_context, make_zotero_item, respond_to_events,
     };
     use crate::io::EngineEvent;
+    use crate::store::common::ZoteroStore;
     use crate::utils::library::{ZoteroItem, ZoteroItemMetadata, parse_library_metadata};
 
     /// A [`CacheEntry`] for a VoyageAI batch with the given model and sequence number.
@@ -2064,6 +2080,59 @@ mod tests {
                 assert!(batch_dir.join("batch_1.log").exists());
             },
         )
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial]
+    async fn fetch_results_drops_items_with_no_text() {
+        let paths = TestPaths::new();
+        let batch_dir = paths.dir.path().join("batches");
+        fs::create_dir_all(&batch_dir).unwrap();
+        fs::write(batch_dir.join("batch_1.log"), "placeholder").unwrap();
+
+        temp_env::async_with_vars([("ZQA_STATE_DIR", Some(paths.dir.path()))], async {
+            let mut ctx = paths.context(vec![]);
+
+            // K0 and K1 were embedded, but only K0 has text. K2 failed and has no text either.
+            let mut batch = make_metadata_at(Utc::now() - Duration::seconds(5), 3);
+            batch.items[1].text = " \n ".into();
+            batch.items[2].text = String::new();
+
+            let mut results = make_results(&["K0", "K1"], &["K2"]);
+            for result in &mut results.succeeded {
+                result.embedding = vec![0.5; ctx.store.get_embedding_config().dims()];
+            }
+
+            let mut events = Vec::new();
+            let result = respond_to_events(
+                &mut ctx,
+                async |ctx| {
+                    prompt_and_fetch_batch_results(ctx, MockBatchProvider { results }, &batch).await
+                },
+                |event| match event {
+                    EngineEvent::Confirm { reply, .. } => reply.send(true).unwrap(),
+                    // Import the successful items and retry the rest.
+                    EngineEvent::Choose { reply, .. } => reply.send(0).unwrap(),
+                    event => events.push(event),
+                },
+            )
+            .await;
+            test_ok!(result);
+            test_eq!(ctx.store.library_keys().await.unwrap(), vec!["K0"]);
+
+            let cache = fs::read_to_string(batch_dir.join(".hash_cache")).unwrap();
+            let cache: HashCache = serde_json::from_str(&cache).unwrap();
+            test_eq!(cache.keys().collect::<Vec<_>>(), vec![&batch.items[0].hash]);
+
+            // The retry has nothing to submit, so the batch is finished and no new one is written.
+            assert!(events.iter().any(|event| matches!(
+                event,
+                EngineEvent::StatusUpdate { message } if message.contains("no batch was created")
+            )));
+            assert!(get_pending_batches().unwrap().is_empty());
+            assert!(!batch_dir.join("batch_1.log").exists());
+        })
         .await;
     }
 
