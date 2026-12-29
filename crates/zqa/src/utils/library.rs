@@ -643,7 +643,8 @@ pub(crate) async fn find_changed_items(
 ///
 /// * `store` - The vector store to update.
 /// * `items` - Newly parsed items, which may include items that are not in the store.
-/// * `changed_keys` - Library keys of the items that were parsed again because their PDF changed.
+/// * `changed_keys` - Library keys of the stored items whose PDF changed, whether or not they are in
+///   `items`.
 ///
 /// # Returns
 ///
@@ -659,12 +660,22 @@ pub(crate) async fn save_items_with_same_text<T: ZoteroStore>(
     items: Vec<ZoteroItem>,
     changed_keys: &[String],
 ) -> Result<(Vec<ZoteroItem>, usize), LibraryParsingError> {
-    if changed_keys.is_empty() {
+    // `changed_keys` can include items that this run did not parse. Leave those out, since the lookup
+    // loads whole rows.
+    let changed_keys: HashSet<&String> = changed_keys.iter().collect();
+    let parsed_keys: Vec<String> = items
+        .iter()
+        .map(|item| &item.metadata.library_key)
+        .filter(|key| changed_keys.contains(key))
+        .cloned()
+        .collect();
+
+    if parsed_keys.is_empty() {
         return Ok((items, 0));
     }
 
     let stored_texts: HashMap<String, String> = store
-        .get_items_by_keys(changed_keys)
+        .get_items_by_keys(&parsed_keys)
         .await
         .map_err(|e| LibraryParsingError::LanceDBError(e.to_string()))?
         .into_iter()

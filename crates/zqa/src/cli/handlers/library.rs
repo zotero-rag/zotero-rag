@@ -119,8 +119,12 @@ fn take_next_items(
 /// parsing the PDF again (see [`refresh_stale_metadata`]). PDFs that changed since they were stored
 /// are parsed again, and embedded again only if their text is different (see [`find_changed_items`]
 /// and [`save_items_with_same_text`]). Until that succeeds, their old rows are kept. Rows that were
-/// updated or added are then added to the existing search indices. If any of these steps fails, a
-/// warning is emitted and processing continues.
+/// updated or added are then added to the existing search indices.
+///
+/// If deleting rows, refreshing metadata, or updating the indices fails, a warning is emitted and
+/// processing continues. If the library or the stored items can't be read, or the parsed items can't
+/// be embedded or saved, an error is emitted and processing stops. A later run then tries the items
+/// that were not saved again.
 ///
 /// # Arguments
 ///
