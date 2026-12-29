@@ -101,7 +101,8 @@ embeds them, and asks `LanceZoteroStore` to upsert them.
 - 100 or more new items trigger a confirmation prompt.
 - `remove_stale_library_items` deletes store rows whose items are gone from
   Zotero. A failure is a warning; processing continues.
-- `refresh_stale_metadata` updates the title, PDF path, `parent_key`, and `attachment_title` of stored rows that differ from Zotero, without parsing or embedding the PDF again. It keeps the stored `file_hash`, which describes the PDF that was last parsed. A failure is a warning; processing continues.
+- `refresh_stale_metadata` updates the title, PDF path, `parent_key`, and `attachment_title` of stored rows that differ from Zotero, without parsing or embedding the PDF again. It keeps the stored `file_hash`, which describes the PDF that was last parsed, and fills it in if there is none. A failure is a warning; processing continues.
+- `find_changed_items` finds stored PDFs that were replaced or edited. It compares the stored `file_hash` with Zotero's, and hashes the file on disk only if they differ or Zotero has none, for example because the library doesn't sync files. `/process` parses the changed PDFs again. If the text is the same, `save_items_with_same_text` updates only the metadata; otherwise the PDF is embedded again. If parsing or embedding fails, the old row stays and the next run retries. `/batch create` does not look for changed PDFs.
 - Only items whose `library_key` is not in the store count as new. Rows with blank text or an all-zero embedding are treated as missing, so they are parsed again.
 - PDFs with no extractable text, such as scans, are not stored: a blank row can rank above real papers in a vector search. `/process` and `/batch create` count them in the parse summary, `/batch check` drops them from older batches, including when it retries failed items, and `/process` deletes a stored row if its PDF still has no text. They are parsed again on every run, in case the PDF has changed.
 - After refreshing rows and after saving new ones, `/process` adds them to the existing search indices. If that fails, it sends a `Warning` event and searches are slower until `/index` succeeds. Only `/index` and `/batch` imports create the indices.
@@ -120,7 +121,7 @@ PDF text. `LanceZoteroStore` reads the database location from `LANCEDB_URI`.
 | --- | --- |
 | `library_key` | Zotero key of the PDF attachment. Identifies the row. |
 | `parent_key` | Zotero key of the paper the PDF belongs to, so PDFs of the same paper share it. A migrated row holds its own `library_key` here until it is filled in from Zotero. |
-| `file_hash` | File hash from Zotero, or null if Zotero has none. |
+| `file_hash` | MD5 hash of the PDF that the stored text came from, in the format Zotero uses, or null if unknown. |
 | `attachment_title` | Title of the attachment in Zotero, or null. |
 | `generation` | Always 0 for now. |
 

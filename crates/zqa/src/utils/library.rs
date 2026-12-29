@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 use std::fs::File;
 use std::hash::Hash;
@@ -8,11 +8,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic;
 use std::sync::atomic::AtomicUsize;
 use std::time::{Duration, Instant, SystemTime};
-use std::{env, thread};
+use std::{env, fs, io, thread};
 
 use arrow_array::cast::AsArray;
 use arrow_array::{Array, ArrayAccessor, RecordBatch, StringArray};
 use directories::UserDirs;
+use md5::{Digest, Md5};
 use rusqlite::{Connection, ErrorCode, OpenFlags};
 use serde::Serialize;
 use thiserror::Error;
@@ -235,7 +236,9 @@ pub struct ZoteroItemMetadata {
     pub authors: Option<Vec<String>>,
     /// Zotero key of the paper that the PDF is attached to. PDFs of the same paper share it.
     pub parent_key: String,
-    /// Hash of the PDF file as recorded by Zotero, or `None` if Zotero has not recorded one.
+    /// MD5 hash of the PDF file, in hex. For an item read from Zotero, this is the hash that Zotero
+    /// recorded, or `None` if it has not recorded one. For a stored item, this describes the PDF that
+    /// the stored text came from.
     pub file_hash: Option<String>,
     /// Title of the attachment itself, such as "Full Text PDF". The paper's title is in `title`.
     pub attachment_title: Option<String>,
@@ -503,11 +506,120 @@ pub async fn get_new_library_items<T: ZoteroStore>(
     Ok(filter_new_library_items(&stored, library_items))
 }
 
+/// Compute the MD5 hash of a file, in the same format as the hashes that Zotero records.
+///
+/// # Arguments
+///
+/// * `path` - The file to hash.
+///
+/// # Returns
+///
+/// The hash as 32 lowercase hex digits.
+///
+/// # Errors
+///
+/// * [`io::Error`] if the file cannot be read.
+fn hash_file(path: &Path) -> Result<String, io::Error> {
+    let digest = Md5::digest(fs::read(path)?);
+
+    Ok(format!("{:032x}", u128::from_be_bytes(digest.into())))
+}
+
+/// Find the stored items whose PDF has changed since it was parsed.
+///
+/// A PDF is only read if the hash that Zotero recorded is missing or differs from the stored one.
+/// The file on disk then decides, since it may not match Zotero's hash, for example if Zotero has not
+/// downloaded the new version yet. Items with no stored hash, or whose PDF can't be read, are left
+/// out.
+///
+/// # Arguments
+///
+/// * `stored` - The stored items to check (from [`ZoteroStore::existing_item_metadata`]).
+/// * `library_items` - Current Zotero library items (from [`parse_library_metadata`]).
+///
+/// # Returns
+///
+/// The current Zotero metadata of the items whose PDF should be parsed again.
+pub(crate) fn find_changed_items(
+    stored: &[ZoteroItemMetadata],
+    library_items: &[ZoteroItemMetadata],
+) -> Vec<ZoteroItemMetadata> {
+    let current: HashSet<&ZoteroItemMetadata> = library_items.iter().collect();
+
+    stored
+        .iter()
+        .filter_map(|stored| {
+            let item = *current.get(stored)?;
+            let stored_hash = stored.file_hash.as_ref()?;
+
+            if item.file_hash.as_ref() == Some(stored_hash) {
+                return None;
+            }
+
+            let disk_hash = hash_file(&item.file_path).ok()?;
+            (disk_hash != *stored_hash).then(|| item.clone())
+        })
+        .collect()
+}
+
+/// Update the stored metadata of items that were parsed again but whose text is still the same, for
+/// example because only annotations were added to the PDF. Their stored embeddings are kept.
+///
+/// # Arguments
+///
+/// * `store` - The vector store to update.
+/// * `items` - Newly parsed items, which may include items that are not in the store.
+/// * `changed_keys` - Library keys of the items that were parsed again because their PDF changed.
+///
+/// # Returns
+///
+/// A tuple with:
+/// * the items that still have to be embedded and saved;
+/// * the number of items whose text is the same.
+///
+/// # Errors
+///
+/// * [`LibraryParsingError::LanceDBError`] if the store could not be read or updated.
+pub(crate) async fn save_items_with_same_text<T: ZoteroStore>(
+    store: &T,
+    items: Vec<ZoteroItem>,
+    changed_keys: &[String],
+) -> Result<(Vec<ZoteroItem>, usize), LibraryParsingError> {
+    if changed_keys.is_empty() {
+        return Ok((items, 0));
+    }
+
+    let stored_texts: HashMap<String, String> = store
+        .get_items_by_keys(changed_keys)
+        .await
+        .map_err(|e| LibraryParsingError::LanceDBError(e.to_string()))?
+        .into_iter()
+        .map(|item| (item.metadata.library_key, item.text))
+        .collect();
+
+    let (same_text, to_embed): (Vec<_>, Vec<_>) = items
+        .into_iter()
+        .partition(|item| stored_texts.get(&item.metadata.library_key) == Some(&item.text));
+
+    if !same_text.is_empty() {
+        let metadata: Vec<_> = same_text.into_iter().map(|item| item.metadata).collect();
+        store
+            .update_item_metadata(&metadata)
+            .await
+            .map_err(|e| LibraryParsingError::LanceDBError(e.to_string()))?;
+
+        return Ok((to_embed, metadata.len()));
+    }
+
+    Ok((to_embed, 0))
+}
+
 /// Update `store`'s metadata from `library_meta`, which are assumed to be fresh.
 ///
 /// For items that are considered stale (see [`ZoteroItemMetadata::is_stale`]), this copies the new
 /// metadata to the store, except for the file hash, which has to keep describing the PDF that the
-/// stored text came from.
+/// stored text came from. An item with no stored hash gets the current one, so that later changes to
+/// its PDF can be found.
 ///
 /// # Arguments
 ///
@@ -533,10 +645,14 @@ pub(crate) async fn refresh_stale_metadata<T: ZoteroStore>(
         .iter()
         .filter_map(|stored| {
             let item = *current.get(stored)?;
+            let file_hash = stored
+                .file_hash
+                .clone()
+                .or_else(|| item.file_hash.clone())
+                .or_else(|| hash_file(&item.file_path).ok());
 
-            stored.is_stale(item).then(|| ZoteroItemMetadata {
-                // Keep the stored file hash, since it describes the PDF that was last parsed.
-                file_hash: stored.file_hash.clone(),
+            (stored.is_stale(item) || file_hash != stored.file_hash).then(|| ZoteroItemMetadata {
+                file_hash,
                 ..item.clone()
             })
         })
@@ -959,6 +1075,10 @@ pub(crate) async fn parse_library_items(
 
                         log::debug!("Processing {path_str}");
 
+                        // Zotero's hash may not match the file on disk, so store the hash of the
+                        // file that is parsed here.
+                        let file_hash = hash_file(&task.file_path).ok();
+
                         match extract_text(path_str) {
                             Ok(content) if content.text_content.trim().is_empty() => {
                                 log::warn!("No text in PDF {path_str}");
@@ -967,7 +1087,10 @@ pub(crate) async fn parse_library_items(
                                 }
                             }
                             Ok(content) => ParseOutcome::Success(ZoteroItem {
-                                metadata: task,
+                                metadata: ZoteroItemMetadata {
+                                    file_hash: file_hash.or(task.file_hash),
+                                    ..task
+                                },
                                 text: content.text_content,
                             }),
                             Err(e) => {
