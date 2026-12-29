@@ -123,8 +123,8 @@ fn take_next_items(
 ///
 /// If deleting rows, refreshing metadata, or updating the indices fails, a warning is emitted and
 /// processing continues. If the library or the stored items can't be read, or the parsed items can't
-/// be embedded or saved, an error is emitted and processing stops. A later run then tries the items
-/// that were not saved again.
+/// be embedded or saved, an error is emitted and processing stops. A later run then retries the
+/// items that were not saved.
 ///
 /// # Arguments
 ///
