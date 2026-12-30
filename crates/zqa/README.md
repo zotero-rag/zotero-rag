@@ -126,7 +126,7 @@ reasoning_budget = 2048
 
 ### Set up environment variables
 
-Environment variables override the matching keys in `config.toml`. `zqa` (the CLI and GUI) reads them at startup; the `zqa-rag` library never reads the environment and takes every setting from the configs `zqa` passes it. Create a `.env` in the directory you run `zqa` from, with the variables you need from this list:
+Environment variables override the matching keys in `config.toml`. `zqa` (the CLI and GUI) reads them at startup; the `zqa-rag` library never reads the environment and takes every setting from the configs `zqa` passes it. The CLI also loads a `.env` file, but the GUI doesn't, so for the GUI, use `config.toml` or export the variables before starting it. For the CLI, create a `.env` in the directory you run `zqa` from, with the variables you need from this list:
 
 ```
 ANTHROPIC_API_KEY=
