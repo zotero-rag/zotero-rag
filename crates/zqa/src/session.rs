@@ -193,8 +193,8 @@ impl Session {
     }
 
     /// Check that every active role in `config` has a section and (where required) an API key
-    /// before swapping it into the session, since the underlying `into_rag_config` conversions
-    /// panic on a missing key.
+    /// before swapping it into the session. The `into_rag_config` conversions accept a missing key,
+    /// so without this check the first request to the provider would fail.
     fn validate_active_providers(config: &Config) -> Result<(), CLIError> {
         use zqa_rag::providers::ProviderId;
 
@@ -395,8 +395,7 @@ mod tests {
         ));
         assert_eq!(session.ctx.config.model_provider, ModelProvider::OpenAI);
 
-        // Missing API keys on embedding, generation, or reranker roles fail gracefully instead of
-        // panicking later in `into_rag_config`.
+        // Missing API keys on embedding, generation, or reranker roles fail.
         temp_env::with_vars(
             [
                 ("VOYAGE_AI_API_KEY", None::<&str>),
