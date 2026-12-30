@@ -25,15 +25,15 @@ use zqa_rag::reranking::common::RerankProviderConfig;
 /// reduced, Matryoshka-style width for models that support dimension reduction, such as
 /// OpenAI's text-embedding-3 family and Voyage AI's models). Changing `embedding_model` or
 /// `embedding_dims` changes the vectors produced, so existing indexes must be rebuilt
-/// (delete `data/lancedb-table/`) after such a change.
+/// (delete `~/.local/state/zqa/data/lancedb-table/`) after such a change.
 ///
 /// ```toml
 /// model_provider = "anthropic"  # Generation model provider
 /// embedding_provider = "voyageai"  # Embedding model provider
-/// reranker_provider = "voyageai"  # Omit this to skip reranking
+/// reranker_provider = "voyageai"  # Omit this to disable reranking
 /// max_concurrent_requests = 5  # Max concurrent embedding requests
 /// max_retries = 3  # Max retries when network requests fail
-/// tool_iteration_limit = 15  # Max tool call-processing iterations per user message
+/// tool_iteration_limit = 20  # Max tool call-processing iterations per user message
 /// currency = "USD"  # ISO 4217 code for cost estimates; falls back to USD if no rate is available
 ///
 /// # `log_level` is a CLI-only arg so it isn't applied inadvertently.
@@ -41,56 +41,56 @@ use zqa_rag::reranking::common::RerankProviderConfig;
 /// # Provider-specific configs. This allows you to merely change the `model_provider`
 /// # above and have the settings for that provider applied.
 /// [anthropic]
-/// model = "claude-sonnet-5"
-/// model_small = "claude-haiku-4-5"
+/// model = "claude-sonnet-5-6"
+/// model_small = "claude-haiku-5-5"
 /// api_key = "sk-ant-..."
 /// max_tokens = 64000
 /// reasoning_budget = 2048  # For Opus 4.5 and earlier
 /// reasoning_effort = "high"  # For newer models
 ///
 /// [ollama]
-/// model = "qwen3.5:latest"  # Defaults to the 9B version
+/// model = "muse-glimmer:30b"
 /// model_small = "qwen3.5:0.8b"
-/// max_tokens = 8192
-/// embedding_model = "qwen3-embedding"
-/// embedding_dims = 4096
+/// max_tokens = 16384
+/// embedding_model = "embeddinggemma-2"
+/// embedding_dims = 768
 /// reasoning_budget = 2048
 /// base_url = "http://localhost:11434"  # Defaults to local ollama instance
 ///
 /// [openai]
-/// model = "gpt-5.6-terra"
-/// model_small = "gpt-5.6-luna"
+/// model = "gpt-6.2-sol"
+/// model_small = "gpt-6-luna"
 /// api_key = "sk-proj-..."
-/// max_tokens = 8192
-/// embedding_model = "text-embedding-3-small"
-/// embedding_dims = 1536
+/// max_tokens = 64000
+/// embedding_model = "text-embedding-3-large"
+/// embedding_dims = 3072
 /// reasoning_effort = "high"  # Supported by the most models
 ///
 /// [gemini]
-/// model = "gemini-3.1-pro-preview"
-/// model_small = "gemini-3.1-flash-lite-preview"
+/// model = "gemini-4-neon"
+/// model_small = "gemini-helium"
 /// api_key = "AI..."
-/// embedding_model = "gemini-embedding-2-preview"
+/// embedding_model = "gemini-embedding-2"
 /// embedding_dims = 3072
 /// reasoning_effort = "high"
 ///
 /// [voyageai]
-/// reranker = "rerank-2.5"
+/// reranker = "rerank-3"
 /// embedding_model = "voyage-4-large"
 /// embedding_dims = 2048
 /// api_key = "..."
 ///
 /// [cohere]
-/// reranker = "rerank-v4.0-pro"
-/// embedding_model = "embed-v4.0"
+/// reranker = "rerank-v5.0-pro"
+/// embedding_model = "embed-v5.0-pro"
 /// embedding_dims = 1536
 /// api_key = "..."
 ///
 /// [openrouter]
 /// api_key = "..."
-/// model = "moonshotai/kimi-k3"
-/// model_small = "openai/gpt-5.6-luna"
-/// max_tokens = 32000
+/// model = "google/gemini-4-neon"
+/// model_small = "google/gemini-helium"
+/// max_tokens = 64000
 /// reasoning_effort = "high"
 /// reasoning_budget = 2048
 /// ```

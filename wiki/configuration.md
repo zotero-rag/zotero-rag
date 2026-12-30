@@ -79,7 +79,7 @@ while `max_retries` (default 3) controls retries after rate limits and server
 errors.
 `tool_iteration_limit` bounds how many tool-call round trips a single user
 message may trigger before the model is forced to answer without tools
-(default 15). `currency` sets the ISO 4217 code that session cost estimates
+(default 20). `currency` sets the ISO 4217 code that session cost estimates
 are shown in (default `USD`); costs are converted with the latest European
 Central Bank reference rate, fetched from the Frankfurter API, and fall back to
 USD for currencies the ECB does not publish or when the rate cannot be fetched.
