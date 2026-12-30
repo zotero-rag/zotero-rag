@@ -26,7 +26,7 @@ CD does **not** bump versions, publish to crates.io, or write the release notes.
    | `zqa-macros`, `zqa-macros-proc` | 0.1.0 | unchanged, don't republish |
    | `zqa-gui` | not published | build from source only |
 
-4. Run `cargo build --locked` so `Cargo.lock` is updated: CD builds with `--locked` and fails if it isn't.
+4. Run `cargo update --workspace` to update the crate versions in `Cargo.lock`, then check it with `cargo build --locked`. CD builds with `--locked` and fails if the lockfile is out of date.
 5. Do a dry run of the crates.io publish, skipping the crates that aren't being published:
 
    ```bash
