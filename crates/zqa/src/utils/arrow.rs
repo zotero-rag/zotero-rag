@@ -3,9 +3,7 @@ use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::Float32Type;
-use arrow_array::{
-    Array, ArrayRef, FixedSizeListArray, Float32Array, Int64Array, RecordBatch, StringArray,
-};
+use arrow_array::{Array, ArrayRef, FixedSizeListArray, Float32Array, RecordBatch, StringArray};
 use arrow_schema;
 use thiserror::Error;
 use tokio::sync::mpsc;
@@ -34,7 +32,6 @@ pub(crate) enum DbFields {
     ParentKey,
     FileHash,
     AttachmentTitle,
-    Generation,
 }
 
 impl DbFields {
@@ -63,7 +60,6 @@ impl AsRef<str> for DbFields {
             Self::ParentKey => "parent_key",
             Self::FileHash => "file_hash",
             Self::AttachmentTitle => "attachment_title",
-            Self::Generation => "generation",
         }
     }
 }
@@ -169,7 +165,6 @@ pub fn get_schema(embedding_config: &EmbeddingProviderConfig) -> arrow_schema::S
             arrow_schema::DataType::Utf8,
             true,
         ),
-        arrow_schema::Field::new(DbFields::Generation, arrow_schema::DataType::Int64, false),
     ])
 }
 
@@ -356,8 +351,6 @@ fn embedded_items_to_arrow(
                 metadata_column(DbFields::ParentKey),
                 metadata_column(DbFields::FileHash),
                 metadata_column(DbFields::AttachmentTitle),
-                // TODO: Set the `generation` correctly
-                Arc::new(Int64Array::from(vec![0; embedded.len()])),
             ],
         )?,
         failed_idx,
@@ -523,7 +516,7 @@ mod tests {
             .expect("No batches in iterator")
             .expect("Error in batch");
 
-        test_eq!(batch.num_columns(), 9);
+        test_eq!(batch.num_columns(), 8);
         assert!(
             (1..=5).contains(&batch.num_rows()),
             "Expected between one and five rows in record batch"
