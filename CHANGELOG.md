@@ -6,7 +6,7 @@ The big one this time is a GUI: `zqa-gui` is a native front-end that shares its 
 
 ## Upgrading
 
-* **Check your embedding model before running `/process`.** The default embedding model changed for Ollama (`embeddinggemma-2`, 768 dims), OpenAI (`text-embedding-3-large`, 3072 dims), Gemini (`gemini-embedding-2`) and Cohere (`embed-v5.0-pro`). If you use one of these and never set `embedding_model` and `embedding_dims` in your config, either pin the old values or delete `~/.local/state/zqa/data/lancedb-table/` and re-run `/process`, since old and new vectors are incompatible. Voyage AI (the default) is unchanged.
+* **Check your embedding model before running `/process`.** The default embedding model changed for Ollama (`embeddinggemma-2`, 768 dims), OpenAI (`text-embedding-3-large`, 3072 dims) and Cohere (`embed-v5.0-pro`). If you use one of these and never set `embedding_model` and `embedding_dims` in your config, either pin the old values or delete `~/.local/state/zqa/data/lancedb-table/` and re-run `/process`, since old and new vectors are incompatible. Voyage AI (the default) is unchanged, and Gemini's new default (`gemini-embedding-2`) works with vectors from the old one.
 * **Gemini no longer takes `reasoning_budget`.** Use `reasoning_effort` instead.
 * **ZeroEntropy support has been removed.** Switch to Voyage AI or Cohere for embedding and reranking.
 * **`/embed` and `/embed fix` are gone.** Items that fail to embed are no longer stored, so the next `/process` retries them. `/process` also re-embeds rows left with blank text or zero vectors by older versions.
