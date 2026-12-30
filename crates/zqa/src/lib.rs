@@ -528,7 +528,11 @@ mod tests {
         let unset = ["ANTHROPIC_API_KEY", "VOYAGE_AI_API_KEY"];
 
         temp_env::with_vars_unset(unset, || {
-            let config = Config::default();
+            // The default provider in tests is the mock, which needs no key.
+            let config = Config {
+                model_provider: ModelProvider::Anthropic,
+                ..Default::default()
+            };
 
             assert!(LanceZoteroStore::from_config(&config).is_ok());
             assert!(matches!(
