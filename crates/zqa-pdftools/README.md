@@ -8,33 +8,42 @@ A work-in-progress PDF parser tailored to academic papers. Extracts text, detect
 - **Section detection**: Infers hierarchy from font size analysis
 - **Math symbol conversion**: Translates Computer Modern font encodings (CMEX, CMMI, CMSY, MSBM) to LaTeX representations
 - **Document chunking**: Section-based or whole-document strategies
-- **Configurable thresholds**: Tune word-spacing and table-detection heuristics
 
 ## Usage
 
 ### Extract text and sections
 
-```rust
-use zqa_pdftools::parse::{ExtractedContent, extract_text};
+```rust,no_run
+use zqa_pdftools::parse::extract_text;
 
-let content: ExtractedContent = extract_text("paper.pdf")?;
+fn print_sections(path: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let content = extract_text(path)?;
+    println!("Pages: {}", content.page_count);
 
-println!("Pages: {}", content.page_count);
-for section in &content.sections {
-    println!("[L{}] {}", section.level, &content.text_content[section.byte_index..]);
+    for section in &content.sections {
+        let text = &content.text_content[section.byte_index..];
+        println!("[L{}] {}", section.level, text.lines().next().unwrap_or_default());
+    }
+
+    Ok(())
 }
 ```
 
 ### Chunk a document
 
-```rust
+```rust,no_run
 use zqa_pdftools::chunk::{Chunker, ChunkingStrategy};
+use zqa_pdftools::parse::extract_text;
 
-let chunker = Chunker::new(content);
-let chunks = chunker.chunk(ChunkingStrategy::SectionBased(512));
+fn print_chunks(path: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let content = extract_text(path)?;
+    let chunker = Chunker::new(content, ChunkingStrategy::SectionBased(15_000));
 
-for chunk in chunks {
-    println!("Pages {:?}, {} bytes", chunk.page_range, chunk.content.len());
+    for chunk in chunker.chunk() {
+        println!("Pages {:?}, {} bytes", chunk.page_range, chunk.content.len());
+    }
+
+    Ok(())
 }
 ```
 
@@ -54,9 +63,9 @@ Result of a successful parse:
 
 ```rust
 pub struct SectionBoundary {
-    pub page_number: usize,
+    pub page_number: usize,   // 0-indexed
     pub byte_index:  usize,   // offset into ExtractedContent::text_content
-    pub level:       u8,      // 0 = title, 1 = section, 2 = subsection, …
+    pub level:       usize,   // 0 = title, 1 = section, 2 = subsection, ...
     pub parent_idx:  Option<usize>,
     pub font_size:   f32,
 }
@@ -67,7 +76,7 @@ pub struct SectionBoundary {
 ```rust
 pub enum ChunkingStrategy {
     WholeDocument,
-    SectionBased(usize),  // max tokens per chunk
+    SectionBased(usize),  // max characters per chunk
 }
 ```
 
@@ -78,21 +87,11 @@ pub struct DocumentChunk {
     pub chunk_id:    usize,
     pub chunk_count: usize,
     pub content:     String,
-    pub byte_range:  std::ops::Range<usize>,
-    pub page_range:  std::ops::Range<usize>,
+    pub byte_range:  (usize, usize),
+    pub page_range:  (usize, usize),
     pub strategy:    ChunkingStrategy,
 }
 ```
-
-## Tuning
-
-`PdfParserThresholds` exposes three parameters:
-
-| Constant | Default | Effect |
-|----------|---------|--------|
-| `same_word_threshold` | `60.0` | Max horizontal gap (pts) treated as same word |
-| `table_euclidean_threshold` | `40.0` | Distance threshold for table cell grouping |
-| `tbl_td_threshold` | `5` | Minimum cells to classify a region as a table |
 
 ## Limitations
 
