@@ -259,7 +259,7 @@ impl Session {
             )));
         };
 
-        if api_key.is_none() {
+        if api_key.as_deref().is_none_or(str::is_empty) {
             return Err(CLIError::ConfigError(format!(
                 "No API key configured for {role} provider '{}'.",
                 provider.as_str()
@@ -395,7 +395,7 @@ mod tests {
         ));
         assert_eq!(session.ctx.config.model_provider, ModelProvider::OpenAI);
 
-        // Missing API keys on embedding, generation, or reranker roles fail.
+        // Missing or blank API keys on embedding, generation, or reranker roles fail.
         temp_env::with_vars(
             [
                 ("VOYAGE_AI_API_KEY", None::<&str>),
@@ -423,7 +423,7 @@ mod tests {
                     embedding_provider: zqa_rag::capabilities::EmbeddingProvider::Ollama,
                     reranker_provider: None,
                     anthropic: Some(crate::config::AnthropicConfig {
-                        api_key: None,
+                        api_key: Some(String::new()),
                         ..Default::default()
                     }),
                     ..Default::default()
