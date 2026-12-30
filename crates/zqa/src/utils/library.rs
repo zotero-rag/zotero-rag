@@ -971,9 +971,10 @@ pub fn get_authors(
         // the authors for that paper.
         //
         // The query below combines the ideas from the above two queries, returning one row per author.
+        // Institutions only have a last name, so there is no comma after it.
 
         let query = "
-            SELECT c.lastName || ', ' || c.firstName
+            SELECT c.lastName || COALESCE(', ' || NULLIF(c.firstName, ''), '')
             FROM items i
             JOIN itemAttachments ia ON i.itemID = ia.itemID
             JOIN itemCreators ic ON ia.parentItemID = ic.itemID
@@ -987,7 +988,8 @@ pub fn get_authors(
             let mut all_authors = Vec::with_capacity(items.len());
 
             for item in items.iter() {
-                // Zotero allows null names, which make the whole expression null. Skip those authors.
+                // Zotero allows null names. A null last name makes the whole expression null, so skip
+                // those authors.
                 let authors = stmt
                     .query_map([&item.metadata.library_key], |row| {
                         row.get::<_, Option<String>>(0)
@@ -1684,6 +1686,20 @@ mod tests {
             let has_authors = item.metadata.parent_key != no_authors_key;
             test_eq!(item.metadata.authors.is_some(), has_authors);
         }
+
+        // Authors with only a last name, such as institutions, are listed without a comma.
+        Connection::open(no_pdfs_path.join("zotero.sqlite"))
+            .unwrap()
+            .execute_batch(
+                "UPDATE creators SET firstName = '' WHERE lastName = 'Mehendale';
+                 UPDATE creators SET firstName = NULL WHERE lastName = 'Challa';",
+            )
+            .unwrap();
+        test_ok!(get_authors(&mut ordered, Some(&no_pdfs_path)));
+        test_eq!(
+            ordered[0].metadata.authors.as_deref().unwrap()[..3],
+            ["Mehendale", "Challa", "Yedida, Rahul"]
+        );
 
         let expected_failed_titles: Vec<String> =
             parse_library_metadata(Some(&no_pdfs_path), Some(0), Some(7))
