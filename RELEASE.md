@@ -7,7 +7,7 @@ CD does **not** bump versions, publish to crates.io, or write the release notes.
 ## Before tagging
 
 1. Check the milestone in Linear is done, or move what's left to the next one.
-2. Add the release to `CHANGELOG.md` and update `README.md`, including the version in the `cargo install zqa@...` line. Make the same changes in `crates/zqa/README.md`: crates.io shows that file, and it can only be changed by publishing another version.
+2. Add the release to `CHANGELOG.md` and update `README.md`, including the version in the `cargo install zqa@...` line. Make the same changes in `crates/zqa/README.md`, and check that the READMEs of the library crates being published still match their APIs. crates.io shows each crate's own README, and it can only be changed by publishing another version.
 3. Bump the version of every crate whose code changed since its last crates.io release. While a crate is at 0.x, a breaking change bumps the minor version. To see what changed:
 
    ```bash
