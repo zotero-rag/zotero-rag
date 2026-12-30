@@ -163,7 +163,7 @@ The model choices in the example config above are defaults, and you can omit the
 
 `OPENAI_EMBEDDING_DIMS` (and each provider's `embedding_dims` config key) must match the embedding model's output width, or a reduced width for models that support dimension reduction (OpenAI's text-embedding-3 family, Voyage AI, Cohere v4/v5, Gemini Embedding). Cohere v3 models have fixed widths: set `embedding_dims = 1024` for the standard English/multilingual models or `384` for their light variants; the model selects the API output width. If you change your embedding model or dimensions, delete `~/.local/state/zqa/data/lancedb-table/` and run `/process` to rebuild the index, since old and new vectors are incompatible.
 
-You likely don't need _all_ of these set (or even mentioned) in your `.env` file: add just the ones you need, and defaults will be used for all the others.
+You likely don't need _all_ of these in your `.env` file: add just the ones you need, and defaults will be used for all the others. Remove the ones you don't need instead of leaving them blank, since a blank value overrides the default.
 
 # Reporting issues
 
