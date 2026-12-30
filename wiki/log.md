@@ -2,6 +2,7 @@
 
 ## 2026-12-29
 * **Update**: Documented how `/process` finds and updates changed PDFs
+* **Update**: Documented when `/batch check` replaces stored rows
 
 ## 2026-12-27
 * **Update**: Documented how PDFs with no extractable text are handled

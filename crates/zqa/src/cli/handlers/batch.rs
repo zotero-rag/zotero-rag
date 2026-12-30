@@ -61,6 +61,8 @@
 //!   * After writing to the DB, we add the hashes of the texts added to this cache along with that
 //!     same auxiliary information.
 //!   * For the structure of this file, see [`BatchEmbeddingMetadata`].
+//! * If an item already has an up-to-date row in the DB, the order of the batches does not decide
+//!   which text wins. The file on disk does; see [`find_rows_to_keep`].
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Display;
@@ -89,7 +91,7 @@ use crate::state::get_state_dir;
 use crate::store::common::ZoteroStore;
 use crate::utils::arrow::library_to_arrow_with_embeddings;
 use crate::utils::library::{
-    ZoteroItem, ZoteroItemMetadata, parse_library, parse_library_metadata,
+    ZoteroItem, ZoteroItemMetadata, hash_files, parse_library, parse_library_metadata,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -331,6 +333,69 @@ fn update_hash_cache(
     overwriteable
 }
 
+/// Find the stored rows that batch results should not replace.
+///
+/// Batches can be imported in any order, and `/process` may have updated a row while a batch was
+/// pending, so the file on disk decides which text is current. A row is replaced only if the result
+/// came from that file and the row did not. If the file can't be read, or the batch item has no file
+/// hash, the row is kept; if it is outdated, the next `/process` updates it.
+///
+/// Rows that `/process` would parse again anyway (see [`ZoteroStore::existing_item_metadata`]) are
+/// always replaced.
+///
+/// # Arguments
+///
+/// * `ctx` - The app's context object
+/// * `results` - The batch items that were embedded, with their embeddings
+///
+/// # Returns
+///
+/// The library keys of all rows to keep, including those that are not in `results`.
+///
+/// # Errors
+///
+/// * `CLIError::LanceError` if the stored items cannot be read.
+async fn find_rows_to_keep(
+    ctx: &Context,
+    results: &[(&BatchItem, Vec<f32>)],
+) -> Result<HashSet<String>, CLIError> {
+    if !ctx.store.exists().await {
+        return Ok(HashSet::new());
+    }
+
+    let mut stored_hashes: HashMap<String, Option<String>> = ctx
+        .store
+        .existing_item_metadata()
+        .await?
+        .into_iter()
+        .map(|metadata| (metadata.library_key, metadata.file_hash))
+        .collect();
+
+    let candidates: Vec<&BatchItem> = results
+        .iter()
+        .map(|(item, _)| *item)
+        .filter(|item| {
+            item.file_hash.is_some()
+                && stored_hashes
+                    .get(&item.library_key)
+                    .is_some_and(|stored_hash| *stored_hash != item.file_hash)
+        })
+        .collect();
+    let paths = candidates
+        .iter()
+        .map(|item| item.file_path.clone())
+        .collect();
+    let disk_hashes = hash_files(ctx.event_tx.as_ref(), paths).await;
+
+    for (item, disk_hash) in candidates.into_iter().zip(disk_hashes) {
+        if disk_hash == item.file_hash {
+            stored_hashes.remove(&item.library_key);
+        }
+    }
+
+    Ok(stored_hashes.into_keys().collect())
+}
+
 /// Given a `batch` that has nonzero successes, insert those items into the vector store and update the
 /// hash cache. As necessary, this function updates the sequence IDs of elements in the hash cache
 /// (since the newest one wins) and adds elements from the batch that are not already present in the
@@ -382,18 +447,7 @@ async fn handle_successful_batch_results(
 
     let matched_count = items_to_embeddings.len();
 
-    // Stored rows that are up to date win over these results, which may be older. Rows that
-    // `/process` would parse again (see `existing_item_metadata`) are replaced by the merge.
-    let current_keys: HashSet<String> = if ctx.store.exists().await {
-        ctx.store
-            .existing_item_metadata()
-            .await?
-            .into_iter()
-            .map(|metadata| metadata.library_key)
-            .collect()
-    } else {
-        HashSet::new()
-    };
+    let current_keys = find_rows_to_keep(ctx, &items_to_embeddings).await?;
 
     let batch_dir = get_state_dir()?.join("batches");
 
@@ -1241,7 +1295,8 @@ mod tests {
     use super::{
         BatchEmbeddingMetadata, BatchItem, CacheEntry, HashCache, get_pending_batches, get_seq_id,
         handle_batch_cancel_cmd, handle_batch_check_status_cmd, handle_batch_create_cmd,
-        prompt_and_fetch_batch_results, to_zotero_items, update_hash_cache, write_batch_metadata,
+        handle_successful_batch_results, prompt_and_fetch_batch_results, to_zotero_items,
+        update_hash_cache, write_batch_metadata,
     };
     use crate::common::test_support::{
         TestPaths, capture_events, create_test_context, make_zotero_item, respond_to_events,
@@ -2132,6 +2187,62 @@ mod tests {
             )));
             assert!(get_pending_batches().unwrap().is_empty());
             assert!(!batch_dir.join("batch_1.log").exists());
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn batch_results_replace_rows_only_if_they_match_the_file_on_disk() {
+        let paths = TestPaths::new();
+        fs::create_dir_all(paths.dir.path().join("batches")).unwrap();
+
+        let library_path = paths.path_options.library_path.as_deref();
+        let pdf = parse_library_metadata(library_path, None, None)
+            .unwrap()
+            .into_iter()
+            .find(|item| item.library_key == "5KWS383N")
+            .unwrap();
+        let disk_hash = pdf.file_hash.as_deref();
+
+        // Batches for the same PDF in the order they are imported: the hash of the file that each one
+        // embedded, its text, and the text that should be stored afterwards. The texts all differ, so
+        // the hash cache doesn't drop any of them.
+        let imports = [
+            (Some("old hash"), "old text", "old text"),
+            (disk_hash, "current text", "current text"),
+            (Some("old hash"), "retried old text", "current text"),
+            (None, "text from an unknown file", "current text"),
+        ];
+
+        temp_env::async_with_vars([("ZQA_STATE_DIR", Some(paths.dir.path()))], async {
+            let mut ctx = paths.context(vec![]);
+
+            for (file_hash, text, expected) in imports {
+                let item = ZoteroItem {
+                    metadata: ZoteroItemMetadata {
+                        file_hash: file_hash.map(Into::into),
+                        ..pdf.clone()
+                    },
+                    text: text.into(),
+                };
+                let mut batch = make_metadata_at(Utc::now(), 0);
+                batch.items = vec![item.into()];
+
+                let successes = vec![BatchEmbeddingResult {
+                    id: pdf.library_key.clone(),
+                    embedding: vec![0.5; ctx.store.get_embedding_config().dims()],
+                }];
+                test_ok!(handle_successful_batch_results(&mut ctx, &batch, successes).await);
+
+                let stored = ctx
+                    .store
+                    .get_items_by_keys(std::slice::from_ref(&pdf.library_key))
+                    .await
+                    .unwrap();
+                test_eq!(stored.len(), 1);
+                test_eq!(stored[0].text, expected);
+            }
         })
         .await;
     }
