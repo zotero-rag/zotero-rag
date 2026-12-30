@@ -46,8 +46,8 @@
 //!   successes have been applied and the retry has been submitted. Each file is a self-contained
 //!   record of one batch: `items`, `batch_id`, `provider`, `model`, and `seq_id` are immutable
 //!   once written.
-//! * If an item already has an up-to-date row in the DB, the order of the batches does not decide
-//!   which text wins. The file on disk does; see [`find_rows_to_keep`].
+//! * If an item already has a row with text and a nonzero embedding in the DB, the order of the
+//!   batches does not decide which text wins. The file on disk does; see [`find_rows_to_keep`].
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Display;
