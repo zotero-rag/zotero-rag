@@ -922,8 +922,8 @@ pub fn parse_library_metadata(
     }
 }
 
-/// Given a set of `items`, set the authors metadata in-place. Items with no authors in Zotero are left
-/// unchanged.
+/// Given a set of `items`, set the authors metadata in-place, in the order that Zotero lists them.
+/// Items with no authors in Zotero are left unchanged.
 ///
 /// # Arguments
 ///
@@ -970,47 +970,39 @@ pub fn get_authors(
         // For a given (author-associated) key, this gives you the ordered first and last name pairs of
         // the authors for that paper.
         //
-        // The query below basically just uses the ideas from the above two queries, except that it
-        // does away with having to deal with one row per author per paper by using `GROUP_CONCAT`.
+        // The query below combines the ideas from the above two queries, returning one row per author.
 
         let query = "
-            SELECT GROUP_CONCAT(c.lastName || ', ' || c.firstName, ';') AS authors
+            SELECT c.lastName || ', ' || c.firstName
             FROM items i
-            LEFT JOIN itemAttachments ia ON i.itemID = ia.parentItemID
-            JOIN items i2 ON ia.itemID = i2.itemID
-            LEFT JOIN itemCreators ic ON i.itemID = ic.itemID
-            LEFT JOIN creators c ON ic.creatorID = c.creatorID
-            WHERE i2.key = ?1
-            GROUP BY i.key
-            ORDER BY MIN(ic.orderIndex);"
-            .to_string();
+            JOIN itemAttachments ia ON i.itemID = ia.itemID
+            JOIN itemCreators ic ON ia.parentItemID = ic.itemID
+            JOIN creators c ON ic.creatorID = c.creatorID
+            WHERE i.key = ?1
+            ORDER BY ic.orderIndex;";
 
         // Collect first and assign after: `with_zotero_db` may discard an attempt.
         let all_authors = with_zotero_db(&path, |conn| {
-            let mut stmt = conn.prepare(&query)?;
+            let mut stmt = conn.prepare(query)?;
             let mut all_authors = Vec::with_capacity(items.len());
-            for item in items.iter() {
-                let library_key = &item.metadata.library_key;
-                // There is no row for a PDF without a parent item, and a paper with no creators has a
-                // row with a null value.
-                let authors = match stmt.query(rusqlite::params![library_key])?.next()? {
-                    Some(row) => row.get::<_, Option<String>>(0)?,
-                    None => None,
-                };
 
-                all_authors.push(authors.map(|authors| {
-                    authors
-                        .split(';')
-                        .map(str::trim)
-                        .map(String::from)
-                        .collect()
-                }));
+            for item in items.iter() {
+                // Zotero allows null names, which make the whole expression null. Skip those authors.
+                let authors = stmt
+                    .query_map([&item.metadata.library_key], |row| {
+                        row.get::<_, Option<String>>(0)
+                    })?
+                    .filter_map(Result::transpose)
+                    .map(|author| author.map(|author| author.trim().to_string()))
+                    .collect::<Result<Vec<_>, _>>()?;
+                all_authors.push(authors);
             }
+
             Ok(all_authors)
         })?;
 
         for (item, authors) in items.iter_mut().zip(all_authors) {
-            if let Some(authors) = authors {
+            if !authors.is_empty() {
                 item.metadata.authors = Some(authors);
             }
         }
@@ -1345,6 +1337,7 @@ mod tests {
     use super::*;
     use crate::LanceZoteroStore;
     use crate::common::setup_logger;
+    use crate::common::test_support::make_zotero_item;
 
     #[test]
     fn test_library_fetching_works() {
@@ -1642,6 +1635,21 @@ mod tests {
         }
 
         test_eq!(found_bits, 0b11111);
+
+        // Without an explicit sort, SQLite returns this paper's authors in a different order.
+        let mut ordered = [make_zotero_item("8X6T78H3", "SCF7NST2", "")];
+        test_ok!(get_authors(&mut ordered, Some(&library_path)));
+        test_eq!(
+            ordered[0].metadata.authors.as_deref().unwrap(),
+            [
+                "Mehendale, Shlok",
+                "Challa, Aditya",
+                "Yedida, Rahul",
+                "Danda, Sravan",
+                "Sarkar, Santonu",
+                "Saha, Snehanshu"
+            ]
+        );
 
         // Without the `storage` directory every PDF is missing, so each item fails extraction.
         // Restore trashed items in the copy so 7 items fail and exercise the 5-sample cap.
