@@ -67,6 +67,7 @@ The big one this time is a GUI: `zqa-gui` is a native front-end that shares its 
 * Tool failures are returned as `Result`, health checks and `/doctor` diagnoses are returned as data, and the `ApiClient` trait is removed in favour of a shared agentic loop.
 * `CompletionApiResponse::usage` is now a `Vec<ModelUsage>` (use `total_usage` for totals), `ModelPricing` has pricing tiers, and `estimated_cost` is in microdollars instead of cents.
 * `zqa`'s store searches return one `PaperMatch` per paper, with its best matching PDF and a list of the others.
+* `zqa-pdftools` no longer has the `DEFAULT_SAME_WORD_THRESHOLD` constant.
 * `zqa-rag` now uses `lancedb` 0.42 and `arrow` 59.
 * `compute_source_embeddings` and `compute_query_embeddings` can return null entries for texts that failed to embed.
 

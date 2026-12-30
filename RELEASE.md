@@ -22,7 +22,7 @@ CD does **not** bump versions, publish to crates.io, or write the release notes.
    | --- | --- | --- |
    | `zqa` | 0.1.0 | 0.2.0 (CD names the tarballs after this version, so it must match the tag) |
    | `zqa-rag` | 0.2.0 | 0.3.0 (breaking API changes) |
-   | `zqa-pdftools` | 0.2.0 | 0.2.1 or 0.3.0, depending on whether its public API changed |
+   | `zqa-pdftools` | 0.2.0 | 0.3.0 (a public constant was removed) |
    | `zqa-macros`, `zqa-macros-proc` | 0.1.0 | unchanged, don't republish |
    | `zqa-gui` | not published | build from source only |
 

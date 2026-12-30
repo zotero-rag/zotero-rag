@@ -12905,7 +12905,7 @@ checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 
 [[package]]
 name = "zqa"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -12977,7 +12977,7 @@ dependencies = [
 
 [[package]]
 name = "zqa-pdftools"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "criterion",
  "itertools 0.14.0",
@@ -12990,7 +12990,7 @@ dependencies = [
 
 [[package]]
 name = "zqa-rag"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "arrow-array",
  "arrow-schema",
