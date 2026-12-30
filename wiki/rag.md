@@ -81,7 +81,7 @@ saved history items back into native form (`project_history_item`). The shared
 `send_message` default method dispatches tool calls until the model returns
 text without tool requests.
 
-The loop stops after `tool_iteration_limit` round trips (15 by default). On
+The loop stops after `tool_iteration_limit` round trips (20 by default). On
 the final turn, tools stay in the request but calls are forbidden with
 `tool_choice: none` (Anthropic, OpenAI, OpenRouter, Gemini); Ollama drops the
 tools instead. Tools are omitted only when the first turn is also the last.

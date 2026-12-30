@@ -127,4 +127,4 @@ These use your own config and API keys, so **each run costs money**. They index 
 
 - Secrets: configure via `.env` (see `.env.tmpl`); never commit real keys.
 - Recommended defaults: Anthropic for generation, Voyage AI for embeddings.
-- Data location: LanceDB under `data/lancedb-table/`. Remove the folder to reset the index.
+- Data location: LanceDB under `~/.local/state/zqa/data/lancedb-table/`. Remove the folder to reset the index.
