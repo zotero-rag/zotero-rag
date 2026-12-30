@@ -922,7 +922,8 @@ pub fn parse_library_metadata(
     }
 }
 
-/// Given a set of `items`, set the authors metadata in-place.
+/// Given a set of `items`, set the authors metadata in-place. Items with no authors in Zotero are left
+/// unchanged.
 ///
 /// # Arguments
 ///
@@ -990,20 +991,20 @@ pub fn get_authors(
             let mut all_authors = Vec::with_capacity(items.len());
             for item in items.iter() {
                 let library_key = &item.metadata.library_key;
+                // There is no row for a PDF without a parent item, and a paper with no creators has a
+                // row with a null value.
                 let authors = match stmt.query(rusqlite::params![library_key])?.next()? {
-                    Some(row) => {
-                        let authors: String = row.get(0)?;
-                        Some(
-                            authors
-                                .split(';')
-                                .map(str::trim)
-                                .map(String::from)
-                                .collect(),
-                        )
-                    }
+                    Some(row) => row.get::<_, Option<String>>(0)?,
                     None => None,
                 };
-                all_authors.push(authors);
+
+                all_authors.push(authors.map(|authors| {
+                    authors
+                        .split(';')
+                        .map(str::trim)
+                        .map(String::from)
+                        .collect()
+                }));
             }
             Ok(all_authors)
         })?;
@@ -1655,6 +1656,27 @@ mod tests {
             .unwrap()
             .execute("DELETE FROM deletedItems", [])
             .unwrap();
+
+        // A paper with no authors doesn't keep the others from getting theirs.
+        let no_authors_key = items[0].metadata.parent_key.clone();
+        Connection::open(no_pdfs_path.join("zotero.sqlite"))
+            .unwrap()
+            .execute(
+                "DELETE FROM itemCreators WHERE itemID = (SELECT itemID FROM items WHERE key = ?1)",
+                [&no_authors_key],
+            )
+            .unwrap();
+
+        for item in &mut items {
+            item.metadata.authors = None;
+        }
+
+        test_ok!(get_authors(&mut items, Some(&no_pdfs_path)));
+        for item in &items {
+            let has_authors = item.metadata.parent_key != no_authors_key;
+            test_eq!(item.metadata.authors.is_some(), has_authors);
+        }
+
         let expected_failed_titles: Vec<String> =
             parse_library_metadata(Some(&no_pdfs_path), Some(0), Some(7))
                 .unwrap()
