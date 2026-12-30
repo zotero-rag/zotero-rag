@@ -32,7 +32,7 @@ impl fmt::Display for PaperMatch {
         let authors = metadata
             .authors
             .as_deref()
-            .map_or("Unknown".into(), |v| v.join(", "));
+            .map_or("Unknown".into(), |v| v.join("; "));
         write!(
             f,
             "Title: {}\nAuthors: {authors}\nItem ID: {}",
@@ -136,10 +136,11 @@ mod tests {
             "Title: Paper MAIN\nAuthors: Unknown\nItem ID: MAIN"
         );
 
+        paper.item.metadata.authors = Some(vec!["NASA".into(), "Yedida, Rahul".into()]);
         paper.other_pdfs = vec![make_zotero_item("OTHER", "PAPER", "text").metadata];
         test_eq!(
             paper.to_string(),
-            "Title: Paper MAIN\nAuthors: Unknown\nItem ID: MAIN (Full Text PDF)\n\
+            "Title: Paper MAIN\nAuthors: NASA; Yedida, Rahul\nItem ID: MAIN (Full Text PDF)\n\
              Other PDFs of this paper:\n- Item ID: OTHER (untitled PDF)"
         );
     }
