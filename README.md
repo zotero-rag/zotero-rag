@@ -214,7 +214,7 @@ OLLAMA_EMBEDDING_DIMS=
 MAX_CONCURRENT_REQUESTS=5
 ```
 
-The model choices and the maximum concurrent requests above are defaults, and you can omit them. By default, the app uses Anthropic for generation and Voyage AI for embedding. This is currently the recommended settings (and so you won't need an OpenAI API key set up).
+The model choices in the example config above are defaults, and you can omit them. `MAX_CONCURRENT_REQUESTS` defaults to 1. By default, the app uses Anthropic for generation and Voyage AI for embedding. This is currently the recommended settings (and so you won't need an OpenAI API key set up).
 
 `OPENAI_EMBEDDING_DIMS` (and each provider's `embedding_dims` config key) must match the embedding model's output width, or a reduced width for models that support dimension reduction (OpenAI's text-embedding-3 family, Voyage AI, Cohere v4/v5, Gemini Embedding). Cohere v3 models have fixed widths: set `embedding_dims = 1024` for the standard English/multilingual models or `384` for their light variants; the model selects the API output width. If you change your embedding model or dimensions, delete `~/.local/state/zqa/data/lancedb-table/` and run `/process` to rebuild the index, since old and new vectors are incompatible.
 
