@@ -1,88 +1,149 @@
 # zqa-rag
 
-A provider-agnostic RAG and agentic library supporting multiple LLM, embedding, and reranking backends, backed by a LanceDB vector store.
+Provider clients for LLMs, embeddings, and reranking, with tool calling and a LanceDB vector store. This crate powers [`zqa`](https://crates.io/crates/zqa).
+
+See [docs.rs](https://docs.rs/zqa-rag) for the full API.
 
 ## Features
 
-- **Multi-provider LLM support**: Anthropic, OpenAI, Ollama, Gemini, OpenRouter
-- **Embedding providers**: OpenAI, Gemini, VoyageAI, Cohere
-- **Reranking**: VoyageAI, Cohere
-- **Tool calling**: Trait-based tool definitions, see `llm::tools::Tool`.
-- **Vector store**: LanceDB integration with backup, health-check, and diagnostic utilities
-- **Rate limiting**: Exponential backoff with jitter, respects `Retry-After` headers for HTTP 429 responses.
-- **Pricing estimation**: Fetches and caches LiteLLM pricing data from GitHub
-- **Testable**: Generic `HttpClient` trait with `MockHttpClient` and `SequentialMockHttpClient` test implementations
+- **Generation**: Anthropic, OpenAI, Gemini, OpenRouter, Ollama
+- **Embedding**: Voyage AI, OpenAI, Gemini, Cohere, Ollama
+- **Reranking**: Voyage AI, Cohere
+- **Tool calling**: Implement the `Tool` trait, and the client runs the model's tool calls until it has an answer.
+- **Vector store**: LanceDB storage and search, with health checks and suggested fixes
+- **Retries**: Exponential backoff with jitter. If a response has a `Retry-After` header, the client waits that long instead.
+- **Cost estimates**: Uses LiteLLM's pricing data, which is fetched from GitHub and cached
 
-## Core Abstractions
+The enums in `capabilities` list which providers support each operation.
 
-### LLM
+## Usage
 
-Create a `ChatRequest`:
+### Generate a response
 
-```rust
-let request = ChatRequest {
-    chat_history: Vec::new(),
-    max_tokens: None,
-    message: prompt,
-    tools: None,
-    on_event: None,
-};
-```
+```rust,no_run
+use zqa_rag::config::{AnthropicConfig, LLMClientConfig};
+use zqa_rag::llm::base::{ChatRequest, ContentType};
+use zqa_rag::llm::factory::get_client_with_config;
 
-Select a provider via the `LLMClient` factory enum:
+async fn ask(api_key: String) -> Result<(), Box<dyn std::error::Error>> {
+    let config = LLMClientConfig::Anthropic(AnthropicConfig {
+        api_key,
+        ..Default::default()
+    });
+    let client = get_client_with_config(&config)?;
 
-```rust
-let config = AnthropicConfig { api_key: "...".into(), model: "claude-sonnet-4-6", max_tokens: 8192 };
-let client = get_client_with_config(config).expect("Failed to create Anthropic client");
-let response = client.send_message(request).await?;
-```
+    let request = ChatRequest {
+        message: "What is a transformer?".into(),
+        ..Default::default()
+    };
+    let response = client.send_message(&request).await?;
 
-### Tool Calling
+    for content in &response.content {
+        if let ContentType::Text(text) = content {
+            println!("{text}");
+        }
+    }
 
-Implement the `Tool` trait; schemas are derived from `schemars::JsonSchema`:
-
-```rust
-struct MyTool;
-
-impl Tool for MyTool {
-    type Input = MyInput;   // must impl JsonSchema + DeserializeOwned
-    type Output = String;
-
-    fn name(&self) -> &str { "my_tool" }
-    fn description(&self) -> &str { "Does something useful" }
-    async fn call(&self, input: Self::Input) -> Self::Output { ... }
+    Ok(())
 }
 ```
 
-### Embeddings
+### Call tools
 
-```rust
-let embeddings = compute_embeddings_async(
-    &texts,
-    EmbeddingProviderConfig::OpenAI(config),
-    batch_size,
-).await?;
+Implement `Tool`, then pass your tools in `ChatRequest::tools` as `Some(&tools)`, where `tools` is a `Vec<Box<dyn Tool>>`. The arguments are JSON that should match the schema from `parameters`.
+
+```rust,no_run
+use std::pin::Pin;
+
+use schemars::{JsonSchema, Schema, schema_for};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use zqa_rag::llm::tools::Tool;
+
+#[derive(Deserialize, JsonSchema)]
+struct AddInput {
+    a: i64,
+    b: i64,
+}
+
+struct AddTool;
+
+impl Tool for AddTool {
+    fn name(&self) -> String {
+        "add".into()
+    }
+
+    fn description(&self) -> String {
+        "Adds two integers.".into()
+    }
+
+    fn parameters(&self) -> Schema {
+        schema_for!(AddInput)
+    }
+
+    fn call<'a>(
+        &'a self,
+        args: Value,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, String>> + Send + 'a>> {
+        Box::pin(async move {
+            let input: AddInput = serde_json::from_value(args).map_err(|e| e.to_string())?;
+
+            Ok(json!({ "sum": input.a + input.b }))
+        })
+    }
+}
 ```
 
-Empty strings return embeddings filled with zeros.
+### Embed text
 
-### Vector Store
+`embed_query` embeds a search query. To embed documents, use `embed_documents`, which takes an Arrow array of strings and returns a null entry for each text that could not be embedded.
 
-```rust
-let records: Vec<RecordBatch> = ...;
+```rust,no_run
+use zqa_rag::config::VoyageAIConfig;
+use zqa_rag::embedding::common::{EmbeddingProviderConfig, get_embedding_provider_with_config};
 
-// Insert, query, and delete from LanceDB
-vector::lance::insert_records(&db, &table_name, records).await?;
-let results = vector::lance::query(&db, &table_name, embedding, top_k).await?;
+async fn embed(config: VoyageAIConfig) -> Result<(), Box<dyn std::error::Error>> {
+    let provider = get_embedding_provider_with_config(&EmbeddingProviderConfig::VoyageAI(config))?;
+    let result = provider.embed_query("attention mechanisms").await?;
+    println!("{} dimensions", result.embedding.len());
+
+    Ok(())
+}
 ```
 
-## Providers & Capabilities
+### Store and search vectors
 
-The enums in `capabilities` tell you which clients support each operation.
+`LanceBackend` implements the `VectorBackend` trait. The record batches you insert must already have their embeddings, in a column called `embeddings`.
+
+```rust,no_run
+use std::sync::Arc;
+
+use arrow_array::RecordBatch;
+use arrow_schema::Schema;
+use zqa_rag::embedding::common::EmbeddingProviderConfig;
+use zqa_rag::vector::backends::backend::VectorBackend;
+use zqa_rag::vector::backends::lance::LanceBackend;
+
+async fn store_and_search(
+    config: EmbeddingProviderConfig,
+    schema: Arc<Schema>,
+    batches: Vec<RecordBatch>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let backend = LanceBackend::new(config, schema, "text".into()).with_uri("data/my-table");
+
+    // Rows whose `id` is already stored are replaced.
+    backend.insert_items(batches, Some(&["id"])).await?;
+
+    let (results, _tokens) = backend.vector_search("attention mechanisms".into(), 10).await?;
+    println!("{} batches", results.len());
+
+    Ok(())
+}
+```
 
 ## Configuration
 
-Each provider has a typed config struct (e.g., `AnthropicConfig`, `OpenAIConfig`, `OllamaConfig`). Credentials are read from environment variables via `dotenv`.
+Each provider has a config struct in `config`, such as `AnthropicConfig` or `OllamaConfig`. The crate does not read environment variables or config files, so you need to pass in API keys and other settings yourself.
 
 ## MSRV
 
