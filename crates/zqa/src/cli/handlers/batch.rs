@@ -37,7 +37,7 @@
 //!     options: (default) add the processed results to our backend and retry the remaining; add
 //!     the successes and drop the rest without retrying; ignore all results and retry the whole
 //!     thing; or decide later and do nothing for now. Regardless of choice, successes that are
-//!     applied flow through the hash cache (see below) so they aren't re-embedded later.
+//!     applied are in the DB, so later batches don't include them.
 //!   * If the batch has completely succeeded, we add these to our backend and remove the batch
 //!     file.
 //! * Retries are *new* batches. Batch IDs are immutable at the provider, and we mirror that on disk:
@@ -46,30 +46,13 @@
 //!   successes have been applied and the retry has been submitted. Each file is a self-contained
 //!   record of one batch: `items`, `batch_id`, `provider`, `model`, and `seq_id` are immutable
 //!   once written.
-//! * Broadly, our semantics resemble a write-ahead log. The files are processed in sequence-number
-//!   order, and we scan a cache when inserting a batch into the backend to check conflicts (and
-//!   the newest one wins). Moreover, we maintain a cache of hashes (try saying that thrice
-//!   quickly) with the following semantics:
-//!   * The file is named `.hash_cache`, and is placed in `~/.local/state/zqa/batches`.
-//!   * This file is shared across batches. Shared/exclusive locks to this file preclude other
-//!     file handles from accessing it (this is unlikely, but it is a stronger guarantee than doing
-//!     nothing).
-//!   * The file contains a map from text hashes to corresponding provider ID, provider model, and
-//!     the sequence number of the (newest) batch it belonged to.
-//!   * Before writing to the DB, we filter out items that match the hash, provider, and provider
-//!     model.
-//!   * After writing to the DB, we add the hashes of the texts added to this cache along with that
-//!     same auxiliary information.
-//!   * For the structure of this file, see [`BatchEmbeddingMetadata`].
 //! * If an item already has an up-to-date row in the DB, the order of the batches does not decide
 //!   which text wins. The file on disk does; see [`find_rows_to_keep`].
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Display;
-use std::fs::{self, OpenOptions};
-use std::io::{self, Read, Seek, Write};
-use std::iter;
 use std::path::{Path, PathBuf};
+use std::{fs, iter};
 
 use chrono::{DateTime, Utc};
 use humantime::format_duration;
@@ -160,19 +143,6 @@ struct BatchEmbeddingMetadata {
     /// Items in this batch
     items: Vec<BatchItem>,
 }
-
-#[derive(Clone, Serialize, Deserialize)]
-struct CacheEntry {
-    /// Embedding provider ID
-    provider_id: ProviderId,
-    /// Embedding model string
-    model: String,
-    /// Sequence number of the batch that added this hash.
-    seq_id: usize,
-}
-
-/// The structure stored in the hash cache.
-type HashCache = HashMap<u64, CacheEntry>;
 
 impl Display for BatchEmbeddingMetadata {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -282,57 +252,6 @@ fn write_batch_metadata(
     Ok(())
 }
 
-/// Given an existing hash cache, metadata about a batch, and the hashes of the items this batch
-/// added to the backend, return an updated cache. Existing entries owned by this batch (matching
-/// provider/model with an older sequence number) have their sequence number bumped; `new_hashes`
-/// are inserted with this batch's provider/model/sequence number.
-///
-/// # Arguments
-///
-/// * `cache` - The existing hash cache.
-/// * `batch` - Details about the batch whose results are being processed.
-/// * `new_hashes` - Hashes of the items this batch inserted into the backend.
-///
-/// # Returns
-///
-/// An updated hash cache.
-fn update_hash_cache(
-    cache: HashCache,
-    batch: &BatchEmbeddingMetadata,
-    new_hashes: impl IntoIterator<Item = u64>,
-) -> HashCache {
-    let item_hashes: HashSet<u64> = batch.items.iter().map(|i| i.hash).collect();
-
-    // Partition cache items to separate those whose sequence ID needs to be updated
-    let (mut overwriteable, rest): (HashMap<_, _>, HashMap<_, _>) =
-        cache.into_iter().partition(|(k, v)| {
-            item_hashes.contains(k)
-                && v.provider_id == batch.provider
-                && v.model == batch.model
-                && v.seq_id < batch.seq_id
-        });
-
-    // For the matches, update the batch seq number
-    for v in overwriteable.values_mut() {
-        v.seq_id = batch.seq_id;
-    }
-    overwriteable.extend(rest);
-
-    // Add the batch's new items to the set of cache entries to update
-    for hash in new_hashes {
-        overwriteable.insert(
-            hash,
-            CacheEntry {
-                provider_id: batch.provider,
-                model: batch.model.clone(),
-                seq_id: batch.seq_id,
-            },
-        );
-    }
-
-    overwriteable
-}
-
 /// Find the stored rows that batch results should not replace.
 ///
 /// Batches can be imported in any order, and `/process` may have updated a row while a batch was
@@ -396,10 +315,8 @@ async fn find_rows_to_keep(
     Ok(stored_hashes.into_keys().collect())
 }
 
-/// Given a `batch` that has nonzero successes, insert those items into the vector store and update the
-/// hash cache. As necessary, this function updates the sequence IDs of elements in the hash cache
-/// (since the newest one wins) and adds elements from the batch that are not already present in the
-/// cache.
+/// Given a `batch` that has nonzero successes, insert those items into the vector store, except for
+/// the ones that have no text or whose stored row should be kept (see [`find_rows_to_keep`]).
 ///
 /// # Arguments
 ///
@@ -409,15 +326,11 @@ async fn find_rows_to_keep(
 ///
 /// # Errors
 ///
-/// * `CLIError::StateDirError` if the user's base directory could not be obtained. See
-///   `directories::BaseDirError` for when this can occur.
-/// * `CLIError::IOError` in the following cases:
-///     * writing to the state directory failed. This is typically caused by permission issues.
-///     * writing out the serialized data failed
-/// * `CLIError::SerializationError` if JSON serialization failed.
+/// * `CLIError::LanceError` if the store cannot be read or updated.
+/// * `CLIError::ArrowError` if the results cannot be converted to a `RecordBatch`.
+/// * `CLIError::ConfigError` if no embedding provider is configured.
 /// * `CLIError::ChannelSendError` if the event receiver is closed.
 /// * `CLIError::CommandError` if Zotero cannot be read or the library is empty.
-#[allow(clippy::too_many_lines)]
 async fn handle_successful_batch_results(
     ctx: &mut Context,
     batch: &BatchEmbeddingMetadata,
@@ -449,28 +362,6 @@ async fn handle_successful_batch_results(
 
     let current_keys = find_rows_to_keep(ctx, &items_to_embeddings).await?;
 
-    let batch_dir = get_state_dir()?.join("batches");
-
-    let mut buf = Vec::<u8>::new(); // allocate before obtaining lock
-    let mut cache_file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(batch_dir.join(".hash_cache"))?;
-
-    cache_file.lock()?;
-    cache_file.read_to_end(&mut buf)?;
-
-    // First batch ever: the cache will be empty but the file exists
-    let cache = if buf.is_empty() {
-        HashCache::new()
-    } else {
-        serde_json::from_slice::<HashCache>(buf.as_ref())?
-    };
-
-    // Filter the items in `batch` using `items_to_embeddings`: if the cache doesn't contain it,
-    // it's new so we keep it; otherwise, look for a mismatch
     let num_up_to_date = items_to_embeddings
         .iter()
         .filter(|(item, _)| current_keys.contains(&item.library_key))
@@ -480,28 +371,19 @@ async fn handle_successful_batch_results(
         .filter(|(item, _)| !current_keys.contains(&item.library_key))
         // Batches submitted by older versions can include PDFs with no text.
         .filter(|(item, _)| !item.text.trim().is_empty())
-        .filter(|(item, _)| {
-            cache.get(&item.hash).is_none_or(|entry| {
-                entry.provider_id != batch.provider || entry.model != batch.model
-            })
-        })
         .collect::<Vec<_>>();
+    let num_no_text = matched_count - num_up_to_date - to_insert.len();
 
-    let updated_cache = update_hash_cache(cache, batch, to_insert.iter().map(|(i, _)| i.hash));
     log::debug!(
-        "Batch {} result filtering: returned_successes={success_count}, matched_items={matched_count}, duplicates={}, items_to_insert={}",
+        "Batch {} result filtering: returned_successes={success_count}, matched_items={matched_count}, up_to_date={num_up_to_date}, no_text={num_no_text}, items_to_insert={}",
         batch.batch_id,
-        matched_count - to_insert.len(),
         to_insert.len()
     );
 
     if to_insert.is_empty() {
-        persist_hash_cache(&mut cache_file, &updated_cache)?;
-
-        // The user likely doesn't really care about the WAL semantics.
         ctx.emit(EngineEvent::Text {
             message:
-                "All items in the batch were duplicates, already up to date, or had no text; no action taken.\n"
+                "All items in the batch were already up to date or had no text; no action taken.\n"
                     .into(),
         })
         .await?;
@@ -511,9 +393,8 @@ async fn handle_successful_batch_results(
 
     ctx.emit(EngineEvent::StatusUpdate {
         message: format!(
-            "{} items to insert, {num_up_to_date} items already up to date, {} items dropped as duplicates or for having no text.\n",
-            to_insert.len(),
-            batch.items.len() - num_up_to_date - to_insert.len()
+            "{} items to insert, {num_up_to_date} items already up to date, {num_no_text} items dropped for having no text.\n",
+            to_insert.len()
         ),
     })
     .await?;
@@ -536,7 +417,7 @@ async fn handle_successful_batch_results(
         .await?;
     ctx.store.create_or_update_indices().await?;
 
-    persist_hash_cache(&mut cache_file, &updated_cache)
+    Ok(())
 }
 
 /// Convert batch items to [`ZoteroItem`]s, reading the parent key, file hash, and attachment title
@@ -598,28 +479,6 @@ fn to_zotero_items(
             zotero_item
         })
         .collect())
-}
-
-/// Replace the contents of a locked hash-cache file and release the lock after writing.
-///
-/// # Arguments
-///
-/// * `file` - A hash-cache file whose exclusive lock is held by the caller.
-/// * `cache` - The cache to persist after processing batch results.
-///
-/// # Returns
-///
-/// `Ok(())` once the cache is written and the file is unlocked.
-///
-/// # Errors
-///
-/// * Returns a [`CLIError`] if serialization, file writes, or unlocking fails.
-fn persist_hash_cache(file: &mut fs::File, cache: &HashCache) -> Result<(), CLIError> {
-    file.seek(io::SeekFrom::Start(0))?;
-    file.set_len(0)?;
-    file.write_all(serde_json::to_string_pretty(cache)?.as_bytes())?;
-    file.unlock()?;
-    Ok(())
 }
 
 /// Given a set of items, submit a batch request based on the configuration in `ctx`, and write the
@@ -714,8 +573,7 @@ async fn retry_items(ctx: &mut Context, mut items: Vec<BatchItem>) -> Result<(),
     Ok(())
 }
 
-/// Interactively fetch batch results, and update the LanceDB store and the hash cache following the
-/// protocol above.
+/// Interactively fetch batch results, and update the LanceDB store following the protocol above.
 ///
 /// # Arguments
 ///
@@ -1293,10 +1151,10 @@ mod tests {
     use zqa_rag::providers::ProviderId;
 
     use super::{
-        BatchEmbeddingMetadata, BatchItem, CacheEntry, HashCache, get_pending_batches, get_seq_id,
+        BatchEmbeddingMetadata, BatchItem, get_pending_batches, get_seq_id,
         handle_batch_cancel_cmd, handle_batch_check_status_cmd, handle_batch_create_cmd,
         handle_successful_batch_results, prompt_and_fetch_batch_results, to_zotero_items,
-        update_hash_cache, write_batch_metadata,
+        write_batch_metadata,
     };
     use crate::common::test_support::{
         TestPaths, capture_events, create_test_context, make_zotero_item, respond_to_events,
@@ -1304,98 +1162,6 @@ mod tests {
     use crate::io::EngineEvent;
     use crate::store::common::ZoteroStore;
     use crate::utils::library::{ZoteroItem, ZoteroItemMetadata, parse_library_metadata};
-
-    /// A [`CacheEntry`] for a VoyageAI batch with the given model and sequence number.
-    fn entry(model: &str, seq: usize) -> CacheEntry {
-        CacheEntry {
-            provider_id: ProviderId::VoyageAI,
-            model: model.into(),
-            seq_id: seq,
-        }
-    }
-
-    #[test]
-    fn update_hash_cache_inserts_new_items() {
-        // `make_metadata_at` gives items with hashes 0..count and model "voyage-3".
-        let mut batch = make_metadata_at(Utc::now(), 2);
-        batch.seq_id = 5;
-
-        let updated =
-            update_hash_cache(HashCache::new(), &batch, batch.items.iter().map(|i| i.hash));
-
-        for item in &batch.items {
-            let e = updated.get(&item.hash).expect("new item should be cached");
-            test_eq!(e.seq_id, 5);
-            test_eq!(e.provider_id, ProviderId::VoyageAI);
-            test_eq!(e.model, "voyage-3");
-        }
-    }
-
-    #[test]
-    fn update_hash_cache_bumps_seq_for_duplicate() {
-        let mut batch = make_metadata_at(Utc::now(), 1);
-        batch.seq_id = 5;
-        let h = batch.items[0].hash;
-
-        let mut cache = HashCache::new();
-        cache.insert(h, entry("voyage-3", 2)); // older, same provider/model
-
-        // Nothing to insert (it's a duplicate), but the seq must advance to the newer batch so
-        // a later overlapping batch is correctly judged older.
-        let updated = update_hash_cache(cache, &batch, std::iter::empty());
-
-        test_eq!(updated.get(&h).unwrap().seq_id, 5);
-    }
-
-    #[test]
-    fn update_hash_cache_does_not_lower_seq() {
-        let mut batch = make_metadata_at(Utc::now(), 1);
-        batch.seq_id = 5;
-        let h = batch.items[0].hash;
-
-        let mut cache = HashCache::new();
-        cache.insert(h, entry("voyage-3", 9)); // newer than this batch
-
-        let updated = update_hash_cache(cache, &batch, std::iter::empty());
-
-        // A newer batch already owns this hash; an older one must not claw it back.
-        test_eq!(updated.get(&h).unwrap().seq_id, 9);
-    }
-
-    #[test]
-    fn update_hash_cache_overwrites_on_model_change() {
-        let mut batch = make_metadata_at(Utc::now(), 1);
-        batch.seq_id = 5;
-        let h = batch.items[0].hash;
-
-        let mut cache = HashCache::new();
-        cache.insert(h, entry("old-model", 9)); // model mismatch
-
-        // On a model change the item is re-embedded (so its hash is in `new_hashes`); the new
-        // batch wins regardless of the old, higher seq.
-        let updated = update_hash_cache(cache, &batch, [h]);
-
-        let e = updated.get(&h).unwrap();
-        test_eq!(e.model, "voyage-3");
-        test_eq!(e.seq_id, 5);
-    }
-
-    #[test]
-    fn update_hash_cache_leaves_unrelated_entries() {
-        let mut batch = make_metadata_at(Utc::now(), 1);
-        batch.seq_id = 5;
-
-        // Hashes for this batch are 0..1, so this entry belongs to some other batch.
-        let unrelated_hash = 999_999_u64;
-        let mut cache = HashCache::new();
-        cache.insert(unrelated_hash, entry("voyage-3", 2));
-
-        let updated = update_hash_cache(cache, &batch, std::iter::empty());
-
-        let e = updated.get(&unrelated_hash).unwrap();
-        test_eq!(e.seq_id, 2); // untouched
-        test_eq!(e.model, "voyage-3");
-    }
 
     /// A stand-in [`BatchAPIProvider`] that returns canned results, so the fetch and branch logic
     /// in [`prompt_and_fetch_batch_results`] can be exercised without a real provider or network.
@@ -2176,10 +1942,6 @@ mod tests {
             test_ok!(result);
             test_eq!(ctx.store.library_keys().await.unwrap(), vec!["K0"]);
 
-            let cache = fs::read_to_string(batch_dir.join(".hash_cache")).unwrap();
-            let cache: HashCache = serde_json::from_str(&cache).unwrap();
-            test_eq!(cache.keys().collect::<Vec<_>>(), vec![&batch.items[0].hash]);
-
             // The retry has nothing to submit, so the batch is finished and no new one is written.
             assert!(events.iter().any(|event| matches!(
                 event,
@@ -2192,10 +1954,9 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial]
     async fn batch_results_replace_rows_only_if_they_match_the_file_on_disk() {
         let paths = TestPaths::new();
-        fs::create_dir_all(paths.dir.path().join("batches")).unwrap();
+        let mut ctx = paths.context(vec![]);
 
         let library_path = paths.path_options.library_path.as_deref();
         let pdf = parse_library_metadata(library_path, None, None)
@@ -2204,10 +1965,10 @@ mod tests {
             .find(|item| item.library_key == "5KWS383N")
             .unwrap();
         let disk_hash = pdf.file_hash.as_deref();
+        let key = std::slice::from_ref(&pdf.library_key);
 
         // Batches for the same PDF in the order they are imported: the hash of the file that each one
-        // embedded, its text, and the text that should be stored afterwards. The texts all differ, so
-        // the hash cache doesn't drop any of them.
+        // embedded, its text, and the text that should be stored afterwards.
         let imports = [
             (Some("old hash"), "old text", "old text"),
             (disk_hash, "current text", "current text"),
@@ -2215,9 +1976,8 @@ mod tests {
             (None, "text from an unknown file", "current text"),
         ];
 
-        temp_env::async_with_vars([("ZQA_STATE_DIR", Some(paths.dir.path()))], async {
-            let mut ctx = paths.context(vec![]);
-
+        // The second pass starts without a row, so texts that were imported before are stored again.
+        for _ in 0..2 {
             for (file_hash, text, expected) in imports {
                 let item = ZoteroItem {
                     metadata: ZoteroItemMetadata {
@@ -2235,16 +1995,13 @@ mod tests {
                 }];
                 test_ok!(handle_successful_batch_results(&mut ctx, &batch, successes).await);
 
-                let stored = ctx
-                    .store
-                    .get_items_by_keys(std::slice::from_ref(&pdf.library_key))
-                    .await
-                    .unwrap();
+                let stored = ctx.store.get_items_by_keys(key).await.unwrap();
                 test_eq!(stored.len(), 1);
                 test_eq!(stored[0].text, expected);
             }
-        })
-        .await;
+
+            ctx.store.delete_by_library_keys(key).await.unwrap();
+        }
     }
 
     #[tokio::test]
