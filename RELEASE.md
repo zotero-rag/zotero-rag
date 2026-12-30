@@ -1,6 +1,6 @@
 # Releasing
 
-CD (`.github/workflows/cd.yml`) runs when a `v*` tag is pushed. It builds `zqa` with the `dist` profile for Linux (x86_64, aarch64) and Apple Silicon, runs `zqa`'s tests with the live API keys, packages each binary with `README.md`, `LICENSE` and `CHANGELOG.md`, attests the tarballs and uploads them to the GitHub release for the tag. It takes about an hour.
+CD (`.github/workflows/cd.yml`) runs when a `v*` tag is pushed. It builds `zqa` with the `dist` profile for Linux (x86_64, aarch64) and Apple Silicon, runs `zqa`'s tests with the live API keys, and packages each binary with `README.md`, `LICENSE` and `CHANGELOG.md`. Once every platform has passed, it attests the tarballs and uploads them to the GitHub release for the tag. It takes about an hour.
 
 CD does **not** bump versions, publish to crates.io, or write the release notes. Those are the steps below.
 
@@ -36,16 +36,21 @@ CD does **not** bump versions, publish to crates.io, or write the release notes.
    ```
 
 6. Merge all of this to `master`.
+7. Rehearse the release by running CD on `master`. This builds and tests every platform but publishes nothing:
+
+   ```bash
+   gh workflow run cd.yml --ref master
+   ```
 
 ## Release
 
-7. Tag `master` and push the tag, which starts CD:
+8. Tag `master` and push the tag, which starts CD:
 
    ```bash
    git tag -a v0.2.0 -m "v0.2.0"
    git push origin v0.2.0
    ```
 
-8. Once CD passes, check the GitHub release has the three tarballs, and add release notes (the CHANGELOG entry, or GitHub's "Generate release notes"). CD creates the release with an empty body.
-9. Publish to crates.io. Do this after CD passes, since a crates.io release can only be yanked, not deleted. `cargo publish --workspace` (same `--exclude` flags as above, without `--dry-run`) publishes in dependency order. By hand, the order is `zqa-macros-proc`, `zqa-macros`, `zqa-pdftools`, `zqa-rag`, then `zqa`.
-10. Check `cargo install zqa@<version>` works, then mark the milestone done in Linear.
+9. Once CD passes, check the GitHub release has the three tarballs and that `gh attestation verify <tarball> --repo zotero-rag/zotero-rag` accepts them, and add release notes (the CHANGELOG entry, or GitHub's "Generate release notes"). CD creates the release with an empty body.
+10. Publish to crates.io. Do this after CD passes, since a crates.io release can only be yanked, not deleted. `cargo publish --workspace` (same `--exclude` flags as above, without `--dry-run`) publishes in dependency order. By hand, the order is `zqa-macros-proc`, `zqa-macros`, `zqa-pdftools`, `zqa-rag`, then `zqa`.
+11. Check `cargo install zqa@<version>` works, then mark the milestone done in Linear.
