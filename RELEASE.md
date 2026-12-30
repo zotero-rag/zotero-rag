@@ -11,8 +11,10 @@ CD does **not** bump versions, publish to crates.io, or write the release notes.
 3. Bump the version of every crate whose code changed since its last crates.io release. While a crate is at 0.x, a breaking change bumps the minor version. To see what changed:
 
    ```bash
-   git diff --stat <last tag> -- crates/<crate>/src
+   git diff --stat <last tag> -- crates/<crate>
    ```
+
+   The crates were at the root of the repo in v0.1.0, so to compare with that tag, use `git diff --stat v0.1.0:<crate> HEAD:crates/<crate>`.
 
    Then update the matching version requirements in `[workspace.dependencies]` in the root `Cargo.toml`, and the `zqa` requirement in `crates/zqa-gui/Cargo.toml`.
 
