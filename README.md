@@ -4,14 +4,16 @@ A Rust-based system for answering questions from your Zotero library using Retri
 
 ## Overview
 
-This project provides a command-line interface for querying your Zotero library with natural language questions. It uses RAG to search and retrieve relevant information from your academic papers, then generates answers grounded in your library content.
+This project provides a command-line interface and a native GUI for querying your Zotero library with natural language questions. It uses RAG to search and retrieve relevant information from your academic papers, then generates answers grounded in your library content.
 
 ### Features
 
 * Extracts text from PDFs and ignores tables/figures (they're unlikely to have useful context for LLMs)
-* Support for OpenAI, Ollama, Anthropic, Gemini, and OpenRouter models for text generation, Cohere, Gemini, and Voyage AI models for embedding, and Cohere, and Voyage AI models for reranking.
+* Support for OpenAI, Ollama, Anthropic, Gemini, and OpenRouter models for text generation, OpenAI, Ollama, Cohere, Gemini, and Voyage AI models for embedding, and Cohere and Voyage AI models for reranking.
 * Locally-stored embeddings using LanceDB.
 * Search-only mode retrieves papers
+* Searches arXiv, then downloads and reads papers from it to answer your question.
+* A native GUI that shares its config and database with the CLI. For now, you have to [build it from source](crates/zqa-gui/README.md).
 
 ### Limitations
 
@@ -25,7 +27,7 @@ This project is written in Rust, so you'll need `cargo` installed. If you don't 
 The most straightforward way to install this is using `cargo` directly:
 
 ```bash
-cargo install zqa@0.1.0-beta.2
+cargo install zqa@0.2.0
 ```
 
 You can install the "nightly" version (the `HEAD` of the GitHub repo, which will likely be newer than the latest release) using
@@ -44,7 +46,7 @@ When you first run the CLI, you will be guided through setting up a config. This
 
 If you use a program like `stow` to manage your dotfiles, I recommend you either don't store your API keys in the config, or ensure your `~/.config/zqa/config.toml` is in `.gitignore`. If you prefer the former option, leave the API keys in the config file blank, and use environment variables or a `.env` file where you're working. For example, [my config](https://github.com/yrahul3910/dotfiles/blob/master/.config/zqa/config.toml) leaves placeholders for the API keys, and I have `.env` files in the directories where I actually use this. Now, I can safely use `stow` to keep my config synced across machines.
 
-Once you have a config set up, you should first run `/process`, which will use your embedding provider to create a vector database. This step can take a long time! On my machine, with about 1500 papers in my Zotero library, this took about 3 hours when using `ollama` locally for embeddings, and about 40 minutes when using Voyage AI (the default). A lot of the delay with the APIs is mostly to respect their rate limits; the PDF parsing itself took about 3 seconds. It's possible that some PDFs fail to process when you're back; this is fine, and you can re-run `/process` at any time to handle failed/new Zotero entries.
+Once you have a config set up, you should first run `/process`, which will use your embedding provider to create a vector database. This step can take a long time! On my machine, with about 1500 papers in my Zotero library, this took about 3 hours when using `ollama` locally for embeddings, and about 40 minutes when using Voyage AI (the default). A lot of the delay with the APIs is mostly to respect their rate limits; the PDF parsing itself took about 3 seconds. It's possible that some PDFs fail to process when you're back; this is fine, and you can re-run `/process` at any time to handle failed/new Zotero entries. It also embeds PDFs again if their text has changed, updates titles you edited in Zotero, and removes items you deleted.
 
 To index a large library in smaller runs, use `/process 50` to try up to 50 new items, then repeat the command to continue. Items that are already indexed don't count toward the limit. Items that fail don't hold up the rest: each run picks up after the last item tried, and the failed ones are retried once zqa has gone through the whole library.
 
@@ -73,13 +75,14 @@ You should know that this comes with no warranty and I assume no liability if th
 
 ## Project Structure
 
-The project is organized into five Rust crates:
+The project is organized into six Rust crates:
 
 - **zqa-macros**: Declarative macros; right now, this is just macros for tests
 - **zqa-macros-proc**: Proc macros; it currently has one macro, also for tests
 - **zqa-pdftools**: PDF parsing and text extraction
 - **zqa-rag**: Core RAG implementation with vector database and LLM clients
 - **zqa**: Command-line interface and query processing
+- **zqa-gui**: Native GUI, built on GPUI Kit
 
 ## Requirements
 
@@ -106,7 +109,7 @@ embedding_provider = "voyageai"  # Embedding model provider
 reranker_provider = "voyageai"  # Omit this to disable reranking
 max_concurrent_requests = 5  # Max concurrent embedding requests
 max_retries = 3  # Max retries when network requests fail
-tool_iteration_limit = 15  # Max tool call-processing iterations per user message
+tool_iteration_limit = 20  # Max tool call-processing iterations per user message
 currency = "USD"  # ISO 4217 code for cost estimates; falls back to USD if no rate is available
 
 # `log_level` is a CLI-only arg so it isn't applied inadvertently.
@@ -114,56 +117,56 @@ currency = "USD"  # ISO 4217 code for cost estimates; falls back to USD if no ra
 # Provider-specific configs. This allows you to merely change the `model_provider`
 # above and have the settings for that provider applied.
 [anthropic]
-model = "claude-sonnet-4-5"
-model_small = "claude-haiku-4-5"
+model = "claude-sonnet-5-6"
+model_small = "claude-haiku-5-5"
 api_key = "sk-ant-..."
 max_tokens = 64000
 reasoning_budget = 2048  # For Opus 4.5 and earlier
 reasoning_effort = "high"  # For newer models
 
 [ollama]
-model = "qwen3.5"
+model = "muse-glimmer:30b"
 model_small = "qwen3.5:0.8b"
-max_tokens = 8192
-embedding_model = "qwen3-embedding"
-embedding_dims = 4096
+max_tokens = 16384
+embedding_model = "embeddinggemma-2"
+embedding_dims = 768
 reasoning_budget = 2048
 base_url = "http://localhost:11434"  # Defaults to local ollama instance
 
 [openai]
-model = "gpt-5.2"
-model_small = "gpt-5-mini"
+model = "gpt-6.2-sol"
+model_small = "gpt-6-luna"
 api_key = "sk-proj-..."
-max_tokens = 8192
-embedding_model = "text-embedding-3-small"
-embedding_dims = 1536
+max_tokens = 64000
+embedding_model = "text-embedding-3-large"
+embedding_dims = 3072
 reasoning_effort = "high"  # Supported by the most models
 
 [gemini]
-model = "gemini-3.1-pro-preview"
-model_small = "gemini-3-flash-preview"
+model = "gemini-4-neon"
+model_small = "gemini-helium"
 api_key = "AI..."
-embedding_model = "gemini-embedding-001"
+embedding_model = "gemini-embedding-2"
 embedding_dims = 3072
 reasoning_effort = "high"
 
 [voyageai]
-reranker = "rerank-2.5"
-embedding_model = "voyage-3-large"
+reranker = "rerank-3"
+embedding_model = "voyage-4-large"
 embedding_dims = 2048
 api_key = "..."
 
 [cohere]
-reranker = "rerank-v3.5"
-embedding_model = "embed-v4.0"
+reranker = "rerank-v5.0-pro"
+embedding_model = "embed-v5.0-pro"
 embedding_dims = 1536
 api_key = "..."
 
 [openrouter]
 api_key = "..."
-model = "anthropic/claude-sonnet-4.5"
-model_small = "anthropic/claude-haiku-4.5"
-max_tokens = 32000
+model = "google/gemini-4-neon"
+model_small = "google/gemini-helium"
+max_tokens = 64000
 reasoning_effort = "high"
 reasoning_budget = 2048
 ```
@@ -213,7 +216,7 @@ MAX_CONCURRENT_REQUESTS=5
 
 The model choices and the maximum concurrent requests above are defaults, and you can omit them. By default, the app uses Anthropic for generation and Voyage AI for embedding. This is currently the recommended settings (and so you won't need an OpenAI API key set up).
 
-`OPENAI_EMBEDDING_DIMS` (and each provider's `embedding_dims` config key) must match the embedding model's output width, or a reduced width for models that support dimension reduction (OpenAI's text-embedding-3 family, Voyage AI, Cohere v4/v5, Gemini Embedding). Cohere v3 models have fixed widths: set `embedding_dims = 1024` for the standard English/multilingual models or `384` for their light variants; the model selects the API output width. If you change your embedding model or dimensions, delete `data/lancedb-table/` to rebuild the index, since old and new vectors are incompatible.
+`OPENAI_EMBEDDING_DIMS` (and each provider's `embedding_dims` config key) must match the embedding model's output width, or a reduced width for models that support dimension reduction (OpenAI's text-embedding-3 family, Voyage AI, Cohere v4/v5, Gemini Embedding). Cohere v3 models have fixed widths: set `embedding_dims = 1024` for the standard English/multilingual models or `384` for their light variants; the model selects the API output width. If you change your embedding model or dimensions, delete `~/.local/state/zqa/data/lancedb-table/` and run `/process` to rebuild the index, since old and new vectors are incompatible.
 
 You can set `OLLAMA_BASE_URL` to any server running locally, *as long as it supports the Anthropic Messages API format*. Fortunately, this seems to be most such projects. For example, if you use an Apple Silicon Mac (i.e., one with an M-series chip), then you may prefer to use LM Studio over `ollama`, since it supports using the Apple Neural Engine and you will get *much* faster results with the same models. LM Studio's server also supports the Anthropic Messages API format out of the box, so all you would need to do is to load the models, start the server, and set `OLLAMA_BASE_URL=http://127.0.0.1:1234`.
 
@@ -243,7 +246,7 @@ To report a bug, please re-run using `--log-level debug` and add the logs to you
 
 **Does this support vim motions?** Yes, obviously. Set up your `.inputrc` accordingly (on macOS, the program will also respect `.editrc`, and this takes precedence over `.inputrc`, which acts as a fallback).
 
-**Will you make a GUI?** A GUI is currently a work-in-progress: see `crates/zqa-gui`.
+**Will you make a GUI?** There is one! For now, you have to build it from source: see [`crates/zqa-gui`](crates/zqa-gui/README.md).
 
 **I'm getting a 400 Forbidden!** Check that you set an API key in your `config.toml`, `.env`, or in your environment variables. Then, check that the API key has access to the API and is valid. Finally, check that your account has credits loaded.
 
