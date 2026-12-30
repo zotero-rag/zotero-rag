@@ -6,13 +6,12 @@ The big one this time is a GUI: `zqa-gui` is a native front-end that shares its 
 
 ## Upgrading
 
-* **Check your embedding model before running `/process`.** The default embedding model changed for Ollama (`embeddinggemma-2`, 768 dims), OpenAI (`text-embedding-3-large`, 3072 dims), Gemini (`gemini-embedding-2`) and Cohere (`embed-v5.0-pro`). If you use one of these and never set `embedding_model` and `embedding_dims` in your config, either pin the old values or delete `data/lancedb-table/` and re-run `/process`, since old and new vectors are incompatible. Voyage AI (the default) is unchanged.
+* **Check your embedding model before running `/process`.** The default embedding model changed for Ollama (`embeddinggemma-2`, 768 dims), OpenAI (`text-embedding-3-large`, 3072 dims), Gemini (`gemini-embedding-2`) and Cohere (`embed-v5.0-pro`). If you use one of these and never set `embedding_model` and `embedding_dims` in your config, either pin the old values or delete `~/.local/state/zqa/data/lancedb-table/` and re-run `/process`, since old and new vectors are incompatible. Voyage AI (the default) is unchanged.
 * **Gemini no longer takes `reasoning_budget`.** Use `reasoning_effort` instead.
 * **ZeroEntropy support has been removed.** Switch to Voyage AI or Cohere for embedding and reranking.
 * **`/embed` and `/embed fix` are gone.** Items that fail to embed are no longer stored, so the next `/process` retries them. `/process` also re-embeds rows left with blank text or zero vectors by older versions.
 * The `--tui` option has been removed; it never did anything.
-<!-- TODO(ZOT-168): not on master yet; drop this bullet if it slips. -->
-* The first run after upgrading migrates your database so it can track multiple PDFs per paper. This happens once.
+* The first run after upgrading migrates your database so it can track which PDFs belong to the same paper. This happens once and does not re-embed anything.
 
 ## Added
 
@@ -27,8 +26,8 @@ The big one this time is a GUI: `zqa-gui` is a native front-end that shares its 
 * The model now decides how many papers a retrieval returns.
 * `tool_iteration_limit` config option to cap tool calls per message (default 20).
 * zqa warns about saved conversations it can't read, instead of skipping them silently.
-<!-- TODO(ZOT-168): not on master yet; drop this bullet if it slips. -->
-* Papers with more than one PDF attachment (for example, supplementary material) now have every PDF indexed.
+* Papers with more than one PDF (for example, supplementary material) now appear once in search results, and the model can see and read the paper's other PDFs. `/dedup` keeps all of them.
+* `/process` re-embeds PDFs whose text has changed, and picks up titles you edited in Zotero.
 
 ## Changed
 
@@ -53,9 +52,12 @@ The big one this time is a GUI: `zqa-gui` is a native front-end that shares its 
 * Rerank requests stay within the provider's size limits, including for symbol-heavy PDF text.
 * Gemini requests that fail with a malformed tool call or return no output are retried.
 * Reasoning and tool calls are preserved correctly across turns and saved with the conversation, so `/resume` restores them.
+* A paper with no authors no longer makes the whole search fail when you ask a question.
+* The model now gets a paper's authors in the right order, and institutional authors are listed correctly.
+* PDFs with no extractable text are no longer stored.
+* zqa no longer crashes at startup if an API key isn't set.
 * First-run setup is skipped when stdin isn't a terminal, instead of failing and never being offered again.
 * Answering a batch menu with an out-of-range number no longer panics.
-<!-- TODO(ZOT-244): not on master yet; drop this bullet if it slips. -->
 * Newer `/batch` results are no longer dropped when an older batch for the same item is fetched first.
 
 ## For library users
@@ -64,6 +66,8 @@ The big one this time is a GUI: `zqa-gui` is a native front-end that shares its 
 * `zqa-rag` no longer reads environment variables; pass every setting through its configs.
 * Tool failures are returned as `Result`, health checks and `/doctor` diagnoses are returned as data, and the `ApiClient` trait is removed in favour of a shared agentic loop.
 * `CompletionApiResponse::usage` is now a `Vec<ModelUsage>` (use `total_usage` for totals), `ModelPricing` has pricing tiers, and `estimated_cost` is in microdollars instead of cents.
+* `zqa`'s store searches return one `PaperMatch` per paper, with its best matching PDF and a list of the others.
+* `zqa-rag` now uses `lancedb` 0.42 and `arrow` 59.
 * `compute_source_embeddings` and `compute_query_embeddings` can return null entries for texts that failed to embed.
 
 # v0.1.0
