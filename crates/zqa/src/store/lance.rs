@@ -224,8 +224,8 @@ impl LanceZoteroStore {
         Ok(true)
     }
 
-    /// Add the parent key, file hash, attachment title and generation columns, and fill them in from
-    /// Zotero. No embeddings are recomputed.
+    /// Add the parent key, file hash, and attachment title columns, and fill them in from Zotero. No
+    /// embeddings are recomputed.
     ///
     /// Until they are filled in, each item is its own parent, with no file hash or attachment title.
     ///
@@ -249,7 +249,6 @@ impl LanceZoteroStore {
                 (DbFields::ParentKey.as_ref(), DbFields::LibraryKey.as_ref()),
                 (DbFields::FileHash.as_ref(), "CAST(NULL AS STRING)"),
                 (DbFields::AttachmentTitle.as_ref(), "CAST(NULL AS STRING)"),
-                (DbFields::Generation.as_ref(), "CAST(0 AS BIGINT)"),
             ])
             .await?;
 
