@@ -517,9 +517,30 @@ mod tests {
     use serial_test::serial;
     use zqa_rag::capabilities::ModelProvider;
 
-    use super::start;
+    use super::{missing_api_key_events, start};
     use crate::common::test_support::{capture_events, create_test_context};
+    use crate::config::Config;
     use crate::io::EngineEvent;
+    use crate::store::lance::LanceZoteroStore;
+
+    #[test]
+    fn unset_api_keys_are_reported_without_panicking() {
+        let unset = ["ANTHROPIC_API_KEY", "VOYAGE_AI_API_KEY"];
+
+        temp_env::with_vars_unset(unset, || {
+            let config = Config::default();
+
+            assert!(LanceZoteroStore::from_config(&config).is_ok());
+            assert!(matches!(
+                missing_api_key_events(&config).as_slice(),
+                [
+                    EngineEvent::Warning { .. },
+                    EngineEvent::Error { .. },
+                    EngineEvent::Error { .. }
+                ]
+            ));
+        });
+    }
 
     #[tokio::test]
     #[serial]

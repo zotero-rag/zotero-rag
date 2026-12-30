@@ -955,17 +955,11 @@ impl AnthropicConfig {
     ///
     /// # Returns
     ///
-    /// The `zqa-rag` configuration for Anthropic clients.
-    ///
-    /// # Panics
-    ///
-    /// * If no API key is configured.
+    /// The `zqa-rag` configuration for Anthropic clients. Its API key is empty if none is set.
     #[must_use]
     pub fn into_rag_config(self, app_config: &Config) -> zqa_rag::config::AnthropicConfig {
         zqa_rag::config::AnthropicConfig {
-            api_key: self
-                .api_key
-                .expect("Anthropic API key not found. Please set it in your config file or as ANTHROPIC_API_KEY."),
+            api_key: self.api_key.unwrap_or_default(),
             model: self.model.unwrap_or(DEFAULT_ANTHROPIC_MODEL.into()),
             max_tokens: self.max_tokens,
             reasoning_budget: self.reasoning_budget,
@@ -1011,20 +1005,14 @@ impl OpenAIConfig {
     ///
     /// # Returns
     ///
-    /// The `zqa-rag` configuration for OpenAI clients.
-    ///
-    /// # Panics
-    ///
-    /// * If no API key is configured.
+    /// The `zqa-rag` configuration for OpenAI clients. Its API key is empty if none is set.
     #[must_use]
     pub fn into_rag_config(self, app_config: &Config) -> zqa_rag::config::OpenAIConfig {
         zqa_rag::config::OpenAIConfig {
             api_key: self
                 .api_key
                 .or_else(|| env::var("OPENAI_API_KEY").ok())
-                .expect(
-                "OpenAI API key not found. Please set it in your config file or as OPENAI_API_KEY.",
-            ),
+                .unwrap_or_default(),
             model: self.model.unwrap_or(DEFAULT_OPENAI_MODEL.into()),
             max_tokens: self.max_tokens,
             embedding_model: self
@@ -1049,19 +1037,13 @@ impl GeminiConfig {
     ///
     /// # Returns
     ///
-    /// The `zqa-rag` configuration for Gemini clients.
-    ///
-    /// # Panics
-    ///
-    /// * If no API key is configured.
+    /// The `zqa-rag` configuration for Gemini clients. Its API key is empty if none is set.
     #[must_use]
     pub fn into_rag_config(self, app_config: &Config) -> zqa_rag::config::GeminiConfig {
         use zqa_rag::constants::{DEFAULT_GEMINI_EMBEDDING_DIM, DEFAULT_GEMINI_EMBEDDING_MODEL};
 
         zqa_rag::config::GeminiConfig {
-            api_key: self.api_key.expect(
-                "Gemini API key not found. Please set it in your config file or as GEMINI_API_KEY.",
-            ),
+            api_key: self.api_key.unwrap_or_default(),
             model: self.model.unwrap_or(DEFAULT_GEMINI_MODEL.into()),
             embedding_model: self
                 .embedding_model
@@ -1097,11 +1079,7 @@ impl VoyageAIConfig {
     ///
     /// # Returns
     ///
-    /// The `zqa-rag` configuration for Voyage AI clients.
-    ///
-    /// # Panics
-    ///
-    /// If no API key is configured.
+    /// The `zqa-rag` configuration for Voyage AI clients. Its API key is empty if none is set.
     #[must_use]
     pub fn into_rag_config(self, app_config: &Config) -> zqa_rag::config::VoyageAIConfig {
         use zqa_rag::constants::{
@@ -1113,7 +1091,7 @@ impl VoyageAIConfig {
             api_key: self
                 .api_key
                 .or_else(|| env::var("VOYAGE_AI_API_KEY").ok())
-                .expect("Voyage API key not found. Please set it in your config file or as VOYAGE_AI_API_KEY."),
+                .unwrap_or_default(),
             embedding_model: self
                 .embedding_model
                 .unwrap_or_else(|| DEFAULT_VOYAGE_EMBEDDING_MODEL.to_string()),
@@ -1138,11 +1116,7 @@ impl CohereConfig {
     ///
     /// # Returns
     ///
-    /// The `zqa-rag` configuration for Cohere clients.
-    ///
-    /// # Panics
-    ///
-    /// If no API key is configured.
+    /// The `zqa-rag` configuration for Cohere clients. Its API key is empty if none is set.
     #[must_use]
     pub fn into_rag_config(self, app_config: &Config) -> zqa_rag::config::CohereConfig {
         use zqa_rag::constants::{
@@ -1154,9 +1128,7 @@ impl CohereConfig {
             api_key: self
                 .api_key
                 .or_else(|| env::var("COHERE_API_KEY").ok())
-                .expect(
-                "Cohere API key not found. Please set it in your config file or as COHERE_API_KEY.",
-            ),
+                .unwrap_or_default(),
             embedding_model: self
                 .embedding_model
                 .unwrap_or_else(|| DEFAULT_COHERE_EMBEDDING_MODEL.to_string()),
@@ -1181,18 +1153,14 @@ impl OpenRouterConfig {
     ///
     /// # Returns
     ///
-    /// The `zqa-rag` configuration for OpenRouter clients.
-    ///
-    /// # Panics
-    ///
-    /// * If no API key is configured.
+    /// The `zqa-rag` configuration for OpenRouter clients. Its API key is empty if none is set.
     #[must_use]
     pub fn into_rag_config(self, app_config: &Config) -> zqa_rag::config::OpenRouterConfig {
         zqa_rag::config::OpenRouterConfig {
             api_key: self
                 .api_key
                 .or_else(|| env::var("OPENROUTER_API_KEY").ok())
-                .expect("OpenRouter API key not found. Please set it in your config file or as OPENROUTER_API_KEY."),
+                .unwrap_or_default(),
             model: self.model.unwrap_or(DEFAULT_OPENROUTER_MODEL.into()),
             max_tokens: self.max_tokens.unwrap_or(DEFAULT_OPENROUTER_MAX_TOKENS),
             reasoning_effort: self.reasoning_effort,
