@@ -1,23 +1,29 @@
-# Zotero RAG QA System
+# zqa
 
-A Rust-based system for answering questions from your Zotero library using Retrieval-Augmented Generation (RAG).
+A research agent for your Zotero library, written in Rust. Ask it a question, and it finds and reads the relevant papers, then answers with citations.
 
 ## Overview
 
-This project provides a command-line interface and a native GUI for querying your Zotero library with natural language questions. It uses RAG to search and retrieve relevant information from your academic papers, then generates answers grounded in your library content.
+You can use `zqa` from the command line or through a native GUI. It started out as a standard Retrieval-Augmented Generation (RAG) pipeline, but the model now runs the search itself. It has tools to search your library, pull the relevant passages out of the papers it picks, and search arXiv for papers you don't have. It decides which to use, and can keep searching until it has enough to answer.
+
+Your library is indexed locally with embeddings, so you can also search it by meaning without asking a question.
 
 ### Features
 
-* Extracts text from PDFs and ignores tables/figures (they're unlikely to have useful context for LLMs)
-* Support for OpenAI, Ollama, Anthropic, Gemini, and OpenRouter models for text generation, OpenAI, Ollama, Cohere, Gemini, and Voyage AI models for embedding, and Cohere and Voyage AI models for reranking.
-* Locally-stored embeddings using LanceDB.
-* Search-only mode retrieves papers
-* Searches arXiv, then downloads and reads papers from it to answer your question.
-* A native GUI that shares its config and database with the CLI. For now, you have to [build it from source](https://github.com/zotero-rag/zotero-rag/blob/master/crates/zqa-gui/README.md).
+* Answers questions from your library, with an APA reference list by default. Ask for another citation style if you prefer one.
+* Searches arXiv when your library doesn't cover a question, then downloads and reads the papers it needs.
+* Reads PDFs that aren't in your library: type `@` to pick one from your current directory.
+* Search-only mode lists the most relevant papers, without using a generation model.
+* Supports Anthropic, OpenAI, Gemini, OpenRouter, and Ollama for generation; Voyage AI, OpenAI, Gemini, Cohere, and Ollama for embedding; and Voyage AI and Cohere for reranking.
+* Stores embeddings locally using LanceDB.
+* Saves your conversations, so you can `/resume` them later, and shows what each one costs.
+* Has a native GUI that shares its config, conversations, and database with the CLI. For now, you have to [build it from source](https://github.com/zotero-rag/zotero-rag/blob/master/crates/zqa-gui/README.md).
 
 ### Limitations
 
-* The equation parsing currently leaves a lot to be desired. Specifically, the most likely cases to fail involve equations with the `bmatrix`, `cases`, and `align` environments. This part is particularly under active work, but this is the most likely place LLMs will make mistakes due to the PDF parsing not being particularly great for this yet. However, Sonnet 4+ models in particular seem to be relatively decent at this.
+* Equations don't always survive PDF parsing, especially ones that use the `bmatrix`, `cases`, or `align` environments, so this is where models are most likely to make mistakes. Newer models (Sonnet 5+, for example) are fairly good at working out what the equation was supposed to be.
+* Tables and figures are skipped, so `zqa` only knows what the paper's text says about them.
+* Only PDFs attached to journal articles, conference papers, and preprints are indexed for now ([#489](https://github.com/zotero-rag/zotero-rag/issues/489)). Linked files aren't supported yet either ([#490](https://github.com/zotero-rag/zotero-rag/issues/490)).
 * There are several other feature requests/bugs currently being tracked in [Issues](https://github.com/zotero-rag/zotero-rag/issues). Note that internally, issues are prioritized and stories are planned using [Linear](https://linear.app), so some metadata such as the priorities may not be up-to-date on GitHub Issues. This is not to discourage you from opening a GitHub issue yourself; those automatically sync to the Linear board, so I will see them.
 
 ## Usage
@@ -26,13 +32,15 @@ When you first run the CLI, you will be guided through setting up a config. This
 
 If you use a program like `stow` to manage your dotfiles, I recommend you either don't store your API keys in the config, or ensure your `~/.config/zqa/config.toml` is in `.gitignore`. If you prefer the former option, leave the API keys in the config file blank, and use environment variables or a `.env` file where you're working. For example, [my config](https://github.com/yrahul3910/dotfiles/blob/master/.config/zqa/config.toml) leaves placeholders for the API keys, and I have `.env` files in the directories where I actually use this. Now, I can safely use `stow` to keep my config synced across machines.
 
-Once you have a config set up, you should first run `/process`, which will use your embedding provider to create a vector database. This step can take a long time! On my machine, with about 1500 papers in my Zotero library, this took about 3 hours when using `ollama` locally for embeddings, and about 40 minutes when using Voyage AI (the default). A lot of the delay with the APIs is mostly to respect their rate limits; the PDF parsing itself took about 3 seconds. It's possible that some PDFs fail to process when you're back; this is fine, and you can re-run `/process` at any time to handle failed/new Zotero entries. It also embeds PDFs again if their text has changed, updates titles you edited in Zotero, and removes items you deleted.
+Once you have a config set up, you should first run `/process`, which will use your embedding provider to create a vector database. This step can take a long time! On my machine, with about 1500 papers in my Zotero library, this took about 3 hours when using `ollama` locally for embeddings, and about 40 minutes when using Voyage AI (the default). A lot of the delay with the APIs is mostly to respect their rate limits; the PDF parsing itself took about 3 seconds. It's possible that some PDFs fail to process when you're back; this is fine, and you can re-run `/process` at any time to handle failed/new Zotero entries. Each run also re-embeds PDFs whose text has changed, updates titles you edited in Zotero, and removes items you deleted.
 
 To index a large library in smaller runs, use `/process 50` to try up to 50 new items, then repeat the command to continue. Items that are already indexed don't count toward the limit. Items that fail don't hold up the rest: each run picks up after the last item tried, and the failed ones are retried once zqa has gone through the whole library.
 
+If you use Voyage AI for embeddings, you can also run `/batch create` to submit your library to its batch API, then `/batch check` to see whether the results are ready and save them.
+
 The easiest way to get started is to run `/help`. This gives you a list of things you can do. If you only need to use this to ask questions, you simply type in your question and hit Enter. It's likely you might want to do other things as well; for example, `/search <query>` gives you papers in your library that are most relevant, with no further processing. This is particularly useful if you know some relevant keywords or ideas used by that paper. This also takes about 3 seconds and is *very* cheap, so it's an appealing option. You can also run it without entering the prompt, as `zqa search <query>`, which prints one title per line so you can pipe it into other tools.
 
-When asking questions, you can also use @ to select a file in your local directory, and that file will be parsed (but not added to either Zotero or to the vector database). You can then ask questions based on that file, and the model will perform searches to ground its answer.
+When asking questions, you can also use @ to select a file in your local directory, and that file will be parsed (but not added to either Zotero or to the vector database). You can then ask questions based on that file, and the model can still search your library and arXiv to answer them.
 
 The CLI has a `readline` implementation, so it respects your `.inputrc`. You can use
 
