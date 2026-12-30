@@ -542,7 +542,7 @@ fn hash_file(path: &Path) -> Result<String, io::Error> {
 ///
 /// The hash of each file (see [`hash_file`]), in the order of `paths`, or `None` for files that can't
 /// be read.
-async fn hash_files(
+pub(crate) async fn hash_files(
     event_tx: Option<&mpsc::Sender<EngineEvent>>,
     paths: Vec<PathBuf>,
 ) -> Vec<Option<String>> {
