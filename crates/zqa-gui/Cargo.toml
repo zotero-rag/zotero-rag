@@ -11,7 +11,7 @@ name = "zqa-gui"
 path = "src/main.rs"
 
 [dependencies]
-zqa = { path = "../zqa", version = "0.1" }
+zqa = { path = "../zqa", version = "0.2" }
 zqa-rag = { workspace = true }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "macros"] }
 futures = "0.3"
