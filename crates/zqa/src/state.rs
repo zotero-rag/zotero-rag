@@ -2,6 +2,8 @@
 
 use std::cmp::Reverse;
 use std::ops::{Add, AddAssign};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::{env, fs, io};
 
@@ -16,7 +18,7 @@ use zqa_rag::pricing::{BilledUsage, ModelUsage, PricingCacheOptions, get_model_p
 use zqa_rag::providers::ProviderId;
 
 use crate::common::Context;
-use crate::config::{BaseDirError, Config, get_config_dir};
+use crate::config::{BaseDirError, Config, ConfigError, get_config_path};
 use crate::currency_tables::{currency_from_region, region_from_timezone};
 use crate::io::{EngineEvent, StyledSpan, TextStyle};
 
@@ -27,6 +29,8 @@ pub enum StateError {
     DirectoryError,
     #[error("Failed to save first run information.")]
     FileWriteError,
+    #[error("Configuration error: {0}")]
+    ConfigError(String),
     #[error("Serialization error: {0}")]
     SerializationError(String),
     #[error("Failed to emit event: {0}")]
@@ -37,9 +41,12 @@ pub enum StateError {
     Other(String),
 }
 
-impl From<toml::ser::Error> for StateError {
-    fn from(value: toml::ser::Error) -> Self {
-        Self::SerializationError(format!("Serialization error: {value}"))
+impl From<ConfigError> for StateError {
+    fn from(value: ConfigError) -> Self {
+        match value {
+            ConfigError::Serialize(err) => Self::SerializationError(err.to_string()),
+            other => Self::ConfigError(other.to_string()),
+        }
     }
 }
 
@@ -586,8 +593,8 @@ fn currency_from_locale(locale: &str) -> Option<&'static str> {
 /// is on that to provide reasonable defaults. Fortunately, I am the author of both :) (and I am reasonable, usually).
 ///
 /// The questions are sent as prompt events on `ctx`, so a consumer must be rendering events and replying while this
-/// runs. The config file is written only after every question is answered; if the user declines setup, nothing is
-/// written.
+/// runs. The config file is written atomically via [`Config::write_to_file`] only after every question is answered; if
+/// the user declines setup, nothing is written.
 ///
 /// # Arguments
 ///
@@ -597,9 +604,11 @@ fn currency_from_locale(locale: &str) -> Option<&'static str> {
 ///
 /// * `StateError::DirectoryError` if we could not get the config directory.
 /// * `StateError::SerializationError` if serialization to TOML failed.
+/// * `StateError::ConfigError` if creating the config directory, writing `config.toml`, or
+///   restricting its permissions failed.
 /// * `StateError::EventEmitError` if emitting events fails.
 /// * `StateError::ChannelRecvError` if a prompt was dropped without a reply.
-/// * `StateError::Other` if an invalid reply is received, or writing the config file fails.
+/// * `StateError::Other` if an invalid reply is received.
 #[allow(clippy::too_many_lines)]
 pub(crate) async fn oobe(ctx: &Context) -> Result<(), StateError> {
     // Here, we don't load the env because that's directory-specific.
@@ -727,10 +736,20 @@ pub(crate) async fn oobe(ctx: &Context) -> Result<(), StateError> {
 
     config.currency = get_default_currency();
 
-    let config_dir = get_config_dir()?;
-    let config_path = config_dir.join("config.toml");
-    fs::create_dir_all(&config_dir)?;
-    fs::write(config_path, toml::to_string_pretty(&config)?)?;
+    let config_path = get_config_path()?;
+
+    // Tighten an existing config file before writing so `Config::write_to_file` copies `0600`
+    // onto its temp file and new API keys are never written with wider permissions.
+    #[cfg(unix)]
+    if let Err(err) = fs::set_permissions(&config_path, fs::Permissions::from_mode(0o600))
+        && err.kind() != io::ErrorKind::NotFound
+    {
+        return Err(StateError::ConfigError(format!(
+            "Failed to set permissions on config file: {err}"
+        )));
+    }
+
+    config.write_to_file(&config_path)?;
 
     ctx.emit(EngineEvent::StyledText {
         spans: vec![
@@ -739,7 +758,7 @@ pub(crate) async fn oobe(ctx: &Context) -> Result<(), StateError> {
                 style: TextStyle::Plain,
             },
             StyledSpan {
-                text: "You can change these values any time by editing ~/.config/zqa/config.toml.\n\nNext, you will likely want to set up your embeddings by typing /process in the prompt that follows. Note that this will take a while! If you don't have time, you can quit now, reopen the CLI later, and run it then.\n\nSince your API keys are stored in plain-text, make sure to never commit ~/.config/zqa/config.toml without first deleting the keys. The recommended setup is to set the values in the TOML file blank and use .env files where you need them with the keys. As an additional security measure, consider running `chmod 600 ~/.config/zqa/config.toml`.\n\n".into(),
+                text: "You can change these values any time by editing ~/.config/zqa/config.toml.\n\nNext, you will likely want to set up your embeddings by typing /process in the prompt that follows. Note that this will take a while! If you don't have time, you can quit now, reopen the CLI later, and run it then.\n\nSince your API keys are stored in plain-text, make sure to never commit ~/.config/zqa/config.toml without first deleting the keys. The recommended setup is to set the values in the TOML file blank and use .env files where you need them with the keys.\n\n".into(),
                 style: TextStyle::Secondary,
             },
         ],
@@ -751,8 +770,10 @@ pub(crate) async fn oobe(ctx: &Context) -> Result<(), StateError> {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
     use std::path::Component;
+    use std::{fs, io};
 
     use chrono::{Duration, Local};
     use clap::builder::OsStr;
@@ -761,10 +782,11 @@ mod tests {
     use zqa_rag::llm::base::{ChatHistoryContent, ChatHistoryItem, MessageRole};
 
     use crate::common::test_support::{create_test_context, respond_to_events};
+    use crate::config::ConfigError;
     use crate::io::EngineEvent;
     use crate::state::{
-        SavedChatHistory, UsageMetadata, currency_from_locale, get_conversation_history,
-        get_state_dir, oobe, save_conversation,
+        SavedChatHistory, StateError, UsageMetadata, currency_from_locale,
+        get_conversation_history, get_state_dir, oobe, save_conversation,
     };
 
     #[test]
@@ -931,17 +953,10 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn test_oobe_interactive() {
-        // Create temp directories
-        let temp_home = std::env::temp_dir().join("zqa_test_home");
-        let temp_config = std::env::temp_dir().join("zqa_test_config");
-        fs::create_dir_all(&temp_home).unwrap();
-        fs::create_dir_all(&temp_config).unwrap();
+        let temp_home = tempfile::tempdir().unwrap();
 
         temp_env::async_with_vars(
-            [
-                ("XDG_CONFIG_HOME", Some(temp_config.to_str().unwrap())),
-                ("HOME", Some(temp_home.to_str().unwrap())),
-            ],
+            [("HOME", Some(temp_home.path().to_str().unwrap()))],
             async {
                 // Anthropic for generation, then Voyage AI for embeddings. The reranker takes its
                 // default, which follows the embedding provider, so Voyage's key is asked once.
@@ -984,26 +999,90 @@ mod tests {
                 assert_eq!(secrets.next(), None);
                 assert_eq!(lines.next(), None);
 
-                // get_config_dir depends on directories crate which depends on HOME/XDG_CONFIG_HOME
-                // We mocked them.
-                let config_dir = crate::config::get_config_dir().unwrap();
-                let config_path = config_dir.join("config.toml");
+                let config_path = crate::config::get_config_path().unwrap();
                 assert!(config_path.exists());
 
-                let content = fs::read_to_string(config_path).unwrap();
+                #[cfg(unix)]
+                {
+                    let mode = fs::metadata(&config_path).unwrap().permissions().mode() & 0o777;
+                    assert_eq!(mode, 0o600);
+                }
+
+                let content = fs::read_to_string(&config_path).unwrap();
                 assert!(content.contains("model_provider = \"anthropic\""));
                 assert!(content.contains("embedding_provider = \"voyageai\""));
                 assert!(content.contains("reranker_provider = \"voyageai\""));
                 assert!(content.contains("api_key = \"sk-test-model\"\n"));
                 assert!(content.contains("api_key = \"sk-test-embedding\"\n"));
                 assert!(content.contains("max_concurrent_requests = 10"));
+
+                #[cfg(unix)]
+                {
+                    let run_default_oobe = async || {
+                        let mut ctx = create_test_context(Vec::new());
+                        respond_to_events(
+                            &mut ctx,
+                            async |ctx| oobe(ctx).await,
+                            |event| match event {
+                                EngineEvent::Confirm { reply, .. } => reply.send(true).unwrap(),
+                                EngineEvent::Choose { default, reply, .. } => {
+                                    reply.send(default).unwrap();
+                                }
+                                EngineEvent::Secret { reply, .. }
+                                | EngineEvent::Line { reply, .. } => {
+                                    reply.send("\n".into()).unwrap();
+                                }
+                                _ => {}
+                            },
+                        )
+                        .await
+                    };
+
+                    // Widening permissions on an existing config must be tightened back to 0600 on
+                    // re-run.
+                    fs::set_permissions(&config_path, fs::Permissions::from_mode(0o644)).unwrap();
+                    assert_eq!(
+                        fs::metadata(&config_path).unwrap().permissions().mode() & 0o777,
+                        0o644
+                    );
+
+                    run_default_oobe().await.unwrap();
+
+                    let tightened_mode =
+                        fs::metadata(&config_path).unwrap().permissions().mode() & 0o777;
+                    assert_eq!(tightened_mode, 0o600);
+
+                    // Non-NotFound permission errors abort before writing `config.toml`.
+                    let config_dir = config_path.parent().unwrap();
+                    fs::remove_dir_all(config_dir).unwrap();
+                    fs::write(config_dir, "").unwrap();
+
+                    let err = run_default_oobe().await.unwrap_err();
+                    assert!(
+                        matches!(&err, StateError::ConfigError(msg) if msg.contains("permissions")),
+                        "expected permission ConfigError, got {err:?}"
+                    );
+                }
             },
         )
         .await;
+    }
 
-        // Cleanup
-        let _ = fs::remove_dir_all(temp_home);
-        let _ = fs::remove_dir_all(temp_config);
+    #[test]
+    fn test_config_error_maps_to_state_error() {
+        let io_err = StateError::from(ConfigError::Io(io::Error::from(
+            io::ErrorKind::PermissionDenied,
+        )));
+        assert!(matches!(io_err, StateError::ConfigError(_)));
+        assert!(!io_err.to_string().contains("first run"));
+
+        let ser_err = StateError::from(ConfigError::Serialize(toml::to_string(&1_u8).unwrap_err()));
+        assert!(matches!(ser_err, StateError::SerializationError(_)));
+        assert!(
+            !ser_err
+                .to_string()
+                .contains("Serialization error: Serialization error:")
+        );
     }
 
     #[test]
