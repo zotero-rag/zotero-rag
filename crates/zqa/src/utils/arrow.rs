@@ -121,9 +121,28 @@ impl From<LanceError> for ArrowError {
     }
 }
 
-/// Get the schema for our `LanceDB` table using the configured embedding dimensions.
+/// Validate that configured embedding dimensions are positive and fit within Arrow's `i32`
+/// fixed-size list width.
 ///
-/// This is required for both getting library items and checkhealth.
+/// # Errors
+///
+/// * `ArrowError::Other` if `dims` is zero or exceeds `i32::MAX`.
+fn validate_embedding_dim(dims: usize) -> Result<i32, ArrowError> {
+    if dims == 0 {
+        return Err(ArrowError::Other(
+            "Embedding dimensions must be greater than zero.".into(),
+        ));
+    }
+
+    i32::try_from(dims).map_err(|_| {
+        ArrowError::Other(format!(
+            "Embedding dimensions ({dims}) exceed Arrow's maximum ({}).",
+            i32::MAX
+        ))
+    })
+}
+
+/// Fallibly build the schema for our `LanceDB` table using the configured embedding dimensions.
 ///
 /// # Arguments
 ///
@@ -133,14 +152,15 @@ impl From<LanceError> for ArrowError {
 ///
 /// The schema in Arrow format.
 ///
-/// # Panics
+/// # Errors
 ///
-/// * If the embedding dimensions exceed Arrow's `i32` limit.
-#[must_use]
-pub fn get_schema(embedding_config: &EmbeddingProviderConfig) -> arrow_schema::Schema {
-    // Convert ZoteroItemMetadata to something that can be converted to Arrow
-    // Need to extract fields and create appropriate Arrow arrays
-    arrow_schema::Schema::new(vec![
+/// * `ArrowError::Other` if `embedding_config.dims()` is zero or exceeds Arrow's `i32` limit.
+pub fn try_get_schema(
+    embedding_config: &EmbeddingProviderConfig,
+) -> Result<arrow_schema::Schema, ArrowError> {
+    let dims = validate_embedding_dim(embedding_config.dims())?;
+
+    Ok(arrow_schema::Schema::new(vec![
         arrow_schema::Field::new(DbFields::LibraryKey, arrow_schema::DataType::Utf8, false),
         arrow_schema::Field::new(DbFields::Title, arrow_schema::DataType::Utf8, false),
         arrow_schema::Field::new(DbFields::FilePath, arrow_schema::DataType::Utf8, false),
@@ -153,8 +173,7 @@ pub fn get_schema(embedding_config: &EmbeddingProviderConfig) -> arrow_schema::S
                     arrow_schema::DataType::Float32,
                     true,
                 )),
-                i32::try_from(embedding_config.dims())
-                    .expect("Embedding dimensions exceed Arrow's i32 limit"),
+                dims,
             ),
             false,
         ),
@@ -165,7 +184,28 @@ pub fn get_schema(embedding_config: &EmbeddingProviderConfig) -> arrow_schema::S
             arrow_schema::DataType::Utf8,
             true,
         ),
-    ])
+    ]))
+}
+
+/// Get the schema for our `LanceDB` table using the configured embedding dimensions.
+///
+/// Prefer [`try_get_schema`] when embedding dimensions come from user configuration.
+///
+/// # Arguments
+///
+/// * `embedding_config` - The embedding provider and its configuration.
+///
+/// # Returns
+///
+/// The schema in Arrow format.
+///
+/// # Panics
+///
+/// * If `embedding_config.dims()` is zero or exceeds Arrow's `i32` limit.
+#[must_use]
+pub fn get_schema(embedding_config: &EmbeddingProviderConfig) -> arrow_schema::Schema {
+    try_get_schema(embedding_config)
+        .expect("Embedding dimensions must be positive and fit within Arrow's i32 limit")
 }
 
 /// A helper that converts an arbitrary `Vec<ZoteroItem>` into a `RecordBatch`, computing their
@@ -287,8 +327,11 @@ fn embedded_items_to_arrow(
             items.len()
         )));
     }
+
     let dim = embedding_config.dims();
-    if usize::try_from(embeddings.value_length()).ok() != Some(dim) {
+    let value_len = embeddings.value_length();
+
+    if usize::try_from(value_len) != Ok(dim) {
         return Err(ArrowError::Other(format!(
             "All embeddings must have dimension {dim}."
         )));
@@ -324,16 +367,16 @@ fn embedded_items_to_arrow(
         .iter()
         .map(|item| Some(item.text.as_str()))
         .collect();
-    let embeddings = FixedSizeListArray::new(
+    let embeddings = FixedSizeListArray::try_new(
         Arc::new(arrow_schema::Field::new(
             "item",
             arrow_schema::DataType::Float32,
             true,
         )),
-        embeddings.value_length(),
+        value_len,
         Arc::new(embedding_values),
         None,
-    );
+    )?;
     let metadata_columns = item_metadata_to_arrow(embedded.iter().map(|item| &item.metadata))?;
     let metadata_column = |field: DbFields| Arc::clone(&metadata_columns[field.as_ref()]);
 
@@ -341,7 +384,7 @@ fn embedded_items_to_arrow(
 
     Ok((
         RecordBatch::try_new(
-            Arc::new(get_schema(embedding_config)),
+            Arc::new(try_get_schema(embedding_config)?),
             vec![
                 metadata_column(DbFields::LibraryKey),
                 metadata_column(DbFields::Title),
@@ -423,8 +466,9 @@ pub async fn full_library_to_arrow(
 /// # Errors
 ///
 /// * `ArrowError::PathEncodingError` if a Zotero item's path is not valid Unicode.
-/// * `ArrowError::Other` if the number of embeddings does not match the items, or any embedding does
-///   not have the dimensions configured in `embedding_config`.
+/// * `ArrowError::Other` if the configured embedding dimension is zero or exceeds Arrow's `i32`
+///   limit, the number of embeddings does not match the items, or any embedding does not have the
+///   dimensions configured in `embedding_config`.
 /// * `ArrowError::ArrowSchemaError` if creating the final `RecordBatch` fails.
 pub fn library_to_arrow_with_embeddings(
     items: &[ZoteroItem],
@@ -432,6 +476,8 @@ pub fn library_to_arrow_with_embeddings(
     embedding_config: &EmbeddingProviderConfig,
 ) -> Result<RecordBatch, ArrowError> {
     let expected_dim = embedding_config.dims();
+    let dim_i32 = validate_embedding_dim(expected_dim)?;
+
     if embeddings.iter().any(|e| e.len() != expected_dim) {
         return Err(ArrowError::Other(format!(
             "All embeddings must have dimension {expected_dim}."
@@ -445,9 +491,7 @@ pub fn library_to_arrow_with_embeddings(
         true,
     ));
 
-    #[allow(clippy::cast_possible_truncation)]
-    let embeddings =
-        FixedSizeListArray::new(field, expected_dim as i32, Arc::new(embedding_values), None);
+    let embeddings = FixedSizeListArray::try_new(field, dim_i32, Arc::new(embedding_values), None)?;
 
     embedded_items_to_arrow(items, &embeddings, embedding_config).map(|(batch, _)| batch)
 }
@@ -479,7 +523,7 @@ mod tests {
             ..Default::default()
         };
 
-        config.read_env().unwrap();
+        temp_env::with_var_unset("MAX_CONCURRENT_REQUESTS", || config.read_env()).unwrap();
         config
     }
 
@@ -522,7 +566,10 @@ mod tests {
             "Expected between one and five rows in record batch"
         );
 
-        let mut item = ZoteroItemSet::from(vec![batch]).items.remove(0);
+        let mut item = ZoteroItemSet::try_from(vec![batch])
+            .unwrap()
+            .items
+            .remove(0);
         // Empty text exercises configured zero embeddings without calling the live API.
         item.text.clear();
 
@@ -724,5 +771,38 @@ mod tests {
 
         // Mismatched lengths are rejected rather than misaligning items and embeddings.
         assert!(embedded_items_to_arrow(&[item("a")], &embeddings, &embedding_config).is_err());
+    }
+
+    #[test]
+    fn test_invalid_embedding_dims_return_error() {
+        let zero_dim_config = EmbeddingProviderConfig::Gemini(zqa_rag::config::GeminiConfig {
+            embedding_dims: 0,
+            ..Default::default()
+        });
+        assert!(matches!(
+            try_get_schema(&zero_dim_config),
+            Err(ArrowError::Other(_))
+        ));
+        assert!(matches!(
+            library_to_arrow_with_embeddings(
+                &[make_zotero_item("k", "p", "text")],
+                vec![vec![]],
+                &zero_dim_config,
+            ),
+            Err(ArrowError::Other(_))
+        ));
+
+        let overflow_dim_config = EmbeddingProviderConfig::Gemini(zqa_rag::config::GeminiConfig {
+            embedding_dims: usize::MAX,
+            ..Default::default()
+        });
+        assert!(matches!(
+            try_get_schema(&overflow_dim_config),
+            Err(ArrowError::Other(_))
+        ));
+        assert!(matches!(
+            library_to_arrow_with_embeddings(&[], vec![], &overflow_dim_config),
+            Err(ArrowError::Other(_))
+        ));
     }
 }

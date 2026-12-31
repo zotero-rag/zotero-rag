@@ -253,7 +253,8 @@ async fn record_usage(ctx: &mut Context, usage: UsageMetadata) -> Result<(), CLI
 /// # Errors
 ///
 /// * Returns a [`CLIError`] if configuration is invalid, document import fails, provider calls fail
-///   before final response handling, or the event receiver is closed.
+///   before final response handling, the event receiver is closed, or conversation state mutexes
+///   are poisoned (`CLIError::LockPoisoningError`).
 #[allow(clippy::too_many_lines)]
 pub(crate) async fn handle_query_cmd(query: String, ctx: &mut Context) -> Result<(), CLIError> {
     ctx.emit(EngineEvent::Text {
@@ -347,9 +348,7 @@ pub(crate) async fn handle_query_cmd(query: String, ctx: &mut Context) -> Result
         )?;
 
         let request = {
-            let history = chat_history
-                .lock()
-                .expect("Could not obtain lock on chat history.");
+            let history = chat_history.lock()?;
             ChatRequest {
                 chat_history: history.clone(),
                 max_tokens: None,
@@ -416,9 +415,7 @@ pub(crate) async fn handle_query_cmd(query: String, ctx: &mut Context) -> Result
             record_usage(ctx, response_usage).await?;
 
             // Update state - re-acquire lock
-            let mut history = chat_history
-                .lock()
-                .expect("Could not obtain lock on chat history.");
+            let mut history = chat_history.lock()?;
             history.push(ChatHistoryItem {
                 role: MessageRole::User,
                 content: vec![ChatHistoryContent::Text(query)],
@@ -455,13 +452,14 @@ pub(crate) async fn handle_query_cmd(query: String, ctx: &mut Context) -> Result
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic;
+    use std::sync::{Arc, atomic};
 
     use zqa_macros::{test_eq, test_ok};
     use zqa_macros_proc::retry;
     use zqa_rag::events::AgentEvent;
 
     use super::{handle_query_cmd, handle_search_cmd, record_usage};
+    use crate::cli::errors::CLIError;
     use crate::common::test_support::{TestPaths, capture_events, create_test_context};
     use crate::io::EngineEvent;
     use crate::state::UsageMetadata;
@@ -608,5 +606,21 @@ mod tests {
             })
             .collect();
         test_eq!(deltas, [usage]);
+    }
+
+    #[tokio::test]
+    async fn handle_query_cmd_returns_error_on_poisoned_chat_history() {
+        let mut ctx = create_test_context(vec![]);
+        *ctx.state.title.lock().unwrap() = Some("Existing title".into());
+
+        let history = Arc::clone(&ctx.state.chat_history);
+        let _ = std::thread::spawn(move || {
+            let _guard = history.lock().unwrap();
+            panic!("poison chat history lock");
+        })
+        .join();
+
+        let result = handle_query_cmd("test query".into(), &mut ctx).await;
+        assert!(matches!(result, Err(CLIError::LockPoisoningError(_))));
     }
 }

@@ -60,29 +60,43 @@ pub(crate) async fn run_setup(ctx: &mut Context) -> Result<(), CLIError> {
     Ok(())
 }
 
+/// Load configuration from an optional TOML file path and apply environment variable overrides.
+///
+/// # Arguments
+///
+/// * `config_path` - Path to the TOML config file, if one was resolved. Missing files are ignored
+///   and default configuration is used.
+///
+/// # Errors
+///
+/// * [`CLIError::ConfigError`] if `config_path` exists but cannot be read or parsed, or if an
+///   environment variable override cannot be parsed.
+fn load_config_from_path(config_path: Option<&Path>) -> Result<Config, CLIError> {
+    // Load the configs in priority order: TOML < env < CLI args
+    let mut config = Config::default();
+
+    if let Some(path) = config_path
+        && path.exists()
+    {
+        config = Config::from_file(path)?;
+    }
+
+    // Overwrite with env
+    config.read_env()?;
+
+    Ok(config)
+}
+
 /// Load the application configuration from the TOML config file (if present) and the
 /// environment, in priority order: TOML < env.
 ///
 /// # Errors
 ///
-/// Returns a [`CLIError`] if the config file exists but cannot be parsed.
-///
-/// # Panics
-///
-/// Panics if reading configuration from the environment fails.
+/// * [`CLIError::ConfigError`] if the config file exists but cannot be read or parsed, or if an
+///   environment variable override cannot be parsed.
 pub fn load_config() -> Result<Config, CLIError> {
-    // Load the configs in priority order: TOML < env < CLI args
-    let mut config = Config::default();
-    if let Ok(config_path) = config::get_config_path()
-        && config_path.exists()
-    {
-        config = Config::from_file(config_path)?;
-    }
-
-    // Overwrite with env
-    config.read_env().unwrap();
-
-    Ok(config)
+    let config_path = config::get_config_path().ok();
+    load_config_from_path(config_path.as_deref())
 }
 
 /// List a notice for each role in `config` whose provider needs an API key and has none.
@@ -205,7 +219,7 @@ fn pending_batch_count() -> Result<usize, CLIError> {
 /// # Returns
 ///
 /// The store for `config`, or the Ollama placeholder if `config` has no section for its embedding
-/// provider.
+/// provider or configures invalid embedding dimensions (zero or exceeding Arrow's `i32` limit).
 pub(crate) fn store_or_placeholder(config: &Config) -> LanceZoteroStore {
     LanceZoteroStore::from_config(config).unwrap_or_else(|_| {
         LanceZoteroStore::from_embedding_config(EmbeddingProviderConfig::Ollama(
@@ -229,7 +243,8 @@ pub(crate) fn store_or_placeholder(config: &Config) -> LanceZoteroStore {
 ///
 /// # Errors
 ///
-/// * [`CLIError::ConfigError`] if the config has no section for its embedding provider.
+/// * [`CLIError::ConfigError`] if the config has no section for its embedding provider or its
+///   embedding dimensions are zero or exceed Arrow's `i32` limit.
 /// * [`CLIError::MigrationError`] if the store could not be migrated. Commands must not run on it.
 /// * [`CLIError::ChannelSendError`] if the event receiver is closed.
 pub(crate) async fn open_store(context: &Context) -> Result<LanceZoteroStore, CLIError> {
@@ -492,11 +507,21 @@ mod tests {
     use serial_test::serial;
     use zqa_rag::capabilities::ModelProvider;
 
-    use super::{missing_api_key_events, start};
+    use super::{load_config_from_path, missing_api_key_events, start};
+    use crate::cli::errors::CLIError;
     use crate::common::test_support::{capture_events, create_test_context};
     use crate::config::Config;
     use crate::io::EngineEvent;
     use crate::store::lance::LanceZoteroStore;
+
+    #[test]
+    #[serial]
+    fn load_config_returns_error_on_invalid_env_var() {
+        temp_env::with_var("MAX_CONCURRENT_REQUESTS", Some("not-a-number"), || {
+            let err = load_config_from_path(None).unwrap_err();
+            assert!(matches!(err, CLIError::ConfigError(_)));
+        });
+    }
 
     #[test]
     fn unset_api_keys_are_reported_without_panicking() {

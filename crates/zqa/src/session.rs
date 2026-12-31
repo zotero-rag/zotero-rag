@@ -95,7 +95,8 @@ impl Session {
     /// * Returns a [`CLIError`] if an event can't be sent, a prompt is dropped without a reply, or
     ///   the pending batches can't be counted.
     /// * Returns [`CLIError::ConfigError`] if the config still has no section for its embedding
-    ///   provider after setup. The session has no usable store then, so it should not run commands.
+    ///   provider or has invalid embedding dimensions (zero or exceeding Arrow's `i32` limit) after
+    ///   setup. The session has no usable store then, so it should not run commands.
     /// * Returns [`CLIError::MigrationError`] if a store from an earlier version could not be migrated.
     ///   The session should not run commands then either.
     pub async fn start(&mut self) -> Result<bool, CLIError> {
@@ -171,8 +172,9 @@ impl Session {
     ///
     /// # Errors
     ///
-    /// * Returns [`CLIError::ConfigError`] if environment overrides cannot be parsed, or if any
-    ///   active provider lacks a required section or API key.
+    /// * Returns [`CLIError::ConfigError`] if environment overrides cannot be parsed, any active
+    ///   provider lacks a required section or API key, or the configured embedding dimensions are
+    ///   zero or exceed Arrow's `i32` limit.
     pub fn reload_config(&mut self, mut config: Config) -> Result<(), CLIError> {
         config.read_env()?;
 
@@ -375,7 +377,8 @@ mod tests {
         };
         updated.voyageai = None;
 
-        session.reload_config(updated).unwrap();
+        temp_env::with_var_unset("MAX_CONCURRENT_REQUESTS", || session.reload_config(updated))
+            .unwrap();
 
         assert_eq!(session.ctx.config.model_provider, ModelProvider::OpenAI);
         assert_eq!(session.ctx.config.currency, "EUR");

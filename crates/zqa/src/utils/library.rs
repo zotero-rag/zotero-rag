@@ -266,22 +266,30 @@ impl ZoteroItemMetadata {
     ///
     /// # Arguments
     ///
-    /// * `batch` - A `RecordBatch` from the store with at least the metadata columns.
+    /// * `batch` - A `RecordBatch` from the store with at least the required metadata columns.
     /// * `row` - The 0-indexed row to read.
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// * If a column that can't be null is missing from `batch`.
-    pub(crate) fn from_row(batch: &RecordBatch, row: usize) -> Self {
-        Self {
-            library_key: get_string(batch, DbFields::LibraryKey, row).unwrap(),
-            title: get_string(batch, DbFields::Title, row).unwrap(),
-            file_path: get_string(batch, DbFields::FilePath, row).unwrap().into(),
+    /// * [`arrow_schema::ArrowError::SchemaError`] if a required column (`library_key`, `title`,
+    ///   `file_path`, or `parent_key`) is missing from `batch`.
+    /// * [`arrow_schema::ArrowError::InvalidArgumentError`] if `row` is out of bounds or a
+    ///   required column is null at `row`.
+    /// * [`arrow_schema::ArrowError::CastError`] if a metadata column has an unexpected Arrow
+    ///   data type.
+    pub(crate) fn try_from_row(
+        batch: &RecordBatch,
+        row: usize,
+    ) -> Result<Self, arrow_schema::ArrowError> {
+        Ok(Self {
+            library_key: get_required_string(batch, DbFields::LibraryKey, row)?,
+            title: get_required_string(batch, DbFields::Title, row)?,
+            file_path: get_required_string(batch, DbFields::FilePath, row)?.into(),
             authors: None,
-            parent_key: get_string(batch, DbFields::ParentKey, row).unwrap(),
-            file_hash: get_string(batch, DbFields::FileHash, row),
-            attachment_title: get_string(batch, DbFields::AttachmentTitle, row),
-        }
+            parent_key: get_required_string(batch, DbFields::ParentKey, row)?,
+            file_hash: get_string(batch, DbFields::FileHash, row)?,
+            attachment_title: get_string(batch, DbFields::AttachmentTitle, row)?,
+        })
     }
 
     /// Whether the `current` item has different values for the columns that can be updated without
@@ -322,7 +330,7 @@ pub struct ZoteroItem {
 }
 
 // A convenience struct that represents a set of Zotero library items; this helps get around
-// coherence rules so we can implement `From<Vec<RecordBatch>>`.
+// coherence rules so we can implement `TryFrom<Vec<RecordBatch>>`.
 #[derive(Clone)]
 pub struct ZoteroItemSet {
     pub items: Vec<ZoteroItem>,
@@ -340,65 +348,112 @@ impl From<Vec<ZoteroItem>> for ZoteroItemSet {
     }
 }
 
-/// Get a value from a [`RecordBatch`] given a `field` and a `row` index.
+/// Get an optional value from a [`RecordBatch`] given a `field` and a `row` index.
 ///
-/// For convenience, [`get_string`] function handles the Arrow type conversion.
+/// For convenience, [`get_string`] handles the Arrow string conversion.
 ///
 /// # Arguments
 ///
-/// * `batch` - A [`RecordBatch`] reference
-/// * `field` - The field to fetch. This can be nullable in the schema.
+/// * `batch` - A [`RecordBatch`] reference.
+/// * `field` - The field to fetch. This may be nullable or absent in older store schemas.
 /// * `row` - The 0-indexed row to fetch.
 ///
 /// # Returns
 ///
-/// An Arrow-native type. `None` if the field is null or a column by the field name does not exist,
-/// such as in the case when opening a prior version of the DB.
+/// `Ok(Some(value))` when the column exists and `row` is non-null, or `Ok(None)` when the field
+/// is null or a column by that name does not exist (such as when opening an older store schema).
 ///
-/// # Panics
+/// # Errors
 ///
-/// * If the value could not be cast to the specified type.
-///
-/// # Example
-///
-/// ```ignore
-/// let title = get_value::<StringArray>(&batch, DbFields::Title, row).unwrap().into();
-/// ```
+/// * [`arrow_schema::ArrowError::InvalidArgumentError`] if `row` is out of bounds for `batch`.
+/// * [`arrow_schema::ArrowError::CastError`] if the column exists but cannot be downcast to `T`.
 pub(crate) fn get_value<'a, T>(
     batch: &'a RecordBatch,
     field: DbFields,
     row: usize,
-) -> Option<<&'a T as ArrayAccessor>::Item>
+) -> Result<Option<<&'a T as ArrayAccessor>::Item>, arrow_schema::ArrowError>
 where
     T: Array + 'static,
     &'a T: ArrayAccessor,
 {
-    let column = batch
-        .column_by_name(field.as_ref())?
-        .as_any()
-        .downcast_ref::<T>()
-        .unwrap_or_else(|| panic!("field {field} does not match the expected type in schema"));
+    if row >= batch.num_rows() {
+        return Err(arrow_schema::ArrowError::InvalidArgumentError(format!(
+            "row index {row} out of bounds for batch with {} row(s)",
+            batch.num_rows()
+        )));
+    }
 
-    column.is_valid(row).then(|| column.value(row))
+    let Some(raw_column) = batch.column_by_name(field.as_ref()) else {
+        return Ok(None);
+    };
+
+    let column = raw_column.as_any().downcast_ref::<T>().ok_or_else(|| {
+        arrow_schema::ArrowError::CastError(format!(
+            "field `{field}` has type {:?}, which does not match the expected Arrow array type",
+            raw_column.data_type()
+        ))
+    })?;
+
+    Ok(column.is_valid(row).then(|| column.value(row)))
 }
 
-/// Convenience wrapper over [`get_value`] for string values.
-pub(crate) fn get_string(batch: &RecordBatch, field: DbFields, row: usize) -> Option<String> {
-    get_value::<StringArray>(batch, field, row).map(Into::into)
+/// Convenience wrapper over [`get_value`] for optional string values.
+///
+/// # Errors
+///
+/// * [`arrow_schema::ArrowError::InvalidArgumentError`] if `row` is out of bounds for `batch`.
+/// * [`arrow_schema::ArrowError::CastError`] if the column exists but is not a `StringArray`.
+pub(crate) fn get_string(
+    batch: &RecordBatch,
+    field: DbFields,
+    row: usize,
+) -> Result<Option<String>, arrow_schema::ArrowError> {
+    Ok(get_value::<StringArray>(batch, field, row)?.map(Into::into))
 }
 
-impl From<Vec<RecordBatch>> for ZoteroItemSet {
-    fn from(batches: Vec<RecordBatch>) -> Self {
-        batches
+/// Read a required non-null string column value from `batch` at `row`.
+///
+/// # Errors
+///
+/// * [`arrow_schema::ArrowError::SchemaError`] if the column is missing from `batch`.
+/// * [`arrow_schema::ArrowError::InvalidArgumentError`] if `row` is out of bounds or the value is
+///   null.
+/// * [`arrow_schema::ArrowError::CastError`] if the column is not a `StringArray`.
+fn get_required_string(
+    batch: &RecordBatch,
+    field: DbFields,
+    row: usize,
+) -> Result<String, arrow_schema::ArrowError> {
+    if batch.column_by_name(field.as_ref()).is_none() {
+        return Err(arrow_schema::ArrowError::SchemaError(format!(
+            "required column `{field}` is missing from record batch"
+        )));
+    }
+
+    get_string(batch, field, row)?.ok_or_else(|| {
+        arrow_schema::ArrowError::InvalidArgumentError(format!(
+            "required column `{field}` is null at row {row}"
+        ))
+    })
+}
+
+impl TryFrom<Vec<RecordBatch>> for ZoteroItemSet {
+    type Error = arrow_schema::ArrowError;
+
+    fn try_from(batches: Vec<RecordBatch>) -> Result<Self, Self::Error> {
+        let items = batches
             .iter()
             .flat_map(|batch| {
-                (0..batch.num_rows()).map(move |row| ZoteroItem {
-                    metadata: ZoteroItemMetadata::from_row(batch, row),
-                    text: get_string(batch, DbFields::PdfText, row).unwrap(),
+                (0..batch.num_rows()).map(move |row| {
+                    Ok(ZoteroItem {
+                        metadata: ZoteroItemMetadata::try_from_row(batch, row)?,
+                        text: get_required_string(batch, DbFields::PdfText, row)?,
+                    })
                 })
             })
-            .collect::<Vec<_>>()
-            .into()
+            .collect::<Result<Vec<_>, Self::Error>>()?;
+
+        Ok(items.into())
     }
 }
 
@@ -1328,6 +1383,8 @@ pub(crate) async fn parse_library_items(
 mod tests {
     use std::sync::Arc;
 
+    use arrow_array::Int32Array;
+    use arrow_schema::{ArrowError, DataType, Field, Schema};
     use dotenv::dotenv;
     use zqa_macros::{test_eq, test_ok};
     use zqa_rag::config::VoyageAIConfig;
@@ -1340,6 +1397,100 @@ mod tests {
     use crate::LanceZoteroStore;
     use crate::common::setup_logger;
     use crate::common::test_support::make_zotero_item;
+
+    #[test]
+    fn test_try_from_row_and_item_set_reject_invalid_batches() {
+        // Missing required `title` column returns `SchemaError`.
+        let missing_title = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("library_key", DataType::Utf8, false),
+                Field::new("file_path", DataType::Utf8, false),
+                Field::new("parent_key", DataType::Utf8, false),
+            ])),
+            vec![
+                Arc::new(StringArray::from(vec!["K1"])),
+                Arc::new(StringArray::from(vec!["/tmp/a.pdf"])),
+                Arc::new(StringArray::from(vec!["P1"])),
+            ],
+        )
+        .unwrap();
+        assert!(matches!(
+            ZoteroItemMetadata::try_from_row(&missing_title, 0),
+            Err(ArrowError::SchemaError(_))
+        ));
+
+        // Wrong Arrow type for `title` returns `CastError`.
+        let wrong_type = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("library_key", DataType::Utf8, false),
+                Field::new("title", DataType::Int32, false),
+                Field::new("file_path", DataType::Utf8, false),
+                Field::new("parent_key", DataType::Utf8, false),
+            ])),
+            vec![
+                Arc::new(StringArray::from(vec!["K1"])),
+                Arc::new(Int32Array::from(vec![42])),
+                Arc::new(StringArray::from(vec!["/tmp/a.pdf"])),
+                Arc::new(StringArray::from(vec!["P1"])),
+            ],
+        )
+        .unwrap();
+        assert!(matches!(
+            ZoteroItemMetadata::try_from_row(&wrong_type, 0),
+            Err(ArrowError::CastError(_))
+        ));
+
+        // Null in required column returns `InvalidArgumentError`.
+        let null_required = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("library_key", DataType::Utf8, true),
+                Field::new("title", DataType::Utf8, false),
+                Field::new("file_path", DataType::Utf8, false),
+                Field::new("parent_key", DataType::Utf8, false),
+            ])),
+            vec![
+                Arc::new(StringArray::from(vec![None::<&str>])),
+                Arc::new(StringArray::from(vec!["Paper"])),
+                Arc::new(StringArray::from(vec!["/tmp/a.pdf"])),
+                Arc::new(StringArray::from(vec!["P1"])),
+            ],
+        )
+        .unwrap();
+        assert!(matches!(
+            ZoteroItemMetadata::try_from_row(&null_required, 0),
+            Err(ArrowError::InvalidArgumentError(_))
+        ));
+
+        // Valid required columns with missing optional columns succeed, while out-of-bounds row
+        // and missing `pdf_text` fail cleanly.
+        let metadata_only = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("library_key", DataType::Utf8, false),
+                Field::new("title", DataType::Utf8, false),
+                Field::new("file_path", DataType::Utf8, false),
+                Field::new("parent_key", DataType::Utf8, false),
+            ])),
+            vec![
+                Arc::new(StringArray::from(vec!["K1"])),
+                Arc::new(StringArray::from(vec!["Paper"])),
+                Arc::new(StringArray::from(vec!["/tmp/a.pdf"])),
+                Arc::new(StringArray::from(vec!["P1"])),
+            ],
+        )
+        .unwrap();
+        let meta = ZoteroItemMetadata::try_from_row(&metadata_only, 0).unwrap();
+        test_eq!(meta.library_key, "K1");
+        test_eq!(meta.file_hash, None);
+        test_eq!(meta.attachment_title, None);
+        assert!(matches!(
+            ZoteroItemMetadata::try_from_row(&metadata_only, 1),
+            Err(ArrowError::InvalidArgumentError(_))
+        ));
+        assert!(matches!(
+            ZoteroItemSet::try_from(vec![metadata_only]),
+            Err(ArrowError::SchemaError(_))
+        ));
+    }
 
     #[test]
     fn test_library_fetching_works() {
