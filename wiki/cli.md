@@ -3,23 +3,19 @@ type: Crate
 title: zqa CLI
 description: The interactive application that processes Zotero libraries, manages sessions, and orchestrates search and RAG queries.
 tags: [cli, zotero, rag]
-timestamp: 2026-12-26T23:57:10-05:00
+timestamp: 2026-12-31T02:07:18-05:00
 ---
 
 # Startup and state
 
-`crates/zqa/src/main.rs` loads `.env` and starts the Tokio runtime. `zqa::run`
-then:
+`crates/zqa/src/main.rs` loads `.env` before starting the Tokio runtime. `zqa::run` then:
 
-1. Calls `set_default_lancedb_uri`, which points `LANCEDB_URI` at the state
-   directory when it is unset (see [runtime configuration](/configuration.md)).
-2. Loads the configuration with `load_config` (TOML, then environment, then
-   CLI arguments).
-3. Builds a store with `store_or_placeholder`, which falls back to a
-   placeholder store when the configuration cannot build one yet.
-4. Runs the startup checks inside `render_while`, so their prompts and
-   messages render like any other command output.
-5. Calls `open_store`, which builds the real `LanceZoteroStore` from the possibly updated configuration and [migrates it](#store-schema-and-migration), even when startup reported an error.
+1. Loads the configuration with `load_config` (TOML, then environment, then CLI arguments).
+2. Builds a store with `store_or_placeholder`, which falls back to a placeholder store when the configuration cannot build one yet.
+3. Runs the startup checks inside `render_while`, so their prompts and messages render like any other command output.
+4. Calls `open_store`, which builds the real `LanceZoteroStore` from the possibly updated configuration and [migrates it](#store-schema-and-migration), even when startup reported an error.
+
+`LanceZoteroStore::from_schema` resolves the database URI when creating a store (see [runtime configuration](/configuration.md)).
 
 The startup checks are:
 
@@ -110,9 +106,7 @@ embeds them, and asks `LanceZoteroStore` to upsert them.
 - Items whose embedding fails are left out of the store and listed in the
   summary (up to five titles), so the next `/process` picks them up again.
 
-The store is the application-specific layer over [zqa-rag](/rag.md)'s
-`LanceBackend`. Its records include Zotero library keys, titles, PDF paths, and
-PDF text. `LanceZoteroStore` reads the database location from `LANCEDB_URI`.
+The store is the application-specific layer over [zqa-rag](/rag.md)'s `LanceBackend`. Its records include Zotero library keys, titles, PDF paths, and PDF text. `LanceZoteroStore::from_schema` resolves the database location from `LANCEDB_URI`, `<state dir>/data/lancedb-table`, or the relative default `data/lancedb-table`.
 
 # Store schema and migration
 

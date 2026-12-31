@@ -1,5 +1,8 @@
 # Update Log
 
+## 2026-12-31
+* **Update**: Documented LanceDB URI resolution in `LanceZoteroStore::from_schema` on [zqa CLI](/cli.md) and [Runtime Configuration](/configuration.md)
+
 ## 2026-12-29
 * **Update**: Documented how `/process` finds and updates changed PDFs
 * **Update**: Documented when `/batch check` replaces stored rows
