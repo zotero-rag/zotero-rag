@@ -23,7 +23,7 @@ use crate::config::Config;
 use crate::state::{estimate_tokens, get_state_dir};
 use crate::store::common::{PaperMatch, VectorSearchStats, ZoteroStore};
 use crate::utils::arrow::{
-    DbFields, SCHEMA_VERSION, get_schema, item_metadata_to_arrow, library_to_arrow,
+    DbFields, SCHEMA_VERSION, get_schema, item_metadata_to_arrow, library_to_arrow, try_get_schema,
 };
 use crate::utils::library::{
     ZoteroItem, ZoteroItemMetadata, ZoteroItemSet, parse_library_metadata,
@@ -176,13 +176,17 @@ impl LanceZoteroStore {
     ///
     /// # Errors
     ///
-    /// Returns a [`CLIError`] if no embedding configuration is available.
+    /// * [`CLIError::ConfigError`] if no embedding configuration is available or its embedding
+    ///   dimensions are zero or exceed Arrow's `i32` limit.
     pub(crate) fn from_config(config: &Config) -> Result<Self, CLIError> {
         let embedding_config = config.get_embedding_config().ok_or(CLIError::ConfigError(
             "Could not get embedding config".into(),
         ))?;
+        let schema = Arc::new(
+            try_get_schema(&embedding_config).map_err(|e| CLIError::ConfigError(e.to_string()))?,
+        );
 
-        Ok(Self::from_embedding_config(embedding_config))
+        Ok(Self::from_schema(embedding_config, schema))
     }
 
     /// Upsert Arrow record batches into the LanceDB table by Zotero library key.
@@ -305,6 +309,8 @@ impl LanceZoteroStore {
     /// # Errors
     ///
     /// * [`CLIError::LanceError`] if the other PDFs cannot be fetched from LanceDB.
+    /// * [`CLIError::ArrowError`] if a stored row is missing a required metadata column or has an
+    ///   unexpected Arrow type.
     async fn group_by_paper(
         &self,
         mut items: Vec<ZoteroItem>,
@@ -341,9 +347,10 @@ impl LanceZoteroStore {
             .await?;
 
         let mut pdfs: HashMap<String, Vec<ZoteroItemMetadata>> = HashMap::new();
+
         for batch in &batches {
             for row in 0..batch.num_rows() {
-                let pdf = ZoteroItemMetadata::from_row(batch, row);
+                let pdf = ZoteroItemMetadata::try_from_row(batch, row)?;
                 pdfs.entry(pdf.parent_key.clone()).or_default().push(pdf);
             }
         }
@@ -519,7 +526,9 @@ impl ZoteroStore for LanceZoteroStore {
     ///
     /// # Errors
     ///
-    /// Returns a [`CLIError`] if the existing rows cannot be fetched.
+    /// * [`CLIError::LanceError`] if the existing rows cannot be fetched from LanceDB.
+    /// * [`CLIError::ArrowError`] if a stored row is missing a required metadata column or has an
+    ///   unexpected Arrow type.
     async fn existing_item_metadata(&self) -> Result<Vec<ZoteroItemMetadata>, CLIError> {
         let db_items = self
             .backend
@@ -575,12 +584,18 @@ impl ZoteroStore for LanceZoteroStore {
             .flat_map(|keys| keys.as_string::<i32>().iter().flatten().map(str::to_owned))
             .collect();
 
-        Ok(db_items
-            .iter()
-            .flat_map(|batch| (0..batch.num_rows()).map(move |row| (batch, row)))
-            .map(|(batch, row)| ZoteroItemMetadata::from_row(batch, row))
-            .filter(|item| !recheck_keys.contains(&item.library_key))
-            .collect())
+        let mut existing = Vec::new();
+
+        for batch in &db_items {
+            for row in 0..batch.num_rows() {
+                let item = ZoteroItemMetadata::try_from_row(batch, row)?;
+                if !recheck_keys.contains(&item.library_key) {
+                    existing.push(item);
+                }
+            }
+        }
+
+        Ok(existing)
     }
 
     /// Return metadata for the underlying LanceDB table.
@@ -623,14 +638,16 @@ impl ZoteroStore for LanceZoteroStore {
     ///
     /// # Errors
     ///
-    /// Returns a [`CLIError`] if the search fails.
+    /// * [`CLIError::LanceError`] if the search fails.
+    /// * [`CLIError::ArrowError`] if a returned batch is missing a required column or has an
+    ///   unexpected Arrow type.
     async fn vector_search_raw(
         &self,
         query: &str,
         limit: usize,
     ) -> Result<(Vec<ZoteroItem>, Option<u32>), Self::StoreError> {
         let (batches, input_tokens) = self.backend.vector_search(query.to_string(), limit).await?;
-        Ok((ZoteroItemSet::from(batches).into(), input_tokens))
+        Ok((ZoteroItemSet::try_from(batches)?.into(), input_tokens))
     }
 
     /// Returns the items with the given keys from the store.
@@ -641,7 +658,9 @@ impl ZoteroStore for LanceZoteroStore {
     ///
     /// # Errors
     ///
-    /// Returns a [`CLIError`] if the search fails.
+    /// * [`CLIError::LanceError`] if the lookup fails.
+    /// * [`CLIError::ArrowError`] if a returned batch is missing a required column or has an
+    ///   unexpected Arrow type.
     async fn get_items_by_keys(
         &self,
         keys: &[String],
@@ -650,7 +669,7 @@ impl ZoteroStore for LanceZoteroStore {
             .backend
             .search_by_column(DbFields::LibraryKey.as_ref(), keys)
             .await?;
-        Ok(ZoteroItemSet::from(batches).into())
+        Ok(ZoteroItemSet::try_from(batches)?.into())
     }
 
     /// Return the library key of every row in the data table, including rows that
@@ -757,6 +776,20 @@ mod tests {
 
         // Without an env override or state directory, fall back to the relative constant.
         test_eq!(resolve_lancedb_uri(None, None), LANCEDB_URI);
+
+        // Invalid embedding dimensions in `Config` return a `ConfigError` rather than panicking.
+        for bad_dims in [0, usize::MAX] {
+            let mut config = Config {
+                embedding_provider: zqa_rag::capabilities::EmbeddingProvider::VoyageAI,
+                ..Default::default()
+            };
+            config.voyageai.as_mut().unwrap().embedding_dims = Some(bad_dims);
+
+            assert!(matches!(
+                LanceZoteroStore::from_config(&config),
+                Err(CLIError::ConfigError(_))
+            ));
+        }
     }
 
     #[test]

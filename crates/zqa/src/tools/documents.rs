@@ -343,6 +343,91 @@ async fn call_subagent(
     Ok(response.text().trim().to_string())
 }
 
+/// Compute cosine similarity scores between each flattened chunk embedding and `query_embedding`.
+///
+/// # Arguments
+///
+/// * `chunk_embeddings` - Flattened chunk embeddings (`chunk_count * query_embedding.len()`
+///   floats).
+/// * `chunk_count` - Number of chunks represented in `chunk_embeddings`.
+/// * `query_embedding` - Embedding vector for the query.
+///
+/// # Returns
+///
+/// One cosine similarity score per chunk, in the same order as the input chunks.
+///
+/// # Errors
+///
+/// * `DocumentError::DocumentProcessingFailed` if `query_embedding` is empty or
+///   `chunk_embeddings.len()` does not equal `chunk_count * query_embedding.len()`.
+fn score_chunks(
+    chunk_embeddings: &[f32],
+    chunk_count: usize,
+    query_embedding: &[f32],
+) -> Result<Vec<f32>, DocumentError> {
+    let dim = query_embedding.len();
+    if dim == 0 {
+        return Err(DocumentError::DocumentProcessingFailed(
+            "Query embedding has zero dimensions.".into(),
+        ));
+    }
+
+    if chunk_count.checked_mul(dim) != Some(chunk_embeddings.len()) {
+        return Err(DocumentError::DocumentProcessingFailed(format!(
+            "Chunk embedding length {} does not match {chunk_count} chunk(s) of dimension {dim}.",
+            chunk_embeddings.len()
+        )));
+    }
+
+    let query_normalized = normalize(query_embedding);
+    let scores = chunk_embeddings
+        .chunks_exact(dim)
+        .map(|chunk| {
+            let normalized = normalize(chunk);
+            dot(normalized.iter(), query_normalized.iter())
+        })
+        .collect();
+
+    Ok(scores)
+}
+
+/// Order the kept chunks according to the indices returned by the reranker, skipping any
+/// out-of-bounds reranker index with a warning.
+///
+/// # Arguments
+///
+/// * `chunks` - All chunks extracted from the document.
+/// * `kept` - Valid indices into `chunks` of the candidate chunks sent to the reranker.
+/// * `rerank_indices` - Indices into `kept` returned by the reranker, most relevant first.
+///
+/// # Returns
+///
+/// The reranked chunks, omitting any reranker index that is out of range for `kept`.
+///
+/// # Panics
+///
+/// * If any selected entry in `kept` is out of bounds for `chunks`.
+fn select_reranked_chunks(
+    chunks: &[DocumentChunk],
+    kept: &[usize],
+    rerank_indices: &[usize],
+) -> Vec<DocumentChunk> {
+    rerank_indices
+        .iter()
+        .filter_map(|&rerank_idx| {
+            let Some(&chunk_idx) = kept.get(rerank_idx) else {
+                log::warn!(
+                    "Reranker returned out-of-bounds index {rerank_idx} for {} candidate chunk(s); skipping.",
+                    kept.len()
+                );
+                return None;
+            };
+
+            Some(chunks[chunk_idx].clone())
+        })
+        .collect()
+}
+
 /// Perform embedding-only retrieval from unchunked `contents`, based on `query`.
 ///
 /// # Arguments
@@ -366,6 +451,8 @@ async fn call_subagent(
 ///
 /// * `DocumentError::ApiError` if either the embedding or reranker provider could not be
 ///   obtained, or if the embeddings or reranked chunks could not be computed.
+/// * `DocumentError::DocumentProcessingFailed` if any chunk could not be embedded, the query
+///   embedding is empty, or the chunk embedding dimensions do not match the query embedding.
 #[allow(
     clippy::too_many_lines,
     reason = "one retrieval pipeline: embed, report usage, score, and rerank, which reads best in order"
@@ -418,7 +505,6 @@ async fn embedding_retrieval(
 
     let query_embedding = provider.embed_query(query).await?;
     let query_embeddings = query_embedding.embedding;
-    let dim = query_embeddings.len();
 
     let usage = get_model_usage(
         embedding_config.provider_name(),
@@ -432,16 +518,7 @@ async fn embedding_retrieval(
     .await;
     let _ = cost_tx.send(usage);
 
-    let query_normalized = normalize(&query_embeddings);
-    let chunk_embeddings_normalized: Vec<f32> = chunk_embeddings
-        .chunks_exact(dim)
-        .flat_map(normalize)
-        .collect();
-
-    let scores: Vec<f32> = chunk_embeddings_normalized
-        .chunks_exact(dim)
-        .map(|chunk| dot(chunk.iter(), query_normalized.iter()))
-        .collect();
+    let scores = score_chunks(chunk_embeddings, chunks.len(), &query_embeddings)?;
 
     let mut kept: Vec<usize> = scores
         .iter()
@@ -508,11 +585,7 @@ async fn embedding_retrieval(
     .await;
     let _ = cost_tx.send(usage);
 
-    let reranked_chunks: Vec<DocumentChunk> = rerank_result
-        .indices
-        .into_iter()
-        .map(|i| chunks[kept[i]].clone())
-        .collect();
+    let reranked_chunks = select_reranked_chunks(&chunks, &kept, &rerank_result.indices);
     log::debug!(
         "Document reranking: input_chunks={}, output_chunks={}",
         kept.len(),
@@ -1489,6 +1562,44 @@ mod tests {
         let idx = get_summary_end_index(&doc.contents, config);
 
         test_eq!(idx, 5); // len=5, min(5, 1000)=5
+    }
+
+    #[test]
+    fn test_score_chunks_guards_zero_and_mismatched_dims() {
+        // An empty query embedding must return an explicit error instead of panicking.
+        assert!(matches!(
+            score_chunks(&[1.0, 0.0], 1, &[]),
+            Err(DocumentError::DocumentProcessingFailed(_))
+        ));
+
+        // Mismatched chunk embedding buffer length returns an explicit error.
+        assert!(matches!(
+            score_chunks(&[1.0, 0.0, 0.0], 2, &[1.0, 0.0]),
+            Err(DocumentError::DocumentProcessingFailed(_))
+        ));
+
+        let scores = score_chunks(&[1.0, 0.0, 0.0, 1.0], 2, &[2.0, 0.0]).unwrap();
+        test_eq!(scores.len(), 2);
+        assert!((scores[0] - 1.0).abs() < 1e-6);
+        assert!(scores[1].abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_select_reranked_chunks_skips_out_of_bounds_indices() {
+        let make_chunk = |content: &str| DocumentChunk {
+            chunk_id: 1,
+            chunk_count: 3,
+            content: content.into(),
+            byte_range: (0, content.len()),
+            page_range: (1, 1),
+            strategy: ChunkingStrategy::SectionBased(2048),
+        };
+        let chunks = vec![make_chunk("c0"), make_chunk("c1"), make_chunk("c2")];
+        let kept = [2, 0];
+
+        let reranked = select_reranked_chunks(&chunks, &kept, &[1, 5, 0]);
+        let contents: Vec<&str> = reranked.iter().map(|c| c.content.as_str()).collect();
+        test_eq!(contents, vec!["c0", "c2"]);
     }
 
     #[test]

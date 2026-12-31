@@ -454,7 +454,7 @@ pub(crate) mod test_support {
             ..Default::default()
         };
 
-        config.read_env().unwrap();
+        temp_env::with_var_unset("MAX_CONCURRENT_REQUESTS", || config.read_env()).unwrap();
         config
     }
 
