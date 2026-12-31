@@ -3,7 +3,7 @@ type: Configuration
 title: Runtime Configuration
 description: Provider settings, API credentials, and runtime defaults loaded from user configuration and environment variables.
 tags: [configuration, providers, security]
-timestamp: 2026-12-10T17:51:50-05:00
+timestamp: 2026-12-31T02:07:18-05:00
 ---
 
 # Configuration sources
@@ -93,8 +93,7 @@ USD for currencies the ECB does not publish or when the rate cannot be fetched.
 | Vector database | `LANCEDB_URI` if set, otherwise `<state dir>/data/lancedb-table` |
 | Saved conversations | `<state dir>/conversations/` |
 
-`set_default_lancedb_uri` sets `LANCEDB_URI` before the vector store is
-initialized, so the store always reads the location from that variable.
+`LanceZoteroStore::from_schema` resolves the database URI from `LANCEDB_URI`, falling back to `<state dir>/data/lancedb-table` when a UTF-8 state directory is available, and finally to the relative `data/lancedb-table` default.
 
 # Related concepts
 

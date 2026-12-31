@@ -14,13 +14,13 @@ use zqa_rag::pricing::BilledUsage;
 use zqa_rag::reranking::common::{RerankProviderConfig, get_reranking_provider_with_config};
 use zqa_rag::vector::backends::backend::VectorBackend;
 use zqa_rag::vector::backends::lance::{
-    LANCE_DATA_TABLE_NAME, LanceBackend, LanceError, LanceMetadata,
+    LANCE_DATA_TABLE_NAME, LANCEDB_URI, LanceBackend, LanceError, LanceMetadata,
 };
 use zqa_rag::vector::checkhealth::{HealthCheckResult, HealthCheckable};
 
 use crate::cli::errors::CLIError;
 use crate::config::Config;
-use crate::state::estimate_tokens;
+use crate::state::{estimate_tokens, get_state_dir};
 use crate::store::common::{PaperMatch, VectorSearchStats, ZoteroStore};
 use crate::utils::arrow::{
     DbFields, SCHEMA_VERSION, get_schema, item_metadata_to_arrow, library_to_arrow,
@@ -69,6 +69,30 @@ fn rerank_prefixes<'a>(texts: &[&'a str], query_len: usize) -> Vec<&'a str> {
         .collect()
 }
 
+/// Resolve the LanceDB URI from an optional `LANCEDB_URI` override and an optional state directory.
+///
+/// Prefers `env_uri`, then `<state_dir>/data/lancedb-table` when `state_dir` is available and
+/// produces a valid UTF-8 path, and otherwise falls back to [`LANCEDB_URI`].
+fn resolve_lancedb_uri(env_uri: Option<String>, state_dir: Option<&Path>) -> String {
+    if let Some(uri) = env_uri {
+        return uri;
+    }
+
+    if let Some(state_dir) = state_dir
+        && let Ok(uri) = state_dir.join(LANCEDB_URI).into_os_string().into_string()
+    {
+        return uri;
+    }
+
+    LANCEDB_URI.to_string()
+}
+
+/// Resolve the default LanceDB URI from `LANCEDB_URI`, the XDG state directory, or [`LANCEDB_URI`].
+fn default_lancedb_uri() -> String {
+    let state_dir = get_state_dir().ok();
+    resolve_lancedb_uri(std::env::var("LANCEDB_URI").ok(), state_dir.as_deref())
+}
+
 /// Zotero-specific store backed by LanceDB.
 #[derive(Clone)]
 pub struct LanceZoteroStore {
@@ -88,29 +112,27 @@ impl LanceZoteroStore {
 
     /// Create a Lance-backed Zotero store from an embedding config and Arrow schema.
     ///
-    /// The store opens the database at the `LANCEDB_URI` environment variable if it is set, and
-    /// otherwise at the [`zqa_rag::vector::backends::lance::LANCEDB_URI`] default.
+    /// The store resolves its database URI from the `LANCEDB_URI` environment variable if set,
+    /// otherwise `<state_dir>/data/lancedb-table` (see [`crate::state::get_state_dir`]), and
+    /// finally falls back to the relative [`LANCEDB_URI`] default.
     #[must_use]
     pub fn from_schema(embedding_config: EmbeddingProviderConfig, schema: Arc<Schema>) -> Self {
-        let mut backend = LanceBackend::new(
+        let backend = LanceBackend::new(
             embedding_config.clone(),
             schema,
             DbFields::PdfText.as_ref().to_string(),
         )
-        .with_schema_version(SCHEMA_VERSION);
-
-        if let Ok(uri) = std::env::var("LANCEDB_URI") {
-            backend = backend.with_uri(uri);
-        }
+        .with_schema_version(SCHEMA_VERSION)
+        .with_uri(default_lancedb_uri());
 
         Self::new(backend, embedding_config)
     }
 
     /// Point this store at an explicit database URI, overriding the `LANCEDB_URI` environment
-    /// variable (and the built-in default). This mirrors [`LanceBackend::with_uri`] and is
+    /// variable and the state-directory default. This mirrors [`LanceBackend::with_uri`] and is
     /// primarily useful in tests: each store can be isolated in its own temporary directory rather
-    /// than sharing the process-global `LANCEDB_URI`, which lets those tests run in parallel without
-    /// `#[serial]`.
+    /// than sharing process-global environment or state paths, which lets those tests run in
+    /// parallel without `#[serial]`.
     #[must_use]
     pub fn with_uri(mut self, uri: impl Into<String>) -> Self {
         self.backend = self.backend.with_uri(uri);
@@ -134,8 +156,9 @@ impl LanceZoteroStore {
     }
 
     /// Returns the effective database URI this store is bound to: the explicit override from
-    /// [`LanceZoteroStore::with_uri`] if set, otherwise the `LANCEDB_URI` environment variable (or
-    /// the built-in default). Callers that reach LanceDB through a free function taking a URI (such
+    /// [`LanceZoteroStore::with_uri`] if set, otherwise the default resolved by
+    /// [`LanceZoteroStore::from_schema`] (`LANCEDB_URI`, the XDG state directory, or the built-in
+    /// relative default). Callers that reach LanceDB through a free function taking a URI (such
     /// as the health check) should pass this so they stay consistent with the store.
     #[must_use]
     pub fn db_uri(&self) -> String {
@@ -691,11 +714,50 @@ impl ZoteroStore for LanceZoteroStore {
 
 #[cfg(test)]
 mod tests {
+    use serial_test::serial;
     use zqa_macros::test_eq;
 
     use super::*;
     use crate::common::test_support::{TestPaths, make_zotero_item};
     use crate::utils::arrow::library_to_arrow_with_embeddings;
+
+    #[test]
+    #[serial]
+    fn test_default_lancedb_uri_resolution() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let state_dir = temp_dir.path().to_str().unwrap();
+
+        // Explicit `LANCEDB_URI` takes precedence over `ZQA_STATE_DIR`.
+        temp_env::with_vars(
+            [
+                ("LANCEDB_URI", Some("/custom/lancedb")),
+                ("ZQA_STATE_DIR", Some(state_dir)),
+            ],
+            || {
+                test_eq!(default_lancedb_uri(), "/custom/lancedb");
+            },
+        );
+
+        // Without `LANCEDB_URI`, `from_schema` resolves under `<state_dir>/data/lancedb-table`.
+        temp_env::with_vars(
+            [("LANCEDB_URI", None), ("ZQA_STATE_DIR", Some(state_dir))],
+            || {
+                let expected = temp_dir.path().join(LANCEDB_URI);
+                test_eq!(default_lancedb_uri(), expected.to_str().unwrap());
+
+                let embedding_config =
+                    EmbeddingProviderConfig::Gemini(zqa_rag::config::GeminiConfig {
+                        embedding_dims: 4,
+                        ..Default::default()
+                    });
+                let store = LanceZoteroStore::from_embedding_config(embedding_config);
+                test_eq!(store.db_uri(), expected.to_str().unwrap());
+            },
+        );
+
+        // Without an env override or state directory, fall back to the relative constant.
+        test_eq!(resolve_lancedb_uri(None, None), LANCEDB_URI);
+    }
 
     #[test]
     fn test_rerank_prefixes_fit_budget() {
