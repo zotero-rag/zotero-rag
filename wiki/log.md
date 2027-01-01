@@ -1,5 +1,8 @@
 # Update Log
 
+## 2027-01-01
+* **Update**: Updated [zqa-gui](/gui.md) for GPUI Kit 1.2 and the Rust 1.100 minimum
+
 ## 2026-12-31
 * **Update**: Documented LanceDB URI resolution in `LanceZoteroStore::from_schema` on [zqa CLI](/cli.md) and [Runtime Configuration](/configuration.md)
 

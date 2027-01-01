@@ -3,7 +3,7 @@ name = "zqa-gui"
 version = "0.1.0"
 publish = false
 edition = "2024"
-rust-version = "1.95"
+rust-version = "1.100"
 license = "MIT"
 description = "Native GUI front-end for the zqa Zotero RAG QA system."
 

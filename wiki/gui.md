@@ -3,13 +3,13 @@ type: Crate
 title: zqa-gui
 description: The native GPUI desktop front-end that reuses the zqa engine, configuration, and LanceDB database.
 tags: [gui, gpui, rag]
-timestamp: 2026-12-25T15:29:55-05:00
+timestamp: 2027-01-01T19:36:02Z
 ---
 
 # Purpose
 
 `zqa-gui` is a native desktop front-end for the RAG pipeline, built on
-[GPUI Kit](https://gpui-kit.com/) (`gpui-kit` 0.10). It is a separate,
+[GPUI Kit](https://gpui-kit.com/) (`gpui-kit` 1.2). It is a separate,
 MIT-licensed crate in the workspace rather than a feature of `zqa`. GPUI Kit
 provides a single crates.io dependency that pins and re-exports compatible
 GPUI, component, and asset crates.
@@ -109,8 +109,8 @@ first-run setup ends startup quietly.
 
 # Platform requirements and tests
 
-Building GPUI requires system libraries. On macOS, only the Xcode command line
-tools are needed. On Linux, font, display-backend, and related packages are
+Building `zqa-gui` requires Rust 1.100 or later. On macOS, install the Xcode
+command line tools. On Linux, font, display-backend, and related packages are
 required (`clang`, `libfontconfig-dev`, `libwayland-dev`,
 `libxkbcommon-x11-dev`, `libx11-xcb-dev`, `libzstd-dev`, `libvulkan1`); the
 crate README also lists Fedora and Arch commands, and CI installs the same set.

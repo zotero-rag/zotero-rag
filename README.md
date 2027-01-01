@@ -94,7 +94,7 @@ The project is organized into six Rust crates:
 
 ## Requirements
 
-- Rust 1.95 or higher
+- Rust 1.95 or higher for the CLI. Building `zqa-gui` or the full workspace requires Rust 1.100 or higher.
 - Zotero with a local library
 - API keys for the providers you use. With the defaults, that means Anthropic (for generation) and Voyage AI (for embeddings and reranking)
 
