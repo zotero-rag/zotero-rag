@@ -28,6 +28,7 @@ jobs:
 
     steps:
     - name: Install Rust toolchain
+      id: toolchain
       uses: dtolnay/rust-toolchain@1.100.1
 
     - name: Dependencies
@@ -52,7 +53,7 @@ jobs:
           ~/.cargo/registry/cache/
           ~/.cargo/git/db/
           target/
-        key: ${{ runner.os }}-cargo-build-${{ hashFiles('**/Cargo.lock') }}
+        key: ${{ runner.os }}-cargo-build-${{ steps.toolchain.outputs.cachekey }}-${{ hashFiles('**/Cargo.lock') }}
 
     - name: Run tests
       run: RUST_BACKTRACE=1 cargo test -p zqa -p zqa-gui --verbose -- --nocapture
