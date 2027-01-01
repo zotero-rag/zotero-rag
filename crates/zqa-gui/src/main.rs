@@ -34,11 +34,11 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, Context, Decorations, Div, Entity, Focusable as _, FontWeight, HighlightStyle,
-    IntoElement, KeyBinding, MouseButton, MouseMoveEvent, Pixels, PromptButton, PromptLevel, Rems,
-    Render, ScrollHandle, SharedString, Stateful, StyledText, Subscription, TestSupportExt as _,
-    Window, WindowBackgroundAppearance, WindowBounds, actions, div, px, rems, size,
-    transparent_black,
+    AnyElement, App, Context, Decorations, Div, Entity, Focusable as _, FollowMode, FontWeight,
+    HighlightStyle, IntoElement, KeyBinding, ListAlignment, ListState, MouseButton, MouseMoveEvent,
+    Pixels, PromptButton, PromptLevel, Rems, Render, SharedString, Stateful, StyledText,
+    Subscription, TestSupportExt as _, Window, WindowBackgroundAppearance, WindowBounds, actions,
+    div, list, px, rems, size, transparent_black,
 };
 use prompt_card::{PromptCard, PromptEvent};
 use prompts::PromptRequest;
@@ -59,6 +59,8 @@ const TRAFFIC_LIGHT_INSET: Pixels = if cfg!(target_os = "macos") {
 };
 /// Width of the centered conversation column.
 const CONTENT_WIDTH: Rems = rems(46.);
+/// Scrollbar estimate for unmeasured rows, including the gap between messages.
+const ESTIMATED_ROW_HEIGHT: Pixels = px(48.);
 /// Width of the first column when a styled row's line has a tab, wide enough for the longest
 /// command in `/help` (`/batch cancel <id>`).
 const STYLED_FIRST_COLUMN_WIDTH: Rems = rems(11.);
@@ -99,6 +101,14 @@ enum ChatRow {
     Status(String),
     /// A command that failed.
     Failed(SharedString),
+}
+
+impl ChatRow {
+    /// Skip blank reasoning so a run of invisible rows cannot defeat viewport-based layout.
+    fn reasoning(text: &str) -> Option<Self> {
+        let text = text.trim();
+        (!text.is_empty()).then(|| Self::Reasoning(text.into()))
+    }
 }
 
 /// A tool call in the transcript. The panel shows the tool's name and status, and expands to show
@@ -158,8 +168,14 @@ impl ChatRows {
                 match content {
                     zqa_rag::llm::base::ChatHistoryContent::Text(text) => {
                         rows.push(match item.role {
-                            zqa_rag::llm::base::MessageRole::User => ChatRow::User(text.into()),
+                            zqa_rag::llm::base::MessageRole::User => {
+                                ChatRow::User(text.trim_end().into())
+                            }
                             zqa_rag::llm::base::MessageRole::Assistant => {
+                                if text.trim().is_empty() {
+                                    continue;
+                                }
+
                                 ChatRow::Answer(text.to_string())
                             }
                             zqa_rag::llm::base::MessageRole::Tool => {
@@ -168,7 +184,7 @@ impl ChatRows {
                         });
                     }
                     zqa_rag::llm::base::ChatHistoryContent::Reasoning(text) => {
-                        rows.push(ChatRow::Reasoning(text.into()));
+                        rows.extend(ChatRow::reasoning(text));
                     }
                     zqa_rag::llm::base::ChatHistoryContent::ToolCallRequest(request) => {
                         tool_calls.insert(
@@ -250,6 +266,8 @@ struct ZqaApp {
     prompt_subscription: Option<Subscription>,
     /// Transcript blocks, oldest first.
     rows: Vec<ChatRow>,
+    /// Variable-height rows followed by the active progress indicators.
+    transcript: ListState,
     /// Saved conversations loaded from the zqa state directory.
     conversation_history: Result<Vec<Arc<SavedChatHistory>>, zqa::state::StateError>,
     /// What the engine thread is doing right now.
@@ -273,8 +291,6 @@ struct ZqaApp {
     dark_theme: bool,
     /// Whether a left press on a drag surface is pending; consumed by the next mouse move to start a window drag.
     drag_armed: bool,
-    /// Scrolls the transcript; pinned to the bottom while content streams in.
-    scroll_handle: ScrollHandle,
     /// Channel carrying commands to the engine thread.
     cmd_tx: UnboundedSender<EngineCommand>,
     /// Channel signalling the engine to cancel the in-flight command.
@@ -384,6 +400,7 @@ impl ZqaApp {
                             let refresh_history = app.pending_reset && result.is_ok();
                             Self::finish_command(&mut app.rows, &mut app.pending_reset, result);
                             if refresh_history {
+                                app.transcript.reset(0);
                                 app.usage = UsageMetadata::default();
                                 app.conversation_history = Self::load_conversation_history();
                             }
@@ -400,6 +417,10 @@ impl ZqaApp {
                             match result {
                                 Ok(conversation) => {
                                     app.rows = ChatRows::from(conversation.as_ref()).0;
+                                    app.transcript.reset_with_uniform_height(
+                                        app.rows.len(),
+                                        ESTIMATED_ROW_HEIGHT,
+                                    );
                                     app.usage = conversation.usage;
                                     app.pane = Pane::Chat;
                                     app.conversation_history = Self::load_conversation_history();
@@ -423,7 +444,7 @@ impl ZqaApp {
                             Self::fold_stderr(&mut app.rows, "(cancelled)");
                         }
                     }
-                    app.scroll_handle.scroll_to_bottom();
+                    app.transcript.scroll_to_end();
                     cx.notify();
                 });
                 if update.is_err() {
@@ -443,6 +464,9 @@ impl ZqaApp {
         })
         .detach();
 
+        let transcript = ListState::new(0, ListAlignment::Top, px(300.));
+        transcript.set_follow_mode(FollowMode::Tail);
+
         Self {
             input_state,
             suggestions: None,
@@ -451,6 +475,7 @@ impl ZqaApp {
             active_prompt: None,
             prompt_subscription: None,
             rows: Vec::new(),
+            transcript,
             conversation_history,
             phase: Phase::Starting,
             exit_confirmation_open: false,
@@ -461,7 +486,6 @@ impl ZqaApp {
             settings,
             dark_theme,
             drag_armed: false,
-            scroll_handle: ScrollHandle::new(),
             cmd_tx,
             cancel_tx,
             _subscriptions: vec![subscription, selection_observer, settings_observer],
@@ -606,7 +630,7 @@ impl ZqaApp {
                 Self::fold_stdout(&mut self.rows, &message);
             }
             EngineEvent::Reasoning { message } => {
-                self.rows.push(ChatRow::Reasoning(message.into()));
+                self.rows.extend(ChatRow::reasoning(&message));
             }
             EngineEvent::StyledText { spans } => {
                 Self::fold_styled(&mut self.rows, &spans);
@@ -826,7 +850,7 @@ impl ZqaApp {
         self.suggestions = None;
         self.phase = Phase::Running;
         let _ = self.cmd_tx.send(EngineCommand::Dispatch(command));
-        self.scroll_handle.scroll_to_bottom();
+        self.transcript.scroll_to_end();
         cx.notify();
         true
     }
@@ -1407,88 +1431,101 @@ impl ZqaApp {
                 | Phase::ShuttingDown
         );
 
-        let scroll = || {
-            div()
-                .id("transcript")
-                .size_full()
-                .overflow_y_scroll()
-                .track_scroll(&self.scroll_handle)
-                .lock_scroll_axis()
-        };
-        // Kit's `Scrollable` would own its scroll handle, but the transcript keeps
-        // `scroll_handle` to follow new output, so bounce and scrollbar are composed here.
-        // The scrollbar stays outside `ScrollBounce` so it does not stretch with the content.
-        let frame = |scroll: Stateful<Div>| {
-            div()
-                .id("transcript-frame")
-                .flex_1()
-                .min_h_0()
-                .relative()
-                .flex()
-                .flex_col()
-                .child(ScrollBounce::new(
-                    "transcript-bounce",
-                    &self.scroll_handle,
-                    scroll,
-                ))
-                .vertical_scrollbar(&self.scroll_handle)
-                .into_any_element()
-        };
+        let count = self.rows.len() + if busy { self.progress.len() + 1 } else { 0 };
+        let previous = self.transcript.item_count();
 
-        if self.rows.is_empty() && !busy {
-            return frame(
-                scroll()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(self.render_welcome(cx)),
-            );
+        // GPUI remeasures visible rows, including a growing answer, during layout. Only
+        // splice the tail when the count changes so earlier rows keep their measurements.
+        if previous != count {
+            let shared = previous.min(count);
+            self.transcript.splice(shared..previous, count - shared);
         }
 
-        // TODO(ZOT-220): the full row list is re-cloned and re-laid-out on every repaint,
-        // which is O(n) per frame and quadratic over a session. Virtualize the transcript
-        // so per-frame cost is O(visible) and scrollback stays unbounded without a cap.
-        let column = v_flex()
-            .w_full()
-            .max_w(CONTENT_WIDTH)
-            .px_2()
-            .py_4()
-            .gap_3()
-            .children(
-                self.rows
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(ix, row)| self.render_row(ix, row, cx)),
-            )
-            .when(busy, |this| {
-                this.children(
-                    self.progress
-                        .iter()
-                        .enumerate()
-                        .map(|(ix, task)| Self::render_progress(ix, task, cx)),
-                )
-                .child(
-                    h_flex()
-                        .w_full()
-                        .items_center()
-                        .gap_2()
-                        .child(Spinner::new().xsmall())
-                        .child(
-                            div()
-                                .text_size(px(13.))
-                                .text_color(cx.theme().muted_foreground)
-                                .child(match self.phase {
-                                    Phase::Starting => "Starting...",
-                                    Phase::Resuming => "Resuming...",
-                                    Phase::Stopping => "Stopping...",
-                                    Phase::ShuttingDown => "Saving before exit...",
-                                    _ => "Working...",
-                                }),
-                        ),
-                )
-            });
+        let frame = div().flex_1().min_h_0().relative();
+        if count == 0 {
+            return frame
+                .id("transcript")
+                .flex()
+                .items_center()
+                .justify_center()
+                .overflow_y_scrollbar()
+                .child(self.render_welcome(cx))
+                .into_any_element();
+        }
 
-        frame(scroll().child(div().w_full().flex().justify_center().child(column)))
+        let items = list(
+            self.transcript.clone(),
+            cx.processor(move |app, ix, _, cx| {
+                let content = if let Some(row) = app.rows.get(ix) {
+                    Self::render_row(ix, row, cx)
+                } else if ix + 1 < count {
+                    let task_ix = ix - app.rows.len();
+                    Self::render_progress(task_ix, &app.progress[task_ix], cx)
+                } else {
+                    app.render_busy(cx)
+                };
+
+                div()
+                    .w_full()
+                    .flex()
+                    .justify_center()
+                    .child(
+                        div()
+                            .w_full()
+                            .max_w(CONTENT_WIDTH)
+                            .px_2()
+                            .pt_3()
+                            .when(ix == 0, |row| row.pt_4())
+                            .when(ix + 1 == count, |row| row.pb_4())
+                            .child(content),
+                    )
+                    .into_any_element()
+            }),
+        )
+        .size_full();
+
+        // A width change (including the first layout) clears GPUI's height hints. Without
+        // them, the scrollbar can only reach rows that have already been measured.
+        let state = self.transcript.clone();
+        let width = state.viewport_bounds().size.width;
+
+        frame
+            .child(ScrollBounce::new(
+                "transcript-bounce",
+                &self.transcript,
+                items,
+            ))
+            .on_children_prepainted(move |_, _, _| {
+                if state.viewport_bounds().size.width != width {
+                    state.clone().with_uniform_item_height(ESTIMATED_ROW_HEIGHT);
+                }
+            })
+            .id("transcript")
+            .vertical_scrollbar(&self.transcript)
+            .test_support()
+            .into_any_element()
+    }
+
+    /// Render the last row after any active progress tasks.
+    fn render_busy(&self, cx: &Context<Self>) -> AnyElement {
+        h_flex()
+            .w_full()
+            .items_center()
+            .gap_2()
+            .child(Spinner::new().xsmall())
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .text_color(cx.theme().muted_foreground)
+                    .child(match self.phase {
+                        Phase::Starting => "Starting...",
+                        Phase::Resuming => "Resuming...",
+                        Phase::Stopping => "Stopping...",
+                        Phase::ShuttingDown => "Saving before exit...",
+                        _ => "Working...",
+                    }),
+            )
+            .into_any_element()
     }
 
     /// Render a running task: a spinner and its label when the amount of work is unknown, or its
@@ -1538,8 +1575,8 @@ impl ZqaApp {
 
     /// Render one transcript block. `ix` is the row's index in `self.rows`, which interactive rows
     /// use for their element IDs and to find themselves again when clicked.
-    fn render_row(&self, ix: usize, row: &ChatRow, cx: &Context<Self>) -> Option<AnyElement> {
-        let element = match row {
+    fn render_row(ix: usize, row: &ChatRow, cx: &Context<Self>) -> AnyElement {
+        match row {
             ChatRow::User(text) => h_flex()
                 .w_full()
                 .justify_end()
@@ -1553,22 +1590,16 @@ impl ZqaApp {
                         .py_2()
                         .text_size(px(13.))
                         .whitespace_normal()
-                        .child(text.trim_end().to_string()),
+                        .child(text.clone()),
                 )
                 .into_any_element(),
-            ChatRow::Answer(text) => {
-                let body = text.trim_end();
-                if body.is_empty() {
-                    return None;
-                }
-                div()
-                    .w_full()
-                    .text_size(px(14.))
-                    .line_height(rems(1.45))
-                    .whitespace_normal()
-                    .child(body.to_string())
-                    .into_any_element()
-            }
+            ChatRow::Answer(text) => div()
+                .w_full()
+                .text_size(px(14.))
+                .line_height(rems(1.45))
+                .whitespace_normal()
+                .child(text.trim_end().to_string())
+                .into_any_element(),
             ChatRow::Styled(text, styles) => {
                 let lines = Self::styled_lines(text).into_iter().map(|line| match line {
                     StyledLine::Text(segment) if segment.is_empty() => {
@@ -1602,23 +1633,17 @@ impl ZqaApp {
                     .children(lines)
                     .into_any_element()
             }
-            ChatRow::Reasoning(text) => {
-                let body = text.trim();
-                if body.is_empty() {
-                    return None;
-                }
-                div()
-                    .w_full()
-                    .border_l_2()
-                    .border_color(cx.theme().border)
-                    .pl_3()
-                    .text_size(px(12.))
-                    .line_height(rems(1.35))
-                    .text_color(cx.theme().muted_foreground)
-                    .whitespace_normal()
-                    .child(body.to_string())
-                    .into_any_element()
-            }
+            ChatRow::Reasoning(text) => div()
+                .w_full()
+                .border_l_2()
+                .border_color(cx.theme().border)
+                .pl_3()
+                .text_size(px(12.))
+                .line_height(rems(1.35))
+                .text_color(cx.theme().muted_foreground)
+                .whitespace_normal()
+                .child(text.clone())
+                .into_any_element(),
             ChatRow::ToolCall(call) => Self::render_tool_call(ix, call, cx),
             // Left-aligned with answers: status lines include long tool arguments, which read
             // badly centered.
@@ -1645,11 +1670,10 @@ impl ZqaApp {
                         .py_2()
                         .text_size(px(13.))
                         .whitespace_normal()
-                        .child(message.to_string()),
+                        .child(message.clone()),
                 )
                 .into_any_element(),
-        };
-        Some(element)
+        }
     }
 
     /// Split a styled row's text into lines, and lines that contain a tab into two columns.
@@ -1747,6 +1771,7 @@ impl ZqaApp {
 
         let header = h_flex()
             .id(("tool-call", ix))
+            .test_support()
             .w_full()
             .items_center()
             .gap_2()
@@ -1773,6 +1798,8 @@ impl ZqaApp {
             .on_click(cx.listener(move |this, _, _, cx| {
                 if let Some(ChatRow::ToolCall(call)) = this.rows.get_mut(ix) {
                     call.expanded = !call.expanded;
+                    this.transcript.pause_following_tail();
+                    this.transcript.remeasure_items(ix..ix + 1);
                     cx.notify();
                 }
             }));
@@ -2101,7 +2128,9 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use gpui_kit::test::TestWindowExt;
-    use gpui_kit::{AppContext as _, Entity, TestAppContext, VisualTestContext, px, size};
+    use gpui_kit::{
+        AppContext as _, Entity, ScrollDelta, TestAppContext, VisualTestContext, point, px, size,
+    };
     use tokio::sync::{mpsc, oneshot};
     use zqa::io::{EngineEvent, StyledSpan, TextStyle};
     use zqa_macros::test_eq;
@@ -2450,6 +2479,92 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn gui_transcript_virtualizes_scrollback_and_follows_streamed_text(cx: &mut TestAppContext) {
+        const ROWS: usize = 1_000;
+        let (harness, cx) = GuiHarness::new(cx);
+        cx.simulate_resize(size(px(1080.), px(760.)));
+        let list = harness.app.update(cx, |app, cx| {
+            app.rows = (0..ROWS)
+                .map(|ix| ChatRow::Answer(format!("Answer {ix}")))
+                .collect();
+            app.phase = Phase::Running;
+            cx.notify();
+            app.transcript.clone()
+        });
+
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            test_eq!(list.item_count(), ROWS + 1);
+            let tail = list.logical_scroll_top().item_ix;
+            assert!(tail > ROWS / 2);
+            window.scroll("transcript", ScrollDelta::Lines(point(0., 6.)), cx);
+            assert!(list.logical_scroll_top().item_ix < tail);
+
+            list.set_offset_from_scrollbar(point(px(0.), px(0.)));
+            window.render_frame(cx);
+            assert!(list.bounds_for_item(0).is_some());
+            assert!(
+                list.bounds_for_item(ROWS / 2).is_none(),
+                "the middle should still be unmeasured"
+            );
+        });
+
+        harness
+            .events
+            .unbounded_send(UiEvent::Engine(EngineEvent::Text {
+                message: " more text".repeat(100),
+            }))
+            .unwrap();
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        let answer = list.bounds_for_item(ROWS - 1).unwrap();
+        let busy = list.bounds_for_item(ROWS).unwrap();
+        test_eq!(answer.bottom(), busy.top());
+        test_eq!(busy.bottom(), list.viewport_bounds().bottom());
+
+        cx.simulate_resize(size(px(760.), px(760.)));
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        assert!(list.bounds_for_item(ROWS - 1).unwrap().size.height > answer.size.height);
+        test_eq!(
+            list.bounds_for_item(ROWS).unwrap().bottom(),
+            list.viewport_bounds().bottom()
+        );
+    }
+
+    #[gpui_kit::test]
+    fn gui_transcript_reflows_when_a_tool_panel_expands(cx: &mut TestAppContext) {
+        let (harness, cx) = GuiHarness::new(cx);
+        let list = harness.app.read_with(cx, |app, _| app.transcript.clone());
+        for event in [
+            EngineEvent::ToolCall {
+                id: "search-1".into(),
+                name: "search".into(),
+                args: serde_json::json!({"query": "attention"}),
+            },
+            EngineEvent::Text {
+                message: "Following answer".into(),
+            },
+        ] {
+            harness
+                .events
+                .unbounded_send(UiEvent::Engine(event))
+                .unwrap();
+        }
+
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            let collapsed = list.bounds_for_item(1).unwrap().top();
+            window.click(("tool-call", 0_usize), cx);
+            assert!(list.bounds_for_item(1).unwrap().top() > collapsed);
+            window.click(("tool-call", 0_usize), cx);
+            test_eq!(list.bounds_for_item(1).unwrap().top(), collapsed);
+        });
+    }
+
+    #[gpui_kit::test]
     fn gui_composer_dispatches_and_consumes_engine_output(cx: &mut TestAppContext) {
         let (mut harness, cx) = GuiHarness::new(cx);
         cx.update(|window, cx| {
@@ -2504,6 +2619,8 @@ mod tests {
         }
         cx.run_until_parked();
         harness.app.read_with(cx, |app, _| {
+            // Command, answer, one active task and the busy indicator.
+            test_eq!(app.transcript.item_count(), 4);
             test_eq!(
                 app.progress,
                 [ProgressTask {
@@ -2523,6 +2640,7 @@ mod tests {
         harness.app.read_with(cx, |app, _| {
             test_eq!(app.phase, Phase::Ready);
             test_eq!(trailing_answer(&app.rows), "Synthetic help output");
+            test_eq!(app.transcript.item_count(), 2);
             assert!(
                 app.progress.is_empty(),
                 "progress should clear when the command ends"
@@ -3243,12 +3361,17 @@ mod tests {
     fn assistant_history_text_becomes_an_answer_row() {
         let item = ChatHistoryItem {
             role: MessageRole::Assistant,
-            content: vec![ChatHistoryContent::Text("Assistant response".into())],
+            content: vec![
+                ChatHistoryContent::Reasoning(" \n".into()),
+                ChatHistoryContent::Text("".into()),
+                ChatHistoryContent::Text("Assistant response".into()),
+            ],
             native: None,
         };
 
         let rows = ChatRows::from_history(std::slice::from_ref(&item)).0;
 
+        test_eq!(rows.len(), 1);
         assert_eq!(trailing_answer(&rows), "Assistant response");
     }
 
