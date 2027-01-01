@@ -2067,7 +2067,8 @@ fn main() {
         // we render the drag surfaces ourselves instead of a `TitleBar` widget. The window
         // background is blurred on macOS so the translucent sidebar picks up vibrancy.
         let mut window_options = TitleBar::window_options();
-        window_options.window_bounds = Some(WindowBounds::centered(size(px(1080.), px(760.)), cx));
+        window_options.window_bounds =
+            Some(WindowBounds::centered(None, size(px(1080.), px(760.)), cx));
         window_options.window_min_size = Some(size(px(760.), px(520.)));
         window_options.window_background = if cfg!(target_os = "macos") {
             WindowBackgroundAppearance::Blurred
@@ -2076,7 +2077,7 @@ fn main() {
         };
 
         cx.spawn(async move |cx| {
-            cx.open_window(window_options, |window, cx| {
+            cx.open_window(window_options, move |window, cx| {
                 let history = ZqaApp::load_conversation_history();
                 let config_path = zqa::config::get_config_path().ok();
                 let channels = EngineChannels {
@@ -2090,6 +2091,7 @@ fn main() {
                 // The root stays transparent so the sidebar can show the blur.
                 cx.new(|cx| Root::new(view, window, cx).bg(transparent_black()))
             })
+            .await
             .expect("failed to open window");
         })
         .detach();

@@ -1749,14 +1749,6 @@ impl RemScope {
     }
 }
 
-impl IntoElement for RemScope {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 impl Element for RemScope {
     type RequestLayoutState = ();
     type PrepaintState = ();
