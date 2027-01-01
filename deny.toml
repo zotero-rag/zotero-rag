@@ -42,13 +42,13 @@ ignore = [
 
     # chrono / chrono-tz / humantime: marked unmaintained (informational, no
     # vulnerability). Used directly in zqa, and pulled in transitively across
-    # the arrow/datafusion/lancedb/object_store stack, gpui-kit/gpui-pre, and
+    # the arrow/datafusion/lancedb/object_store stack and
     # lopdf; cannot be removed until upstream ecosystems migrate (e.g. to jiff).
     # https://rustsec.org/advisories/RUSTSEC-2026-0542
     # https://rustsec.org/advisories/RUSTSEC-2026-0543
     # https://rustsec.org/advisories/RUSTSEC-2026-0555
     { id = "RUSTSEC-2026-0542", reason = "humantime unmaintained (info only); pulled in transitively by lance and object_store via lancedb (as well as zqa)" },
-    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained (info only); pulled in transitively by arrow/datafusion/lancedb, gpui-kit, and lopdf (as well as zqa)" },
+    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained (info only); pulled in transitively by arrow/datafusion/lancedb and lopdf (as well as zqa)" },
 ]
 
 [licenses]
@@ -108,17 +108,17 @@ allow-wildcard-paths = true
 deny = [
     { crate = "anyhow", wrappers = [
         "prost-derive",
+        "gpui",
         "gpui-base",
         "gpui-component",
-        "gpui-pre",
-        "gpui-pre-apple",
-        "gpui-pre-http-client",
-        "gpui-pre-linux",
-        "gpui-pre-macos",
-        "gpui-pre-platform",
-        "gpui-pre-util",
-        "gpui-pre-wgpu",
         "gpui-kit-assets",
+        "gpui_http_client",
+        "gpui_platform",
+        "gpui_platform_apple",
+        "gpui_platform_linux",
+        "gpui_platform_macos",
+        "gpui_renderer_wgpu",
+        "gpui_util",
         "lindera",
         "lindera-dictionary"
     ], reason = "prefer thiserror for typed errors; anyhow only tolerated transitively via third-party deps we don't control" },

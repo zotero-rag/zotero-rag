@@ -16,13 +16,13 @@ zqa = { path = "../zqa", version = "0.2" }
 zqa-rag = { workspace = true }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "macros"] }
 futures = "0.3"
-gpui-kit = "0.10"
+gpui-kit = "1.2"
 nucleo-matcher = "0.3.1"
 serde_json = "1.0.151"
 thiserror = "2.0"
 
 [dev-dependencies]
-gpui-kit = { version = "0.10", features = ["test-support"] }
+gpui-kit = { version = "1.2", features = ["test-support"] }
 tempfile = "3.24.0"
 zqa-macros = { workspace = true }
 zqa-rag = { workspace = true, features = ["mock"] }
