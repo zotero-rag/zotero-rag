@@ -28,7 +28,7 @@ jobs:
 
     steps:
     - name: Install Rust toolchain
-      uses: dtolnay/rust-toolchain@1.98.1
+      uses: dtolnay/rust-toolchain@1.100.1
 
     - name: Dependencies
       # protobuf-compiler is for the zqa-rag build; the rest are GPUI's Linux system
