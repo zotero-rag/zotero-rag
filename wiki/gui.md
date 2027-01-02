@@ -101,11 +101,14 @@ provider (Anthropic, OpenAI, Gemini, Ollama, OpenRouter, Voyage AI, Cohere).
 
 # Closing
 
-`cmd-w`, `cmd-q`, and the window close button all call `request_exit`. If work
-is running, the GUI asks whether to keep working or quit. Shutdown dispatches
-`/quit` to save the conversation; the app exits only after `ShutdownComplete`
-succeeds, and a failed save leaves the GUI usable. Closing the window during
-first-run setup ends startup quietly.
+`cmd-w` and `cmd-q` on macOS (`ctrl-w` and `ctrl-q` elsewhere), along with the
+window close button, all call `request_exit`. If work is running, the GUI asks
+whether to keep working or quit. Shutdown dispatches `/quit` to save the
+conversation; the app closes the window and exits only after `ShutdownComplete`
+succeeds, and a failed save leaves the GUI usable. Typing `/quit` or `/exit`
+runs the same save path through `Dispatch` and closes the app when
+`Done(Ok(false))` arrives. Closing the window during first-run setup ends
+startup quietly.
 
 # Platform requirements and tests
 
