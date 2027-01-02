@@ -65,21 +65,30 @@ pub(crate) fn apply_edits(edits: &[Edit], input: &mut String, update_idx: &mut [
         match &edit.r#type {
             EditType::Insert(ins) => {
                 input.insert_str(edit.start, ins);
+                let change_start_idx = update_idx.partition_point(|f| f.byte_index < edit.start);
+                let delta = ins.len() as i64;
+                for val in &mut updates[change_start_idx..] {
+                    *val += delta;
+                }
             }
             EditType::Replace(new) => {
                 input.replace_range(edit.start..edit.end, new);
-            }
-        }
-
-        let change_start_idx = update_idx.partition_point(|f| f.byte_index < edit.start);
-
-        for val in &mut updates[change_start_idx..] {
-            match &edit.r#type {
-                EditType::Insert(ins) => {
-                    *val += ins.len() as i64;
+                // Markers at `edit.start` stay at the start of the replacement, markers strictly
+                // inside `edit.start..edit.end` clamp to `edit.start`, and markers at or after
+                // `edit.end` shift by the length delta.
+                let after_start_idx = update_idx.partition_point(|f| f.byte_index < edit.end);
+                let inside_start_idx = update_idx
+                    .partition_point(|f| f.byte_index <= edit.start)
+                    .min(after_start_idx);
+                for (orig, val) in update_idx[inside_start_idx..after_start_idx]
+                    .iter()
+                    .zip(&mut updates[inside_start_idx..after_start_idx])
+                {
+                    *val += edit.start as i64 - orig.byte_index as i64;
                 }
-                EditType::Replace(new) => {
-                    *val += new.len() as i64 - (edit.end as i64 - edit.start as i64);
+                let delta = new.len() as i64 - (edit.end as i64 - edit.start as i64);
+                for val in &mut updates[after_start_idx..] {
+                    *val += delta;
                 }
             }
         }
@@ -120,5 +129,22 @@ mod tests {
         assert_eq!(text, "ab^{cdef");
         let indices: Vec<usize> = markers.iter().map(|m| m.byte_index).collect();
         assert_eq!(indices, vec![0, 4, 4, 4, 6]);
+
+        // Shorter replacements must leave markers at `edit.start` untouched (not underflow),
+        // clamp markers strictly inside the replaced span to `edit.start`, and shift all markers
+        // at or after `edit.end`.
+        let mut text = r"\000cd".to_string();
+        let mut markers = vec![marker(0), marker(0), marker(2), marker(4), marker(4)];
+        let edits = vec![Edit {
+            start: 0,
+            end: 4,
+            r#type: EditType::Replace("-".to_string()),
+        }];
+
+        apply_edits(&edits, &mut text, &mut markers);
+
+        assert_eq!(text, "-cd");
+        let indices: Vec<usize> = markers.iter().map(|m| m.byte_index).collect();
+        assert_eq!(indices, vec![0, 0, 0, 1, 1]);
     }
 }
