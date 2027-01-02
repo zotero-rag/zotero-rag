@@ -39,7 +39,7 @@ cargo install zqa@0.2.0
 You can install the "nightly" version (the `HEAD` of the GitHub repo, which will likely be newer than the latest release) using
 
 ```bash
-cargo install --git https://github.com/zotero-rag/zotero-rag
+cargo install --git https://github.com/zotero-rag/zotero-rag zqa
 ```
 
 In general, this "nightly" release should be stable enough to use, but YMMV (if it means anything, though, I use the nightly version since it's convenient; I am therefore incentivized to fix bugs I encounter). This version will report its version `--version` as the latest stable release, so if you wish to switch to a new "stable" version when a release is made, it should, in theory, work seamlessly.
