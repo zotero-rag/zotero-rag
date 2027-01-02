@@ -131,7 +131,16 @@ struct ToolCallRow {
 }
 
 impl ToolCallRow {
-    /// The response replaces the running placeholder even if the panel has scrolled out of view.
+    /// Record the tool's response and mark the row for remeasurement if the panel is expanded.
+    ///
+    /// Replacing the running placeholder can change the row's height even while it is offscreen.
+    ///
+    /// # Arguments
+    ///
+    /// * `response` - The tool's result or error message.
+    /// * `ix` - This call's index in `ZqaApp::rows`.
+    /// * `transcript` - The list state for those rows. If the list does not yet include `ix`,
+    ///   there is no cached height to invalidate.
     fn finish(&mut self, response: Result<Value, String>, ix: usize, transcript: &ListState) {
         self.response = Some(response);
 
