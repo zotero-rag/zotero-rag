@@ -132,7 +132,7 @@ test-pdftools-and-rag:
     COHERE_API_KEY: $COHERE_KEY
     OPENROUTER_MODEL: google/gemini-2.5-flash
     ANTHROPIC_MODEL: claude-haiku-4-5-20251001
-    OPENAI_EMBEDDING_MODEL: text-embedding-3-small
+    OPENAI_EMBEDDING_MODEL: text-embedding-3-large
     MAX_CONCURRENT_REQUESTS: "5"
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
@@ -164,7 +164,7 @@ test-zqa:
     COHERE_API_KEY: $COHERE_KEY
     OPENROUTER_MODEL: google/gemini-2.5-flash
     ANTHROPIC_MODEL: claude-haiku-4-5-20251001
-    OPENAI_EMBEDDING_MODEL: text-embedding-3-small
+    OPENAI_EMBEDDING_MODEL: text-embedding-3-large
     MAX_CONCURRENT_REQUESTS: "5"
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
@@ -209,7 +209,7 @@ coverage:
     COHERE_API_KEY: $COHERE_KEY
     OPENROUTER_MODEL: google/gemini-2.5-flash
     ANTHROPIC_MODEL: claude-haiku-4-5-20251001
-    OPENAI_EMBEDDING_MODEL: text-embedding-3-small
+    OPENAI_EMBEDDING_MODEL: text-embedding-3-large
     MAX_CONCURRENT_REQUESTS: "5"
   # Parse coverage percentage from tarpaulin output (format: "XX.XX% coverage")
   coverage: '/\d+\.\d+% coverage/'
@@ -305,7 +305,7 @@ coverage:
     COHERE_API_KEY: $COHERE_KEY
     OPENROUTER_MODEL: google/gemini-2.5-flash
     ANTHROPIC_MODEL: claude-haiku-4-5-20251001
-    OPENAI_EMBEDDING_MODEL: text-embedding-3-small
+    OPENAI_EMBEDDING_MODEL: text-embedding-3-large
     MAX_CONCURRENT_REQUESTS: "5"
   artifacts:
     paths:
