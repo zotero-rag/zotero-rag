@@ -1870,33 +1870,26 @@ mod tests {
             );
             // `get_model_usage` records only `estimated_cost` (not `input_tokens`), and Ollama is
             // priced at zero, so verify the single usage event was sent before returning Err and
-            // check the exact token counts directly via `embed_documents` and `billed_chunk_tokens`.
+            // cover both branches of `billed_chunk_tokens` directly on a mixed valid/null array.
             assert!(
                 cost_rx.try_recv().is_ok(),
                 "billed embedding usage should be sent before returning null-row error"
             );
             assert!(cost_rx.try_recv().is_err());
 
-            let chunks = Chunker::new(
-                partial_doc.contents.clone(),
-                ChunkingStrategy::SectionBased(2048),
-            )
-            .chunk();
-            let chunk_texts: Vec<&str> = chunks.iter().map(|c| c.content.as_str()).collect();
-            let provider = get_embedding_provider_with_config(&embedding_config).unwrap();
-            let embedded = provider
-                .embed_documents(Arc::new(StringArray::from_iter_values(&chunk_texts)))
-                .await
-                .unwrap();
-            let chunk_embeddings = embedded.embeddings.as_fixed_size_list();
-            test_eq!(embedded.input_tokens, Some(120));
+            let chunk_embeddings = arrow_array::FixedSizeListArray::from_iter_primitive::<
+                Float32Type,
+                _,
+                _,
+            >([Some([Some(1.0), Some(0.0)]), None], 2);
+            let chunk_texts = ["12-byte text", "failed chunk"];
             test_eq!(
-                billed_chunk_tokens(&chunk_texts, chunk_embeddings, embedded.input_tokens),
+                billed_chunk_tokens(&chunk_texts, &chunk_embeddings, Some(120)),
                 120
             );
             test_eq!(
-                billed_chunk_tokens(&chunk_texts, chunk_embeddings, None),
-                estimate_tokens(2048 * 32)
+                billed_chunk_tokens(&chunk_texts, &chunk_embeddings, None),
+                estimate_tokens(chunk_texts[0].len())
             );
         })
         .await;
