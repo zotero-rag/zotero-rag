@@ -16,25 +16,7 @@ To maintain consistency and speed up development, leverage the available agent s
 - **`new-provider`**: Use this when scaffolding a new AI provider (LLM, Embedding, or Reranking) in `zqa-rag`. It provides a step-by-step checklist of all required trait implementations, factory registrations, and configuration touch-points.
 - **`pdf-diagnostics`**: Use this when debugging PDF parsing issues in `zqa-pdftools`. It outlines a specific diagnostic workflow for introspecting PDF byte streams, font dictionaries, and text matrices without introducing regressions.
 
-## Debugging
-
-A few tests are provided specifically to help debugging when working with PDFs:
-
-* `test_pdf_content` shows the raw PDF content stream for the first page of a specified file.
-* `test_font_properties` prints out information about a font as obtained from the page's font dictionary. If available, it will also print out the font's CMap, but you can disable this by commenting out
-  those lines.
-* `test_get_content_around_object`: Extracts a byte slice surrounding a specific piece of text.
-
-Run them via: `cargo test -p zqa-pdftools <test_name> -- --ignored --nocapture`
-
-Two ignored tests in `crates/zqa/src/cli/app.rs` run a whole `zqa` session without a terminal, printing each event (tool calls, tool responses, answers) as it arrives:
-
-* `test_live_session` runs a list of questions and slash commands in one session. Edit the list to see what the model does, for example after changing a prompt or a tool description. Use `/new` between questions to start a fresh conversation. Do not commit your edits to the list.
-* `test_live_arxiv_paper_is_fetched_and_read` checks that the model searches arXiv, fetches a paper, and reads it.
-
-Run them via: `cargo test -p zqa <test_name> -- --ignored --nocapture`
-
-These use your own config and API keys, so **each run costs money**. They index the toy library in `crates/zqa/assets/Zotero` into a temporary database and use a temporary state directory, so your own library, index, and conversations are not touched. To write another test like these, call `run_live_session`, which returns the session's context and events. Mark it `#[ignore]` and `#[serial]`, and assert on tool calls and state, not on the wording of an answer, which varies between runs. These tests skip the terminal layer (line editing, completion, and prompts), so check changes to that by running the CLI.
+`CONTRIBUTING.md` has a section on debugging with information about some ignored tests that are useful when diagnosing/debugging issues.
 
 # PR Review
 
