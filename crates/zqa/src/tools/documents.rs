@@ -1845,7 +1845,7 @@ mod tests {
             let ctx = Arc::new(DocumentsToolContext {
                 documents: Arc::new(RwLock::new(HashMap::from([(
                     "partial.pdf".into(),
-                    Arc::new(partial_doc.clone()),
+                    Arc::new(partial_doc),
                 )]))),
                 embedding_config: embedding_config.clone(),
                 reranker_config: None,
@@ -1882,7 +1882,7 @@ mod tests {
                 _,
                 _,
             >([Some([Some(1.0), Some(0.0)]), None], 2);
-            let chunk_texts = ["12-byte text", "failed chunk"];
+            let chunk_texts = ["embedded chunk text", "failed"];
             test_eq!(
                 billed_chunk_tokens(&chunk_texts, &chunk_embeddings, Some(120)),
                 120
