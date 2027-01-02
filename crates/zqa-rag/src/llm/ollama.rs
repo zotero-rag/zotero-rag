@@ -88,12 +88,16 @@ impl<T: HttpClient> AgenticClient for OllamaClient<T> {
             max_tokens: max_tokens.unwrap_or(config.max_tokens),
             messages: history,
             system: system_prompt,
-            thinking: reasoning.map(|reasoning| AnthropicThinkingConfig::Enabled {
-                display: "summarized",
-                budget_tokens: reasoning
-                    .max_tokens
-                    .unwrap_or(DEFAULT_ANTHROPIC_REASONING_BUDGET),
-            }),
+            thinking: Some(
+                reasoning.map_or(AnthropicThinkingConfig::Disabled, |reasoning| {
+                    AnthropicThinkingConfig::Enabled {
+                        display: "summarized",
+                        budget_tokens: reasoning
+                            .max_tokens
+                            .unwrap_or(DEFAULT_ANTHROPIC_REASONING_BUDGET),
+                    }
+                }),
+            ),
             output_config: None,
             // Ollama's Anthropic-compatible API may not support `tool_choice`, so drop the tools.
             tools: tools.filter(|_| allow_tool_calls),
@@ -367,6 +371,10 @@ mod tests {
         let requests = http_client.requests();
         for request in &requests {
             test_eq!(request["system"], "Follow the system instructions.");
+            test_eq!(
+                request["thinking"],
+                serde_json::json!({ "type": "disabled" })
+            );
         }
 
         test_eq!(

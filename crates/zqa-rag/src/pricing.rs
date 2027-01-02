@@ -29,6 +29,17 @@ const LITELLM_PRICING_URL: &str =
     "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json";
 const FRANKFURTER_URL: &str = "https://api.frankfurter.dev/v1/latest";
 
+/// How long [`get_model_pricing`] waits to connect when downloading the LiteLLM pricing catalog.
+const PRICING_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long [`get_model_pricing`] waits between reads when downloading the LiteLLM pricing
+/// catalog.
+const PRICING_READ_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Overall wall-clock cap on downloading the LiteLLM pricing catalog so a trickling response
+/// cannot stall indefinitely.
+const PRICING_FETCH_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// How long [`get_usd_exchange_rate`] waits for the Frankfurter API before giving up.
 const EXCHANGE_RATE_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -300,31 +311,29 @@ fn find_catalog_entry<'a>(
         .or_else(|| catalog.get(model.split_once('/')?.1))
 }
 
-/// Look up pricing for a `(provider, model)` pair.
+/// Load the LiteLLM pricing catalog from disk, refreshing it over HTTP first when required by
+/// `cache_opts`.
 ///
 /// # Arguments
 ///
-/// * `provider` - The name of the provider. Must be one of the values in any of the `*Provider`
-///   enums in [`crate::capabilities`].
-/// * `model` - The model used.
-/// * `cache_opts` - An optional set of options if a cache should be used. If `None`, a cache is
-///   not used. If `Some(opts)`, then `opts.cache_path` is used as the file for the cache, and if
-///   the file is out-of-date (based on `opts.ttl`) or does not exist, it is fetched.
+/// * `cache_opts` - Cache path and TTL options, or `None` to fetch into a temporary file.
 ///
 /// # Returns
 ///
-/// * `None` when pricing is unknown (unknown future model, etc.).
-/// * `Some` with all rates set to `0.0` for local/free providers (Ollama).
-pub async fn get_model_pricing(
-    provider: &str,
-    model: &str,
+/// The parsed JSON catalog.
+///
+/// # Errors
+///
+/// * Returns a `String` error if a temporary cache file cannot be created, or if the cache file
+///   cannot be read or parsed as JSON.
+async fn load_pricing_catalog(
     cache_opts: Option<PricingCacheOptions>,
-) -> Option<ModelPricing> {
+) -> Result<serde_json::Value, String> {
     // Keep the `NamedTempFile` alive so the underlying file is not deleted before we read it.
     let _tempfile;
     let (path, should_fetch) = match cache_opts {
         None => {
-            let f = NamedTempFile::new().ok()?;
+            let f = NamedTempFile::new().map_err(|e| e.to_string())?;
             let p = f.path().to_path_buf();
             _tempfile = Some(f);
             (p, true)
@@ -336,10 +345,20 @@ pub async fn get_model_pricing(
     };
 
     if should_fetch {
-        let fetched = match reqwest::get(LITELLM_PRICING_URL).await {
-            Ok(resp) => resp.bytes().await,
-            Err(e) => Err(e),
-        };
+        let fetched = async {
+            reqwest::Client::builder()
+                .connect_timeout(PRICING_CONNECT_TIMEOUT)
+                .read_timeout(PRICING_READ_TIMEOUT)
+                .timeout(PRICING_FETCH_TIMEOUT)
+                .build()?
+                .get(LITELLM_PRICING_URL)
+                .send()
+                .await?
+                .error_for_status()?
+                .bytes()
+                .await
+        }
+        .await;
         match fetched {
             Ok(bytes) => {
                 if let Err(e) = tokio::fs::write(&path, &bytes).await {
@@ -352,17 +371,40 @@ pub async fn get_model_pricing(
         }
     }
 
+    let content = tokio::fs::read_to_string(&path)
+        .await
+        .map_err(|e| e.to_string())?;
+    serde_json::from_str::<serde_json::Value>(&content).map_err(|e| e.to_string())
+}
+
+/// Look up pricing for a `(provider, model)` pair.
+///
+/// # Arguments
+///
+/// * `provider` - The name of the provider. Must be one of the values in any of the `*Provider`
+///   enums in [`crate::capabilities`].
+/// * `model` - The model used.
+/// * `cache_opts` - An optional set of options if a cache should be used. If `None`, a cache is
+///   not used. If `Some(opts)`, then `opts.cache_path` is used as the file for the cache, and if
+///   the file is out-of-date (based on `opts.ttl`) or does not exist, it is fetched. Note that
+///   `cache_opts` (including `ttl`) only applies until the catalog is first loaded in this
+///   process; subsequent calls reuse the in-memory cache.
+///
+/// # Returns
+///
+/// * `None` when pricing is unknown (unknown future model, etc.).
+/// * `Some` with all rates set to `0.0` for local/free providers (Ollama).
+pub async fn get_model_pricing(
+    provider: &str,
+    model: &str,
+    cache_opts: Option<PricingCacheOptions>,
+) -> Option<ModelPricing> {
     if provider == "ollama" {
         return Some(ModelPricing::default());
     }
 
     let json = PRICING_CACHE
-        .get_or_try_init(|| async {
-            let content = tokio::fs::read_to_string(&path)
-                .await
-                .map_err(|e| e.to_string())?;
-            serde_json::from_str::<serde_json::Value>(&content).map_err(|e| e.to_string())
-        })
+        .get_or_try_init(|| load_pricing_catalog(cache_opts))
         .await
         .ok()?;
 
@@ -738,13 +780,15 @@ mod tests {
 
     #[tokio::test]
     async fn test_get_pricing_ollama_returns_zero() {
-        let (_, opts) = make_cache(SAMPLE_JSON);
-        let p = get_model_pricing("ollama", "llama3.2", Some(opts))
-            .await
-            .unwrap();
+        let (_f, opts) = make_cache(SAMPLE_JSON);
+        for cache_opts in [Some(opts), None] {
+            let p = get_model_pricing("ollama", "llama3.2", cache_opts)
+                .await
+                .unwrap();
 
-        assert!(p.rates.input_cost_per_token < f64::EPSILON);
-        assert!(p.rates.output_cost_per_token < f64::EPSILON);
+            assert!(p.rates.input_cost_per_token < f64::EPSILON);
+            assert!(p.rates.output_cost_per_token < f64::EPSILON);
+        }
     }
 
     #[tokio::test]
@@ -776,6 +820,9 @@ mod tests {
                 },
             }]
         );
+
+        // Once initialized, lookups return the in-memory catalog without re-fetching.
+        assert_eq!(get_model_pricing("openai", "gpt-5.4", None).await, Some(p));
 
         // Tiers are sorted, and a rate missing from a tier is inherited from the tier below.
         let (_f, opts) = make_cache(SAMPLE_JSON);

@@ -713,7 +713,8 @@ pub(crate) trait AgenticClient {
         let tools = get_owned_tools(request.tools, Self::SCHEMA_KEY);
         let iteration_limit = request
             .tool_iteration_limit
-            .unwrap_or(DEFAULT_MAX_TOOL_ITERATIONS);
+            .unwrap_or(DEFAULT_MAX_TOOL_ITERATIONS)
+            .max(1);
         let initial_tools = tools.as_deref().filter(|_| iteration_limit > 1);
         let frame_hash = FrameHash::compute(request.system_prompt.as_deref(), initial_tools);
         let mut provider_history = self.build_initial_history(request, &frame_hash);
@@ -724,7 +725,7 @@ pub(crate) trait AgenticClient {
         let mut round_trips = 0;
         while round_trips < iteration_limit {
             // On the last trip, disallow tool calls
-            let is_last_turn = round_trips == iteration_limit.saturating_sub(1);
+            let is_last_turn = round_trips == iteration_limit - 1;
 
             // Keep sending the tools after an earlier tool round so the request prefix (and any
             // replayed thinking) stays unchanged; a single turn that cannot call tools omits them.
@@ -777,11 +778,7 @@ pub(crate) trait AgenticClient {
             let tool_call_results = process_tool_calls(
                 &mut contents,
                 turn_contents,
-                if is_last_turn {
-                    &[]
-                } else {
-                    tools.as_deref().unwrap_or_default()
-                },
+                tools_passed.filter(|_| !is_last_turn).unwrap_or_default(),
                 request.on_event.as_ref(),
             )
             .await;
@@ -1199,29 +1196,31 @@ mod tests {
 
     #[tokio::test]
     async fn tool_iteration_limit_of_one_does_not_underflow() {
-        let tools_seen = Arc::new(Mutex::new(Vec::new()));
-        let client = TestClient {
-            turns: Mutex::new(VecDeque::from([ProviderTurn {
-                raw: None,
-                contents: vec![ChatHistoryContent::Text("done".into())],
-                usage: vec![ModelUsage::default()],
-            }])),
-            system_prompts_seen: Arc::new(Mutex::new(Vec::new())),
-            tools_seen: Arc::clone(&tools_seen),
-        };
-        let tool = MockTool {
-            call_count: Arc::new(Mutex::new(0)),
-        };
-        let request = ChatRequest {
-            tools: Some(&[Box::new(tool)]),
-            tool_iteration_limit: Some(1),
-            ..ChatRequest::default()
-        };
+        for limit in [0, 1] {
+            let tools_seen = Arc::new(Mutex::new(Vec::new()));
+            let client = TestClient {
+                turns: Mutex::new(VecDeque::from([ProviderTurn {
+                    raw: None,
+                    contents: vec![ChatHistoryContent::Text("done".into())],
+                    usage: vec![ModelUsage::default()],
+                }])),
+                system_prompts_seen: Arc::new(Mutex::new(Vec::new())),
+                tools_seen: Arc::clone(&tools_seen),
+            };
+            let tool = MockTool {
+                call_count: Arc::new(Mutex::new(0)),
+            };
+            let request = ChatRequest {
+                tools: Some(&[Box::new(tool)]),
+                tool_iteration_limit: Some(limit),
+                ..ChatRequest::default()
+            };
 
-        let response = client.send_message(&request).await.unwrap();
+            let response = client.send_message(&request).await.unwrap();
 
-        assert_eq!(*tools_seen.lock().unwrap(), vec![(None, false)]);
-        assert_eq!(response.content.len(), 1);
+            assert_eq!(*tools_seen.lock().unwrap(), vec![(None, false)]);
+            assert_eq!(response.content.len(), 1);
+        }
     }
 
     #[test]
