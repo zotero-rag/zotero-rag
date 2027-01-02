@@ -1333,10 +1333,11 @@ mod tests {
         items: &[ChatHistoryItem],
         frame: &FrameHash,
     ) -> serde_json::Value {
-        use crate::clients::{
-            anthropic::AnthropicClient, gemini::GeminiClient, ollama::OllamaClient,
-            openai::OpenAIClient, openrouter::OpenRouterClient,
-        };
+        use crate::clients::anthropic::AnthropicClient;
+        use crate::clients::gemini::GeminiClient;
+        use crate::clients::ollama::OllamaClient;
+        use crate::clients::openai::OpenAIClient;
+        use crate::clients::openrouter::OpenRouterClient;
         use crate::config::{
             AnthropicConfig, GeminiConfig, OllamaConfig, OpenAIConfig, OpenRouterConfig,
         };

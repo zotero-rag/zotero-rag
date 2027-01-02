@@ -201,14 +201,13 @@ where
 mod tests {
     use std::sync::Arc;
 
+    use async_trait::async_trait;
     use serde_json::json;
     use zqa_macros::test_eq;
     use zqa_rag::constants::{
         DEFAULT_VOYAGE_EMBEDDING_DIM, DEFAULT_VOYAGE_EMBEDDING_MODEL, DEFAULT_VOYAGE_RERANK_MODEL,
     };
     use zqa_rag::embedding::common::EmbeddingProviderConfig;
-
-    use async_trait::async_trait;
     use zqa_rag::pricing::{PricingCacheOptions, get_model_pricing};
 
     use super::*;
