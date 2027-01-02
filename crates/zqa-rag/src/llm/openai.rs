@@ -660,7 +660,7 @@ mod tests {
         OpenAIRequestInput, OpenAIResponse, OpenAIUsage, supports_encrypted_reasoning,
     };
     use crate::config::OpenAIConfig;
-    use crate::constants::{DEFAULT_OPENAI_EMBEDDING_DIM, DEFAULT_OPENAI_MAX_TOKENS};
+    use crate::constants::DEFAULT_OPENAI_MAX_TOKENS;
     use crate::events::AgentEvent;
     use crate::http_client::{MockHttpClient, RecordingSequentialMockHttpClient, ReqwestClient};
     use crate::llm::base::{
@@ -805,7 +805,9 @@ mod tests {
             "A sixth string",
         ]);
 
-        let client = OpenAIClient::<ReqwestClient>::with_config(crate::config::test_env::openai());
+        let config = crate::config::test_env::openai();
+        let expected_dims = config.embedding_dims as i32;
+        let client = OpenAIClient::<ReqwestClient>::with_config(config);
         let embeddings = client.compute_source_embeddings(Arc::new(array));
 
         test_ok!(embeddings);
@@ -814,7 +816,7 @@ mod tests {
         let vector = arrow_array::cast::as_fixed_size_list_array(&embeddings);
 
         test_eq!(vector.len(), 6);
-        test_eq!(vector.value_length(), DEFAULT_OPENAI_EMBEDDING_DIM as i32);
+        test_eq!(vector.value_length(), expected_dims);
     }
 
     #[tokio::test]
