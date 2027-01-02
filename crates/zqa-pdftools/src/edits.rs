@@ -76,10 +76,8 @@ pub(crate) fn apply_edits(edits: &[Edit], input: &mut String, update_idx: &mut [
                 // Markers at `edit.start` stay at the start of the replacement, markers strictly
                 // inside `edit.start..edit.end` clamp to `edit.start`, and markers at or after
                 // `edit.end` shift by the length delta.
+                let inside_start_idx = update_idx.partition_point(|f| f.byte_index <= edit.start);
                 let after_start_idx = update_idx.partition_point(|f| f.byte_index < edit.end);
-                let inside_start_idx = update_idx
-                    .partition_point(|f| f.byte_index <= edit.start)
-                    .min(after_start_idx);
                 for (orig, val) in update_idx[inside_start_idx..after_start_idx]
                     .iter()
                     .zip(&mut updates[inside_start_idx..after_start_idx])
