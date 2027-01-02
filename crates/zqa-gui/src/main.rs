@@ -130,6 +130,17 @@ struct ToolCallRow {
     expanded: bool,
 }
 
+impl ToolCallRow {
+    /// The response replaces the running placeholder even if the panel has scrolled out of view.
+    fn finish(&mut self, response: Result<Value, String>, ix: usize, transcript: &ListState) {
+        self.response = Some(response);
+
+        if self.expanded && ix < transcript.item_count() {
+            transcript.remeasure_items(ix..ix + 1);
+        }
+    }
+}
+
 /// A task the engine reported with `ProgressStart`, shown above the "Working..." line until it
 /// completes or the command ends.
 #[derive(Debug, PartialEq)]
@@ -390,7 +401,7 @@ impl ZqaApp {
                         UiEvent::Done(result) => {
                             app.clear_prompts();
                             app.progress.clear();
-                            Self::interrupt_tool_calls(&mut app.rows);
+                            Self::interrupt_tool_calls(&mut app.rows, &app.transcript);
                             Self::focus_input(&app.input_state, window, cx);
 
                             if app.phase != Phase::ShuttingDown {
@@ -431,7 +442,7 @@ impl ZqaApp {
                         UiEvent::Cancelled => {
                             app.clear_prompts();
                             app.progress.clear();
-                            Self::interrupt_tool_calls(&mut app.rows);
+                            Self::interrupt_tool_calls(&mut app.rows, &app.transcript);
                             Self::focus_input(&app.input_state, window, cx);
 
                             if app.phase != Phase::ShuttingDown {
@@ -510,25 +521,28 @@ impl ZqaApp {
     /// panel, with no arguments, so the result is not lost.
     fn finish_tool_call(
         rows: &mut Vec<ChatRow>,
+        transcript: &ListState,
         id: String,
         name: String,
         response: Result<Value, String>,
     ) {
-        let running_call = rows.iter_mut().rev().find_map(|row| match row {
-            ChatRow::ToolCall(call) if call.id == id && call.response.is_none() => Some(call),
-            _ => None,
-        });
-
-        match running_call {
-            Some(call) => call.response = Some(response),
-            None => rows.push(ChatRow::ToolCall(ToolCallRow {
-                id: id.into(),
-                name: name.into(),
-                args: Value::Null,
-                response: Some(response),
-                expanded: false,
-            })),
+        for (ix, row) in rows.iter_mut().enumerate().rev() {
+            if let ChatRow::ToolCall(call) = row
+                && call.id == id
+                && call.response.is_none()
+            {
+                call.finish(response, ix, transcript);
+                return;
+            }
         }
+
+        rows.push(ChatRow::ToolCall(ToolCallRow {
+            id: id.into(),
+            name: name.into(),
+            args: Value::Null,
+            response: Some(response),
+            expanded: false,
+        }));
     }
 
     /// Finish the tool panels that are still running when a command ends.
@@ -540,12 +554,13 @@ impl ZqaApp {
     /// # Arguments
     ///
     /// * `rows` - The transcript rows to update.
-    fn interrupt_tool_calls(rows: &mut [ChatRow]) {
-        for row in rows {
+    /// * `transcript` - The list that caches their heights.
+    fn interrupt_tool_calls(rows: &mut [ChatRow], transcript: &ListState) {
+        for (ix, row) in rows.iter_mut().enumerate() {
             if let ChatRow::ToolCall(call) = row
                 && call.response.is_none()
             {
-                call.response = Some(Err(INTERRUPTED_TOOL_CALL.into()));
+                call.finish(Err(INTERRUPTED_TOOL_CALL.into()), ix, transcript);
             }
         }
     }
@@ -625,6 +640,14 @@ impl ZqaApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Several events can arrive before layout. The last row may grow and new rows
+        // may replace progress indicators, then scroll offscreen before GPUI draws them.
+        let tail = self.rows.len().saturating_sub(1);
+        let count = self.transcript.item_count();
+        if tail < count {
+            self.transcript.remeasure_items(tail..count);
+        }
+
         match event {
             EngineEvent::Text { message } => {
                 Self::fold_stdout(&mut self.rows, &message);
@@ -654,7 +677,7 @@ impl ZqaApp {
                 Self::start_tool_call(&mut self.rows, id, name, args);
             }
             EngineEvent::ToolResponse { id, name, response } => {
-                Self::finish_tool_call(&mut self.rows, id, name, response);
+                Self::finish_tool_call(&mut self.rows, &self.transcript, id, name, response);
             }
             EngineEvent::TokenUsage { usage } => {
                 self.usage += usage;
@@ -1434,8 +1457,8 @@ impl ZqaApp {
         let count = self.rows.len() + if busy { self.progress.len() + 1 } else { 0 };
         let previous = self.transcript.item_count();
 
-        // GPUI remeasures visible rows, including a growing answer, during layout. Only
-        // splice the tail when the count changes so earlier rows keep their measurements.
+        // GPUI remeasures visible rows during layout. Event handlers invalidate changed
+        // offscreen rows, so only the change in list length needs a splice here.
         if previous != count {
             let shared = previous.min(count);
             self.transcript.splice(shared..previous, count - shared);
@@ -2129,7 +2152,8 @@ fn main() {
 mod tests {
     use gpui_kit::test::TestWindowExt;
     use gpui_kit::{
-        AppContext as _, Entity, ScrollDelta, TestAppContext, VisualTestContext, point, px, size,
+        AppContext as _, Entity, ListOffset, ListState, ScrollDelta, TestAppContext,
+        VisualTestContext, point, px, size,
     };
     use tokio::sync::{mpsc, oneshot};
     use zqa::io::{EngineEvent, StyledSpan, TextStyle};
@@ -2478,6 +2502,26 @@ mod tests {
         }
     }
 
+    /// Scrolling up one line across a row boundary should reveal the bottom of the preceding
+    /// row, even if that row grew while it was outside the viewport.
+    fn assert_scroll_into_row_end(list: &ListState, ix: usize, cx: &mut VisualTestContext) {
+        cx.update(|window, cx| {
+            list.scroll_to(ListOffset {
+                item_ix: ix + 1,
+                offset_in_item: px(0.),
+            });
+            window.scroll("transcript", ScrollDelta::Lines(point(0., 1.)), cx);
+
+            let row = list.bounds_for_item(ix).unwrap();
+            let viewport = list.viewport_bounds();
+            assert!(row.size.height > viewport.size.height);
+            assert!(
+                row.bottom() > viewport.top() && row.bottom() < viewport.bottom(),
+                "expected the end of row {ix} in the viewport, got {row:?} in {viewport:?}"
+            );
+        });
+    }
+
     #[gpui_kit::test]
     fn gui_transcript_virtualizes_scrollback_and_follows_streamed_text(cx: &mut TestAppContext) {
         const ROWS: usize = 1_000;
@@ -2513,7 +2557,7 @@ mod tests {
         harness
             .events
             .unbounded_send(UiEvent::Engine(EngineEvent::Text {
-                message: " more text".repeat(100),
+                message: " more text".repeat(500),
             }))
             .unwrap();
         cx.run_until_parked();
@@ -2526,11 +2570,39 @@ mod tests {
         cx.simulate_resize(size(px(760.), px(760.)));
         cx.run_until_parked();
         cx.update(|window, cx| window.render_frame(cx));
-        assert!(list.bounds_for_item(ROWS - 1).unwrap().size.height > answer.size.height);
+        let wrapped = list.bounds_for_item(ROWS - 1).unwrap();
+        assert!(wrapped.size.height > answer.size.height);
+        assert!(wrapped.size.height > list.viewport_bounds().size.height);
         test_eq!(
             list.bounds_for_item(ROWS).unwrap().bottom(),
             list.viewport_bounds().bottom()
         );
+        cx.update(|window, cx| {
+            window.scroll("transcript", ScrollDelta::Lines(point(0., 6.)), cx);
+            let scrolled = list.bounds_for_item(ROWS - 1).unwrap();
+            assert!(scrolled.top() > wrapped.top());
+            assert!(scrolled.top() < list.viewport_bounds().top());
+
+            // Deliver both events before the next frame. The reasoning replaces the
+            // measured busy row, then the new answer pushes it out of view.
+            harness.app.update(cx, |app, cx| {
+                for event in [
+                    EngineEvent::Reasoning {
+                        message: "Reasoning\n".repeat(120),
+                    },
+                    EngineEvent::Text {
+                        message: "Answer\n".repeat(120),
+                    },
+                ] {
+                    app.handle_engine_event(event, window, cx);
+                }
+
+                app.transcript.scroll_to_end();
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+        assert_scroll_into_row_end(&list, ROWS, cx);
     }
 
     #[gpui_kit::test]
@@ -2561,7 +2633,28 @@ mod tests {
             assert!(list.bounds_for_item(1).unwrap().top() > collapsed);
             window.click(("tool-call", 0_usize), cx);
             test_eq!(list.bounds_for_item(1).unwrap().top(), collapsed);
+            window.click(("tool-call", 0_usize), cx);
         });
+
+        // The expanded panel is above the viewport when its response arrives.
+        for event in [
+            EngineEvent::Text {
+                message: "Answer\n".repeat(120),
+            },
+            EngineEvent::ToolResponse {
+                id: "search-1".into(),
+                name: "search".into(),
+                response: Ok(serde_json::json!({"results": vec!["match"; 150]})),
+            },
+        ] {
+            harness
+                .events
+                .unbounded_send(UiEvent::Engine(event))
+                .unwrap();
+            cx.run_until_parked();
+        }
+
+        assert_scroll_into_row_end(&list, 0, cx);
     }
 
     #[gpui_kit::test]
@@ -3413,6 +3506,7 @@ mod tests {
     #[test]
     fn tool_responses_complete_their_own_calls() {
         let mut rows = Vec::new();
+        let transcript = ListState::new(0, super::ListAlignment::Top, px(0.));
         ZqaApp::start_tool_call(
             &mut rows,
             "a".into(),
@@ -3429,18 +3523,21 @@ mod tests {
         // Parallel calls can finish out of order, and a response can arrive without its call.
         ZqaApp::finish_tool_call(
             &mut rows,
+            &transcript,
             "b".into(),
             "summarize".into(),
             Err("failed".into()),
         );
         ZqaApp::finish_tool_call(
             &mut rows,
+            &transcript,
             "a".into(),
             "search".into(),
             Ok(serde_json::json!(1)),
         );
         ZqaApp::finish_tool_call(
             &mut rows,
+            &transcript,
             "c".into(),
             "search".into(),
             Ok(serde_json::json!(2)),
@@ -3453,7 +3550,7 @@ mod tests {
             "search".into(),
             serde_json::json!({}),
         );
-        ZqaApp::interrupt_tool_calls(&mut rows);
+        ZqaApp::interrupt_tool_calls(&mut rows, &transcript);
 
         let responses: Vec<_> = rows
             .iter()
