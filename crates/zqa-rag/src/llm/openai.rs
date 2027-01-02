@@ -216,7 +216,8 @@ fn adapt_effort(model: &str, effort: ReasoningEffort) -> ReasoningEffort {
         .strip_prefix("gpt-5.")
         .and_then(|s| s.split('-').next()?.parse::<u32>().ok());
     let gpt6 = model.starts_with("gpt-6");
-    let gpt6_supports_none = gpt6 && (model.contains("-luna") || model.contains("-terra"));
+    let gpt6_supports_none = gpt6
+        && (model.starts_with("gpt-6-sol") || model.contains("-luna") || model.contains("-terra"));
     let supports_xhigh = gpt6 || minor.is_some_and(|v| v >= 2);
 
     match effort {
@@ -232,9 +233,9 @@ fn adapt_effort(model: &str, effort: ReasoningEffort) -> ReasoningEffort {
             ReasoningEffort::Medium
         }
 
-        // GPT-5 starts at `minimal`. GPT-5.1+ and GPT-6 Luna/Terra allow `none` but skip
-        // `minimal`, so the smallest positive budget gets `low`. Other GPT-6 and o-series models
-        // reject `none` and start at `low`.
+        // GPT-5 starts at `minimal`. GPT-5.1+, GPT-6 Sol, and GPT-6 Luna/Terra allow `none` but
+        // skip `minimal`, so the smallest positive budget gets `low`. Other GPT-6 (e.g. 6.1/6.2
+        // Sol and Astra) and o-series models reject `none` and start at `low`.
         ReasoningEffort::None | ReasoningEffort::Minimal if gpt5 => ReasoningEffort::Minimal,
         ReasoningEffort::None if minor.is_some() || gpt6_supports_none => ReasoningEffort::None,
         ReasoningEffort::None | ReasoningEffort::Minimal => ReasoningEffort::Low,
@@ -700,6 +701,8 @@ mod tests {
             ("gpt-5.1", None, Some(2048), "low"),
             ("gpt-6.2-sol", None, Some(0), "low"),
             ("gpt-6.2-sol", Some("none"), None, "low"),
+            ("gpt-6.1-sol", Some("none"), None, "low"),
+            ("gpt-6-sol", Some("none"), None, "none"),
             ("gpt-6-luna", Some("none"), None, "none"),
             ("gpt-6-luna", None, Some(0), "none"),
             ("gpt-6.1-terra", Some("none"), None, "none"),

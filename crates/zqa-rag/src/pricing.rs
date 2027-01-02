@@ -29,9 +29,12 @@ const LITELLM_PRICING_URL: &str =
     "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json";
 const FRANKFURTER_URL: &str = "https://api.frankfurter.dev/v1/latest";
 
-/// How long [`get_model_pricing`] waits to download the LiteLLM pricing catalog before falling
-/// back to any cached copy.
-const PRICING_FETCH_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long [`get_model_pricing`] waits to connect when downloading the LiteLLM pricing catalog.
+const PRICING_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long [`get_model_pricing`] waits between reads when downloading the LiteLLM pricing
+/// catalog.
+const PRICING_READ_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// How long [`get_usd_exchange_rate`] waits for the Frankfurter API before giving up.
 const EXCHANGE_RATE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -340,7 +343,8 @@ async fn load_pricing_catalog(
     if should_fetch {
         let fetched = async {
             reqwest::Client::builder()
-                .timeout(PRICING_FETCH_TIMEOUT)
+                .connect_timeout(PRICING_CONNECT_TIMEOUT)
+                .read_timeout(PRICING_READ_TIMEOUT)
                 .build()?
                 .get(LITELLM_PRICING_URL)
                 .send()
@@ -377,7 +381,9 @@ async fn load_pricing_catalog(
 /// * `model` - The model used.
 /// * `cache_opts` - An optional set of options if a cache should be used. If `None`, a cache is
 ///   not used. If `Some(opts)`, then `opts.cache_path` is used as the file for the cache, and if
-///   the file is out-of-date (based on `opts.ttl`) or does not exist, it is fetched.
+///   the file is out-of-date (based on `opts.ttl`) or does not exist, it is fetched. Note that
+///   `cache_opts` (including `ttl`) only applies until the catalog is first loaded in this
+///   process; subsequent calls reuse the in-memory cache.
 ///
 /// # Returns
 ///
