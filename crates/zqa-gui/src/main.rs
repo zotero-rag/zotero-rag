@@ -17,6 +17,7 @@ use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use bridge::{EngineCommand, UiEvent, spawn_engine};
 use futures::StreamExt;
@@ -27,18 +28,19 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{
-    ActiveTheme as _, GlobalState, Icon, IconName, InteractiveElementExt as _, Root, Sizable as _,
-    TITLE_BAR_HEIGHT, Theme, ThemeMode, TitleBar, h_flex, v_flex,
+    ActiveTheme as _, GlobalState, Icon, IconName, IconNamed as _, InteractiveElementExt as _,
+    Root, Sizable as _, TITLE_BAR_HEIGHT, Theme, ThemeMode, TitleBar, h_flex, resolve_icon_path,
+    v_flex,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, Context, Decorations, Div, Entity, Focusable as _, FollowMode, FontWeight,
-    HighlightStyle, IntoElement, KeyBinding, ListAlignment, ListState, MouseButton, MouseMoveEvent,
-    Pixels, PromptButton, PromptLevel, Rems, Render, SharedString, Stateful, StyledText,
-    Subscription, TestSupportExt as _, Window, WindowBackgroundAppearance, WindowBounds, actions,
-    div, list, px, rems, size, transparent_black,
+    AnyElement, App, Context, Decorations, Div, Easing, Entity, Focusable as _, FollowMode,
+    FontWeight, HighlightStyle, IntoElement, KeyBinding, ListAlignment, ListState, MouseButton,
+    MouseMoveEvent, Pixels, PromptButton, PromptLevel, Rems, Render, RenderOnce, SharedString,
+    Stateful, StyledText, Subscription, TestSupportExt as _, TimedTransformation, Transformation,
+    Window, WindowBackgroundAppearance, WindowBounds, actions, div, list, px, rems, size, svg,
+    transparent_black,
 };
 use prompt_card::{PromptCard, PromptEvent};
 use prompts::PromptRequest;
@@ -1544,7 +1546,7 @@ impl ZqaApp {
             .w_full()
             .items_center()
             .gap_2()
-            .child(Spinner::new().xsmall())
+            .child(Spinner)
             .child(
                 div()
                     .text_size(px(13.))
@@ -1574,7 +1576,7 @@ impl ZqaApp {
                 .w_full()
                 .items_center()
                 .gap_2()
-                .child(Spinner::new().xsmall())
+                .child(Spinner)
                 .child(label)
                 .into_any_element();
         };
@@ -1790,7 +1792,7 @@ impl ZqaApp {
     /// response or error as pretty-printed JSON.
     fn render_tool_call(ix: usize, call: &ToolCallRow, cx: &Context<Self>) -> AnyElement {
         let status = match &call.response {
-            None => Spinner::new().xsmall().into_any_element(),
+            None => Spinner.into_any_element(),
             Some(Ok(_)) => Icon::new(IconName::CircleCheck)
                 .xsmall()
                 .text_color(cx.theme().muted_foreground)
@@ -1944,7 +1946,7 @@ impl ZqaApp {
                     .hover(|style| style.bg(cx.theme().secondary_hover))
             })
             .when(resuming, |this| {
-                this.bg(cx.theme().secondary).child(Spinner::new().xsmall())
+                this.bg(cx.theme().secondary).child(Spinner)
             })
             .when(!resuming, |this| {
                 this.child(Icon::new(if stoppable {
@@ -2034,6 +2036,25 @@ impl ZqaApp {
                     .child(parts.join(" | ")),
             )
             .into_any_element()
+    }
+}
+
+/// Animate the loader in GPUI's scene so waiting for the engine doesn't redraw the transcript.
+#[derive(IntoElement)]
+struct Spinner;
+
+impl RenderOnce for Spinner {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let rotation =
+            TimedTransformation::rotation(Duration::from_millis(800), Transformation::default())
+                .with_rotation_easing(Easing::EaseInOut);
+
+        svg()
+            .path(resolve_icon_path(IconName::Loader.path(), cx))
+            .size_3()
+            .flex_shrink_0()
+            .text_color(window.text_style().color)
+            .with_timed_transformation(rotation)
     }
 }
 
@@ -2681,6 +2702,18 @@ mod tests {
         test_eq!(command, "/help");
         harness.app.read_with(cx, |app, _| {
             test_eq!(app.phase, Phase::Running);
+        });
+
+        // Drain one-shot callbacks from the composer. The spinner should not keep
+        // scheduling redraws while the engine is silent.
+        cx.update(|window, cx| {
+            cx.set_reduce_motion(false);
+            window.simulate_next_frame(cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            test_eq!(window.simulate_next_frame(cx), 0);
         });
 
         harness
