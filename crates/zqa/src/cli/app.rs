@@ -326,6 +326,80 @@ pub(crate) async fn run_subcommand<O: Write>(
     Ok(())
 }
 
+/// Handle one readline outcome in the REPL loop.
+///
+/// `UnexpectedEof` while reading a prompt inside a command cancels only that command so an
+/// unsaved conversation is not lost. `ReadlineError::Interrupted` delegates to `/quit`, staying in
+/// the REPL if saving fails. `ReadlineError::Eof` and other readline errors save the conversation
+/// before exiting and return `Ok(false)` even if saving fails so a closed `stdin` cannot spin
+/// forever.
+///
+/// # Arguments
+///
+/// * `readline` - The result returned by `rustyline::Editor::readline`.
+/// * `ctx` - Application state, configuration, storage, and the event sender.
+/// * `rx` - The receiver for events sent through `ctx`.
+/// * `input` - Input for event-prompt replies.
+/// * `output` - Output for model text, status updates, and prompts.
+/// * `err` - Output for warnings and errors.
+/// * `pbar_manager` - The progress bars that progress events update.
+///
+/// # Returns
+///
+/// `Ok(true)` if the REPL should keep running, or `Ok(false)` if it should exit.
+///
+/// # Errors
+///
+/// * [`CLIError::IOError`] if rendering an event, writing a notice, or reading a prompt reply
+///   fails (other than `UnexpectedEof` from an inner prompt, which cancels the command).
+/// * [`CLIError::LockPoisoningError`] or [`CLIError::ChannelSendError`] if saving the conversation
+///   on EOF or another readline error fails to lock state or emit an error event.
+async fn handle_readline<R: BufRead, O: Write, E: Write>(
+    readline: Result<String, ReadlineError>,
+    ctx: &mut Context,
+    rx: &mut mpsc::Receiver<EngineEvent>,
+    input: &mut R,
+    output: &mut O,
+    err: &mut E,
+    pbar_manager: &mut TerminalProgress,
+) -> Result<bool, CLIError> {
+    match readline {
+        Ok(command) => {
+            match run_command(&command, ctx, rx, input, output, err, pbar_manager).await {
+                Ok(keep_running) => Ok(keep_running),
+                Err(CLIError::IOError(e)) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                    writeln!(err, "\nCommand cancelled.")?;
+                    Ok(true)
+                }
+                Err(e) => Err(e),
+            }
+        }
+        Err(ReadlineError::Signal(rustyline::error::Signal::Resize)) => {
+            // Handle SIGWINCH; we should just rewrite the prompt and continue
+            Ok(true)
+        }
+        Err(ReadlineError::Interrupted) => {
+            // Ctrl-C saves and exits like `/quit`, and stays in the REPL if saving fails.
+            run_command("/quit", ctx, rx, input, output, err, pbar_manager).await
+        }
+        Err(_) => {
+            // Ctrl-D and readline failures save the conversation before exiting, and still exit if
+            // saving fails so a closed stdin cannot spin forever.
+            let (save_result, _) = render_while(
+                save_current_conversation(ctx),
+                rx,
+                input,
+                output,
+                err,
+                pbar_manager,
+            )
+            .await?;
+            let _ = save_result?;
+            Ok(false)
+        }
+    }
+}
+
 /// The core CLI implementation that implements a REPL for user commands.
 ///
 /// # Arguments
@@ -342,7 +416,6 @@ pub(crate) async fn run_subcommand<O: Write>(
 ///   or the history could not be saved.
 /// * `CLIError::IOError` - If rendering an event, flushing output, or reading a prompt reply fails.
 /// * `CLIError::StateDirError` - If the state dir could not be obtained.
-#[allow(clippy::needless_continue)]
 pub(crate) async fn cli<R: BufRead, O: Write, E: Write>(
     mut ctx: Context,
     mut rx: mpsc::Receiver<EngineEvent>,
@@ -378,50 +451,25 @@ pub(crate) async fn cli<R: BufRead, O: Write, E: Write>(
     loop {
         let readline = rl.readline(">>> ");
 
-        match readline {
-            Ok(command) => {
-                if !command.trim().is_empty()
-                    && let Err(e) = rl.add_history_entry(command.trim())
-                {
-                    log::debug!("Failed to write history entry: {e}");
-                }
+        if let Ok(command) = &readline
+            && !command.trim().is_empty()
+            && let Err(e) = rl.add_history_entry(command.trim())
+        {
+            log::debug!("Failed to write history entry: {e}");
+        }
 
-                if !run_command(
-                    &command,
-                    &mut ctx,
-                    &mut rx,
-                    &mut input,
-                    &mut output,
-                    &mut err,
-                    &mut pbar_manager,
-                )
-                .await?
-                {
-                    break;
-                }
-            }
-            Err(ReadlineError::Signal(rustyline::error::Signal::Resize)) => {
-                // Handle SIGWINCH; we should just rewrite the prompt and continue
-                continue;
-            }
-            Err(ReadlineError::Interrupted) => {
-                // Handle SIGINT by saving the conversation if needed
-                save_current_conversation(&mut ctx).await?;
-
-                while let Ok(event) = rx.try_recv() {
-                    event.handle_event(
-                        &mut input,
-                        &mut output,
-                        &mut err,
-                        read_password,
-                        &mut pbar_manager,
-                    )?;
-                }
-
-                pbar_manager.clear_all();
-                break;
-            }
-            _ => break,
+        if !handle_readline(
+            readline,
+            &mut ctx,
+            &mut rx,
+            &mut input,
+            &mut output,
+            &mut err,
+            &mut pbar_manager,
+        )
+        .await?
+        {
+            break;
         }
     }
 
@@ -451,7 +499,7 @@ mod tests {
     use zqa_rag::llm::tools::Tool;
     use zqa_rag::reranking::common::RerankProviderConfig;
 
-    use super::{dispatch_command, run_command, run_subcommand};
+    use super::{dispatch_command, handle_readline, run_command, run_subcommand};
     use crate::cli::errors::CLIError;
     use crate::common::test_support::{
         TestPaths, capture_events, create_test_context, respond_to_events,
@@ -675,6 +723,114 @@ mod tests {
                 assert!(keep_running.is_err());
                 assert!(pbar_manager.pbar_map.is_empty());
                 assert!(unfinished.is_finished());
+
+                // Ctrl-D at an inner prompt cancels only that command and keeps the REPL running.
+                let mut cancel_err = Vec::new();
+                let keep_running = handle_readline(
+                    Ok("/resume".into()),
+                    &mut ctx,
+                    &mut rx,
+                    &mut io::empty(),
+                    &mut Vec::new(),
+                    &mut cancel_err,
+                    &mut pbar_manager,
+                )
+                .await;
+                test_ok!(keep_running);
+                assert!(keep_running.unwrap());
+                test_contains!(String::from_utf8(cancel_err).unwrap(), "Command cancelled.");
+
+                // Ctrl-C keeps the REPL open if saving the dirty conversation fails, then exits
+                // once saving succeeds.
+                ctx.state.dirty.store(true, atomic::Ordering::Relaxed);
+                let blocker = temp_dir.path().join("blocker");
+                std::fs::write(&blocker, b"not a directory").unwrap();
+                let mut interrupt_err = Vec::new();
+                let keep_running = Box::pin(temp_env::async_with_vars(
+                    [("ZQA_STATE_DIR", Some(blocker.to_str().unwrap()))],
+                    handle_readline(
+                        Err(rustyline::error::ReadlineError::Interrupted),
+                        &mut ctx,
+                        &mut rx,
+                        &mut io::empty(),
+                        &mut Vec::new(),
+                        &mut interrupt_err,
+                        &mut pbar_manager,
+                    ),
+                ))
+                .await;
+                test_ok!(keep_running);
+                assert!(keep_running.unwrap());
+                test_contains!(
+                    String::from_utf8(interrupt_err).unwrap(),
+                    "could not save the current conversation"
+                );
+                test_eq!(ctx.state.chat_history.lock().unwrap().len(), history.len());
+
+                let keep_running = handle_readline(
+                    Err(rustyline::error::ReadlineError::Interrupted),
+                    &mut ctx,
+                    &mut rx,
+                    &mut io::empty(),
+                    &mut Vec::new(),
+                    &mut Vec::new(),
+                    &mut pbar_manager,
+                )
+                .await;
+                test_ok!(keep_running);
+                assert!(!keep_running.unwrap());
+
+                // Ctrl-D at the prompt saves a dirty conversation before exiting.
+                let eof_state_dir = tempfile::tempdir().unwrap();
+                ctx.state.dirty.store(true, atomic::Ordering::Relaxed);
+                let keep_running = Box::pin(temp_env::async_with_vars(
+                    [(
+                        "ZQA_STATE_DIR",
+                        Some(eof_state_dir.path().to_str().unwrap()),
+                    )],
+                    async {
+                        let res = handle_readline(
+                            Err(rustyline::error::ReadlineError::Eof),
+                            &mut ctx,
+                            &mut rx,
+                            &mut io::empty(),
+                            &mut Vec::new(),
+                            &mut Vec::new(),
+                            &mut pbar_manager,
+                        )
+                        .await;
+                        let saved = crate::state::get_conversation_history().unwrap().unwrap();
+                        (res, saved)
+                    },
+                ))
+                .await;
+                test_ok!(keep_running.0);
+                assert!(!keep_running.0.unwrap());
+                test_eq!(keep_running.1.len(), 1);
+                assert!(!ctx.state.dirty.load(atomic::Ordering::Relaxed));
+
+                // Ctrl-D still exits when saving fails so closed stdin cannot loop forever.
+                ctx.state.dirty.store(true, atomic::Ordering::Relaxed);
+                let mut eof_err = Vec::new();
+                let keep_running = Box::pin(temp_env::async_with_vars(
+                    [("ZQA_STATE_DIR", Some(blocker.to_str().unwrap()))],
+                    handle_readline(
+                        Err(rustyline::error::ReadlineError::Eof),
+                        &mut ctx,
+                        &mut rx,
+                        &mut io::empty(),
+                        &mut Vec::new(),
+                        &mut eof_err,
+                        &mut pbar_manager,
+                    ),
+                ))
+                .await;
+                test_ok!(keep_running);
+                assert!(!keep_running.unwrap());
+                test_contains!(
+                    String::from_utf8(eof_err).unwrap(),
+                    "Error saving conversation:"
+                );
 
                 let output = String::from_utf8(output).unwrap();
                 test_contains!(output, "Existing conversation (1 message)");

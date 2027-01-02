@@ -162,6 +162,43 @@ impl Display for BatchEmbeddingMetadata {
     }
 }
 
+/// List the sequence numbers of all `batch_<n>.log` files in `<state dir>/batches`, sorted
+/// highest-first (newest first).
+///
+/// This only inspects directory entry filenames without opening files or calling providers, so
+/// startup can count pending batches cheaply while agreeing with `/batch check` on which files
+/// count.
+///
+/// # Returns
+///
+/// The parsed sequence numbers in descending order, or an empty `Vec` if the batches directory
+/// does not exist.
+///
+/// # Errors
+///
+/// * [`CLIError::StateDirError`] if the user's state directory cannot be obtained.
+/// * [`CLIError::IOError`] if the batches directory cannot be read.
+pub(crate) fn batch_seq_ids() -> Result<Vec<usize>, CLIError> {
+    let batch_dir = get_state_dir()?.join("batches");
+    if !batch_dir.exists() {
+        return Ok(Vec::new());
+    }
+
+    let mut ids: Vec<usize> = fs::read_dir(&batch_dir)?
+        .filter_map(|entry| {
+            let file_name = entry.ok()?.file_name().into_string().ok()?;
+            file_name
+                .strip_prefix("batch_")?
+                .strip_suffix(".log")?
+                .parse::<usize>()
+                .ok()
+        })
+        .collect();
+    ids.sort_unstable_by(|a, b| b.cmp(a));
+
+    Ok(ids)
+}
+
 /// Gets the next available sequence number among the batch files in the state directory.
 ///
 /// # Returns
@@ -172,28 +209,10 @@ impl Display for BatchEmbeddingMetadata {
 ///
 /// * `CLIError::StateDirError` if the user's base directory could not be obtained. See
 ///   `directories::BaseDirError` for when this can occur.
-/// * `CLIError::IOError` if writing to the state directory failed. This is typically caused
+/// * `CLIError::IOError` if reading the state directory failed. This is typically caused
 ///   by permission issues.
 fn get_seq_id() -> Result<usize, CLIError> {
-    let batch_dir = get_state_dir()?.join("batches");
-    if !batch_dir.exists() {
-        // If it doesn't exist, we start at 1. This also eliminates this cause of an `Err` result
-        // from [`std::fs::read_dir`].
-        return Ok(1);
-    }
-
-    let last_seq = fs::read_dir(batch_dir)?
-        .filter_map(|entry| {
-            let file_name = entry.ok()?.file_name().into_string().ok()?;
-            file_name
-                .strip_prefix("batch_")?
-                .strip_suffix(".log")?
-                .parse::<usize>()
-                .ok()
-        })
-        .max();
-
-    last_seq.map_or_else(|| Ok(1), |val| Ok(val + 1))
+    Ok(batch_seq_ids()?.first().map_or(1, |&max| max + 1))
 }
 
 /// Write out metadata for a *new* batch.
@@ -750,35 +769,10 @@ async fn prompt_and_fetch_batch_results(
     Ok(())
 }
 
-/// Read the files in the batches directory and get a list of pending batches. "Pending" in this
-/// context means "not checked", and independent of whether the batch is currently being processed
-/// by the provider.
-fn get_pending_batches() -> Result<Vec<BatchEmbeddingMetadata>, CLIError> {
-    let batch_dir = get_state_dir()?.join("batches");
-    if !batch_dir.exists() {
-        return Ok(Vec::new());
-    }
-
-    let mut files = fs::read_dir(&batch_dir)?
-        .filter_map(|e| e.ok()?.file_name().into_string().ok())
-        .filter(|f| {
-            f.starts_with("batch_")
-                && Path::new(f)
-                    .extension()
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("log"))
-        })
-        .filter_map(|f| {
-            f.strip_prefix("batch_")?
-                .strip_suffix(".log")?
-                .parse::<usize>()
-                .ok()
-        })
-        .collect::<Vec<_>>();
-    files.sort_unstable();
-    files.reverse();
-
-    Ok(files
-        .into_iter()
+/// Read and parse `batch_<id>.log` files in `batch_dir` for the given sequence numbers, skipping
+/// unreadable or invalid files with a debug log.
+fn load_pending_batches(batch_dir: &Path, ids: &[usize]) -> Vec<BatchEmbeddingMetadata> {
+    ids.iter()
         .filter_map(|id| {
             let path = batch_dir.join(format!("batch_{id}.log"));
             let contents = fs::read_to_string(&path)
@@ -798,7 +792,17 @@ fn get_pending_batches() -> Result<Vec<BatchEmbeddingMetadata>, CLIError> {
                 })
                 .ok()
         })
-        .collect())
+        .collect()
+}
+
+/// Read the files in the batches directory and get a list of pending batches. "Pending" in this
+/// context means "not checked", and independent of whether the batch is currently being processed
+/// by the provider.
+fn get_pending_batches() -> Result<Vec<BatchEmbeddingMetadata>, CLIError> {
+    let batch_dir = get_state_dir()?.join("batches");
+    let ids = batch_seq_ids()?;
+
+    Ok(load_pending_batches(&batch_dir, &ids))
 }
 
 async fn handle_batch_check_status_cmd(ctx: &mut Context) -> Result<(), CLIError> {
@@ -816,22 +820,35 @@ async fn handle_batch_check_status_cmd(ctx: &mut Context) -> Result<(), CLIError
 
     // Get a list of batches
     let batch_dir = get_state_dir()?.join("batches");
-    if !batch_dir.exists() {
-        ctx.emit(EngineEvent::Warning {
-            message: "No batches have been submitted. Try `/batch create` to submit one.\n".into(),
+    let batch_ids = batch_seq_ids()?;
+    if batch_ids.is_empty() {
+        ctx.emit(EngineEvent::Text {
+            message: "No pending batches. Try `/batch create` to submit one.\n".into(),
         })
         .await?;
         return Ok(());
     }
 
-    let pending_batches = get_pending_batches()?;
+    let pending_batches = load_pending_batches(&batch_dir, &batch_ids);
+    let invalid_count = batch_ids.len() - pending_batches.len();
+
+    if invalid_count > 0 && !pending_batches.is_empty() {
+        ctx.emit(EngineEvent::Warning {
+            message: format!(
+                "{invalid_count} batch file{} could not be read or parsed and may be corrupted.\n",
+                if invalid_count == 1 { "" } else { "s" }
+            ),
+        })
+        .await?;
+    }
 
     let selected_batch = match pending_batches.len() {
         0 => {
             ctx.emit(EngineEvent::Warning {
-                message:
-                    "No valid batches were found. Your state directory may have been corrupted.\n"
-                        .into(),
+                message: format!(
+                    "No valid batches were found ({invalid_count} batch file{} could not be read or parsed). Your state directory may have been corrupted.\n",
+                    if invalid_count == 1 { "" } else { "s" }
+                ),
             })
             .await?;
             return Ok(());
@@ -1414,11 +1431,12 @@ mod tests {
             async {
                 let mut ctx = create_test_context(vec![]);
 
-                let (result, events) = capture_events(&mut ctx, handle_batch_check_status_cmd).await;
+                let (result, events) =
+                    capture_events(&mut ctx, handle_batch_check_status_cmd).await;
                 assert!(result.is_ok());
                 assert!(events.iter().any(|event| matches!(
                     event,
-                    EngineEvent::Warning { message } if message.contains("No batches have been submitted")
+                    EngineEvent::Text { message } if message.contains("No pending batches")
                 )));
             },
         )
@@ -2081,15 +2099,26 @@ mod tests {
         let tmp = tempdir().unwrap();
         let batch_dir = tmp.path().join("batches");
         fs::create_dir_all(&batch_dir).unwrap();
-        // A correctly-named file whose contents don't deserialize into `BatchEmbeddingMetadata`
-        // should be skipped, leaving no valid batches to choose from.
-        fs::write(batch_dir.join("batch_1.log"), "not valid json").unwrap();
 
         temp_env::async_with_vars(
             [("ZQA_STATE_DIR", Some(tmp.path().to_str().unwrap()))],
             async {
                 let mut ctx = create_test_context(vec![]);
 
+                // An empty batches dir (or one with only non-batch files) reports no pending
+                // batches without warning about corruption.
+                fs::write(batch_dir.join("batch_old.log"), "ignored").unwrap();
+                let (result, events) = capture_events(&mut ctx, handle_batch_check_status_cmd).await;
+                assert!(result.is_ok());
+                assert!(events.iter().any(|event| matches!(
+                    event,
+                    EngineEvent::Text { message } if message.contains("No pending batches")
+                )));
+                assert!(!events.iter().any(|event| event.to_string().contains("corrupted")));
+
+                // A correctly-named file whose contents don't deserialize into
+                // `BatchEmbeddingMetadata` is skipped and triggers the corruption warning.
+                fs::write(batch_dir.join("batch_1.log"), "not valid json").unwrap();
                 let (result, events) = capture_events(&mut ctx, handle_batch_check_status_cmd).await;
                 assert!(result.is_ok());
                 assert!(events.iter().any(|event| matches!(

@@ -396,6 +396,7 @@ pub(crate) async fn handle_index_cmd(ctx: &mut Context) -> Result<(), CLIError> 
             message: format!("Failed to update indexes: {e}\n"),
         })
         .await?;
+        return Ok(());
     }
 
     ctx.emit(EngineEvent::StatusUpdate {
@@ -514,7 +515,7 @@ mod tests {
     use zqa_pdftools::parse::extract_text;
     use zqa_rag::vector::backends::backend::VectorBackend;
 
-    use super::{handle_checkhealth_cmd, handle_stats_cmd};
+    use super::{handle_checkhealth_cmd, handle_index_cmd, handle_stats_cmd};
     use crate::common::test_support::{TestPaths, capture_events, make_zotero_item};
     use crate::io::EngineEvent;
     use crate::store::common::ZoteroStore;
@@ -837,6 +838,23 @@ mod tests {
         assert!(events.iter().any(|event| matches!(
             event,
             EngineEvent::StyledText { .. } if event.to_string().contains("storage does not exist")
+        )));
+    }
+
+    #[tokio::test]
+    async fn test_index_no_database() {
+        let paths = TestPaths::new();
+        let mut ctx = paths.context(vec![]);
+        let (result, events) = capture_events(&mut ctx, handle_index_cmd).await;
+        test_ok!(result);
+
+        assert!(events.iter().any(|event| matches!(
+            event,
+            EngineEvent::Error { message } if message.contains("Failed to update indexes:")
+        )));
+        assert!(!events.iter().any(|event| matches!(
+            event,
+            EngineEvent::StatusUpdate { message } if message.contains("Done!")
         )));
     }
 

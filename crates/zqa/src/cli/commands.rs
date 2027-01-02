@@ -39,6 +39,12 @@ pub(crate) enum CommandParseError {
     InvalidCommand(String),
 }
 
+/// Split `s` at the first whitespace into `(first_word, trimmed_rest)`.
+fn split_word(s: &str) -> (&str, &str) {
+    s.split_once(char::is_whitespace)
+        .map_or((s, ""), |(head, tail)| (head, tail.trim()))
+}
+
 pub(crate) fn parse_command(command: &str) -> Result<Command, CommandParseError> {
     match command {
         "" => Ok(Command::DoNothing),
@@ -54,84 +60,59 @@ pub(crate) fn parse_command(command: &str) -> Result<Command, CommandParseError>
         "/stats" => Ok(Command::Stats),
         "/quit" | "/exit" | "quit" | "exit" => Ok(Command::Quit),
         query if query.starts_with('/') => {
-            // Handle commands that take subcommands
-            if let Some(("/process", limit)) = query.split_once(char::is_whitespace) {
-                let limit = limit.trim().parse().map_err(|_| {
-                    CommandParseError::InvalidCommand(
-                        "Expected a positive integer after /process.".into(),
-                    )
-                })?;
+            let (cmd, rest) = split_word(query);
+            match cmd {
+                "/process" => {
+                    let limit = rest.parse().map_err(|_| {
+                        CommandParseError::InvalidCommand(
+                            "Expected a positive integer after /process.".into(),
+                        )
+                    })?;
 
-                return Ok(Command::Process { limit: Some(limit) });
-            }
-
-            if let Some(search_term) = query.strip_prefix("/search") {
-                let search_term = search_term.trim();
-                if search_term.is_empty() {
-                    return Err(CommandParseError::InvalidCommand(
-                        "Please provide a search term after /search.".to_string(),
-                    ));
+                    Ok(Command::Process { limit: Some(limit) })
                 }
-
-                return Ok(Command::Search {
-                    query: search_term.to_string(),
-                });
-            }
-
-            if let Some(subcmd) = query.strip_prefix("/batch") {
-                let subcmd = subcmd.trim();
-                let parts: Vec<&str> = subcmd.splitn(2, ' ').collect();
-
-                return match parts[0] {
-                    "cancel" => {
-                        let id = parts
-                            .get(1)
-                            .and_then(|key| key.trim().parse::<usize>().ok());
-
-                        match id {
-                            None => Err(CommandParseError::InvalidCommand(format!(
-                                "Invalid parameter to /batch cancel: '{}', expected a number.",
-                                parts.get(1).copied().unwrap_or("")
-                            ))),
-                            Some(id) => Ok(Command::Batch(BatchCommand::Cancel(id))),
-                        }
+                "/search" => {
+                    if rest.is_empty() {
+                        return Err(CommandParseError::InvalidCommand(
+                            "Please provide a search term after /search.".into(),
+                        ));
                     }
-                    "check" => Ok(Command::Batch(BatchCommand::CheckStatus)),
-                    "create" => Ok(Command::Batch(BatchCommand::Create)),
-                    _ => Err(CommandParseError::InvalidCommand(format!(
-                        "Invalid subcommand to /batch: {subcmd}"
-                    ))),
-                };
-            }
 
-            if let Some(subcmd) = query.strip_prefix("/docs") {
-                let subcmd = subcmd.trim();
-                let parts: Vec<&str> = subcmd.splitn(2, ' ').collect();
+                    Ok(Command::Search {
+                        query: rest.to_string(),
+                    })
+                }
+                "/batch" => match split_word(rest) {
+                    ("cancel", arg) => {
+                        let id = arg.parse::<usize>().map_err(|_| {
+                            CommandParseError::InvalidCommand(format!(
+                                "Invalid parameter to /batch cancel: '{arg}', expected a number."
+                            ))
+                        })?;
 
-                return match parts[0] {
-                    "clear" => Ok(Command::Docs(DocsCommand::Clear)),
-                    "list" => Ok(Command::Docs(DocsCommand::List)),
-                    "remove" => {
-                        let key = parts
-                            .get(1)
-                            .map(|key| key.trim())
-                            .filter(|key| !key.is_empty());
-                        match key {
-                            Some(key) => Ok(Command::Docs(DocsCommand::Remove {
-                                key: key.to_string(),
-                            })),
-                            None => Err(CommandParseError::InvalidCommand(
-                                "Please provide a key after /docs remove.".to_string(),
-                            )),
-                        }
+                        Ok(Command::Batch(BatchCommand::Cancel(id)))
                     }
+                    ("check", _) => Ok(Command::Batch(BatchCommand::CheckStatus)),
+                    ("create", _) => Ok(Command::Batch(BatchCommand::Create)),
                     _ => Err(CommandParseError::InvalidCommand(format!(
-                        "Invalid subcommand to /docs: {subcmd}"
+                        "Invalid subcommand to /batch: {rest}"
                     ))),
-                };
+                },
+                "/docs" => match split_word(rest) {
+                    ("clear", _) => Ok(Command::Docs(DocsCommand::Clear)),
+                    ("list", _) => Ok(Command::Docs(DocsCommand::List)),
+                    ("remove", "") => Err(CommandParseError::InvalidCommand(
+                        "Please provide a key after /docs remove.".into(),
+                    )),
+                    ("remove", key) => Ok(Command::Docs(DocsCommand::Remove {
+                        key: key.to_string(),
+                    })),
+                    _ => Err(CommandParseError::InvalidCommand(format!(
+                        "Invalid subcommand to /docs: {rest}"
+                    ))),
+                },
+                _ => Err(CommandParseError::InvalidCommand(query.to_string())),
             }
-
-            Err(CommandParseError::InvalidCommand(query.to_string()))
         }
         query => {
             // Check for a threshold to ensure this isn't an accidental Enter-hit.
@@ -195,6 +176,27 @@ mod tests {
             Ok(Command::Search { query }) => assert_eq!(query, "a"),
             Ok(_) => panic!("unexpected command variant"),
             Err(err) => panic!("unexpected parse error: {err}"),
+        }
+
+        assert!(matches!(
+            parse_command("/search"),
+            Err(CommandParseError::InvalidCommand(message))
+                if message == "Please provide a search term after /search."
+        ));
+
+        for glued in [
+            "/searches on RAG",
+            "/batchcreate",
+            "/docsclear",
+            "/docslist",
+        ] {
+            assert!(
+                matches!(
+                    parse_command(glued),
+                    Err(CommandParseError::InvalidCommand(message)) if message == glued
+                ),
+                "glued command should be rejected: {glued}"
+            );
         }
     }
 

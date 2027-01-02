@@ -9,7 +9,7 @@ use nucleo_matcher::pattern;
 use rustyline::Helper;
 use rustyline::completion::Completer;
 use rustyline::highlight::Highlighter;
-use rustyline::hint::Hinter;
+use rustyline::hint::{Hint, Hinter};
 use rustyline::validate::{ValidationResult, Validator};
 
 use crate::common::UserDocument;
@@ -129,10 +129,11 @@ pub fn pdf_filenames(directory: &Path) -> std::io::Result<Vec<String>> {
 ///
 /// If matches are found, returns the best match; otherwise, returns `None`.
 fn get_best_file_match(query: &str, matcher: &mut nucleo_matcher::Matcher) -> Option<String> {
-    pattern::Pattern::parse(
+    pattern::Pattern::new(
         query,
         pattern::CaseMatching::Smart,
         pattern::Normalization::Smart,
+        pattern::AtomKind::Fuzzy,
     )
     .match_list(pdf_filenames(Path::new(".")).ok()?, matcher)
     .into_iter()
@@ -260,23 +261,61 @@ impl Completer for PlaceholderText {
     }
 }
 
-/// Handles displaying hints for the `PlaceholderText` Helper. For our use case, we really only
-/// need to display the hint when there is no text entered by the user.
+/// A hint displayed by [`PlaceholderText`] in the readline prompt.
+///
+/// Display-only hints (such as the empty-prompt placeholder and `@mention` previews) return
+/// `None` from [`Hint::completion`] so pressing the right arrow key does not insert them into
+/// the prompt. Slash-command suffix hints remain completable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlaceholderHint {
+    display: String,
+    completable: bool,
+}
+
+impl PlaceholderHint {
+    fn display_only(display: String) -> Self {
+        Self {
+            display,
+            completable: false,
+        }
+    }
+
+    fn completable(display: String) -> Self {
+        Self {
+            display,
+            completable: true,
+        }
+    }
+}
+
+impl Hint for PlaceholderHint {
+    fn display(&self) -> &str {
+        &self.display
+    }
+
+    fn completion(&self) -> Option<&str> {
+        self.completable.then_some(self.display.as_str())
+    }
+}
+
+/// Handles displaying hints for the `PlaceholderText` helper, including the empty-prompt
+/// placeholder, slash-command suffixes, and `@mention` previews.
 impl Hinter for PlaceholderText {
-    type Hint = String;
+    type Hint = PlaceholderHint;
 
     fn hint(&self, line: &str, pos: usize, _ctx: &rustyline::Context<'_>) -> Option<Self::Hint> {
-        if pos == 0 {
+        if line.is_empty() {
             self.shown_hint.replace(None);
-            return Some(self.text.clone());
+            return Some(PlaceholderHint::display_only(self.text.clone()));
         }
 
-        if line.starts_with('/') {
+        if line.starts_with('/') && pos == line.len() {
             self.shown_hint.replace(None);
             return SLASH_COMMANDS
                 .iter()
                 .find(|(cmd, _)| cmd.starts_with(line) && *cmd != line)
-                .map(|(cmd, _)| cmd[pos..].to_string());
+                .and_then(|(cmd, _)| cmd.strip_prefix(line))
+                .map(|suffix| PlaceholderHint::completable(suffix.to_string()));
         }
 
         if let Some(mention) = get_active_mention(line, pos) {
@@ -288,10 +327,10 @@ impl Hinter for PlaceholderText {
             self.shown_hint.replace(best_match.clone());
 
             return best_match.map(|path| {
-                format!(
+                PlaceholderHint::display_only(format!(
                     "{} (Tab to accept)",
                     format_mention_completion(&path, mention.force_quotes)
-                )
+                ))
             });
         }
 
@@ -377,10 +416,18 @@ mod tests {
             nucleo_matcher::Matcher::new(nucleo_matcher::Config::DEFAULT.match_paths());
 
         let result = get_best_file_match("paper", &mut matcher);
+        let negated_like = get_best_file_match("!draft", &mut matcher);
+
+        create_temp_pdf(&temp_dir, "!draft_$100.pdf");
+        let literal_bang = get_best_file_match("!draft", &mut matcher);
+        let literal_dollar = get_best_file_match("$100", &mut matcher);
 
         std::env::set_current_dir(&original_cwd).ok();
 
         assert_eq!(result, Some("my_awesome_paper.pdf".to_string()));
+        assert_eq!(negated_like, None);
+        assert_eq!(literal_bang, Some("!draft_$100.pdf".to_string()));
+        assert_eq!(literal_dollar, Some("!draft_$100.pdf".to_string()));
     }
 
     #[test]
@@ -510,5 +557,44 @@ mod tests {
         assert_eq!(mention.start, 9);
         assert_eq!(mention.query, "image 1.pdf");
         assert!(mention.force_quotes);
+    }
+
+    #[test]
+    #[serial]
+    fn test_placeholder_hints_and_completions() {
+        let temp_dir = TempDir::new().expect("Failed to create temp dir");
+        let original_cwd = std::env::current_dir().expect("Failed to get cwd");
+        std::env::set_current_dir(temp_dir.path()).expect("Failed to change dir");
+        create_temp_pdf(&temp_dir, "paper.pdf");
+
+        let helper = PlaceholderText::new(
+            "Type in a question or /help for options".into(),
+            Arc::new(RwLock::new(HashMap::new())),
+        );
+        let history = rustyline::history::DefaultHistory::new();
+        let ctx = rustyline::Context::new(&history);
+
+        let empty_hint = helper.hint("", 0, &ctx).expect("empty prompt hint");
+        assert_eq!(
+            empty_hint.display(),
+            "Type in a question or /help for options"
+        );
+        assert_eq!(empty_hint.completion(), None);
+
+        // Caret at column 0 on a non-empty line must not draw the placeholder after user text.
+        assert_eq!(helper.hint("foo bar", 0, &ctx), None);
+        assert_eq!(helper.hint("/he", 0, &ctx), None);
+
+        // Slash-command suffix hints stay completable at the end of the line.
+        let slash_hint = helper.hint("/he", 3, &ctx).expect("slash command hint");
+        assert_eq!(slash_hint.display(), "lp");
+        assert_eq!(slash_hint.completion(), Some("lp"));
+
+        // `@mention` hints are display-only so Right-arrow does not insert "(Tab to accept)".
+        let mention_hint = helper.hint("@pap", 4, &ctx).expect("mention hint");
+        assert_eq!(mention_hint.display(), "paper.pdf (Tab to accept)");
+        assert_eq!(mention_hint.completion(), None);
+
+        std::env::set_current_dir(&original_cwd).ok();
     }
 }

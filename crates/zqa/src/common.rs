@@ -81,8 +81,8 @@ pub(crate) struct State {
 /// and library run in parallel without `#[serial]`.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct PathOptions {
-    /// Override for the Zotero library directory. When `None`, the path is resolved from the
-    /// environment (the CI toy library, or the default Zotero location in the user's home directory).
+    /// Override for the Zotero library directory. When `None`, the default Zotero location in
+    /// the user's home directory is used.
     pub(crate) library_path: Option<PathBuf>,
 }
 
