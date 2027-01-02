@@ -820,14 +820,6 @@ async fn handle_batch_check_status_cmd(ctx: &mut Context) -> Result<(), CLIError
 
     // Get a list of batches
     let batch_dir = get_state_dir()?.join("batches");
-    if !batch_dir.exists() {
-        ctx.emit(EngineEvent::Warning {
-            message: "No batches have been submitted. Try `/batch create` to submit one.\n".into(),
-        })
-        .await?;
-        return Ok(());
-    }
-
     let batch_ids = batch_seq_ids()?;
     if batch_ids.is_empty() {
         ctx.emit(EngineEvent::Text {
@@ -843,7 +835,7 @@ async fn handle_batch_check_status_cmd(ctx: &mut Context) -> Result<(), CLIError
     if invalid_count > 0 && !pending_batches.is_empty() {
         ctx.emit(EngineEvent::Warning {
             message: format!(
-                "{invalid_count} batch file{} could not be parsed and may be corrupted.\n",
+                "{invalid_count} batch file{} could not be read or parsed and may be corrupted.\n",
                 if invalid_count == 1 { "" } else { "s" }
             ),
         })
@@ -854,7 +846,7 @@ async fn handle_batch_check_status_cmd(ctx: &mut Context) -> Result<(), CLIError
         0 => {
             ctx.emit(EngineEvent::Warning {
                 message: format!(
-                    "No valid batches were found ({invalid_count} batch file{} failed to parse). Your state directory may have been corrupted.\n",
+                    "No valid batches were found ({invalid_count} batch file{} could not be read or parsed). Your state directory may have been corrupted.\n",
                     if invalid_count == 1 { "" } else { "s" }
                 ),
             })
@@ -1439,11 +1431,12 @@ mod tests {
             async {
                 let mut ctx = create_test_context(vec![]);
 
-                let (result, events) = capture_events(&mut ctx, handle_batch_check_status_cmd).await;
+                let (result, events) =
+                    capture_events(&mut ctx, handle_batch_check_status_cmd).await;
                 assert!(result.is_ok());
                 assert!(events.iter().any(|event| matches!(
                     event,
-                    EngineEvent::Warning { message } if message.contains("No batches have been submitted")
+                    EngineEvent::Text { message } if message.contains("No pending batches")
                 )));
             },
         )

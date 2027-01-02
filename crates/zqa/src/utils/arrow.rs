@@ -488,7 +488,7 @@ mod tests {
         let config = get_config();
 
         // Isolate this test: pin the store to a temp DB URI and read the toy library shipped in
-        // `assets/`, so it touches no process-global `LANCEDB_URI`/`CI` state and is parallel-safe.
+        // `assets/`, so it touches no process-global `LANCEDB_URI` state and is parallel-safe.
         let library_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("assets")
             .join("Zotero");
