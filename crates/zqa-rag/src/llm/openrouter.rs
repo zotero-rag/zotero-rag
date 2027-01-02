@@ -2,7 +2,6 @@
 //! module includes support for text generation only.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
 
 use http::HeaderMap;
 use serde::{Deserialize, Serialize};
@@ -201,9 +200,11 @@ struct OpenRouterCompletionTokensDetails {
 #[derive(Copy, Clone, Serialize, Deserialize)]
 struct OpenRouterPromptTokensDetails {
     /// Tokens written to cache. Only returned for models with explicit caching and cache write pricing.
-    cache_write_tokens: u32,
+    #[serde(default)]
+    cache_write_tokens: Option<u32>,
     /// Cached prompt tokens
-    cached_tokens: u32,
+    #[serde(default)]
+    cached_tokens: Option<u32>,
 }
 
 /// Token usage statistics returned by the OpenRouter API
@@ -218,9 +219,6 @@ struct OpenRouterUsageStats {
     completion_tokens: u32,
     /// Detailed completion token usage
     completion_tokens_details: Option<OpenRouterCompletionTokensDetails>,
-    /// Total token usage. Includes reasoning tokens
-    total_tokens: u32,
-    cost: Option<f32>,
 }
 
 impl From<OpenRouterUsageStats> for ModelUsage {
@@ -229,8 +227,12 @@ impl From<OpenRouterUsageStats> for ModelUsage {
             input_tokens: val.prompt_tokens,
             input_cache_written: val
                 .prompt_tokens_details
-                .map_or(0, |p| p.cache_write_tokens),
-            input_cache_read: val.prompt_tokens_details.map_or(0, |p| p.cached_tokens),
+                .and_then(|p| p.cache_write_tokens)
+                .unwrap_or_default(),
+            input_cache_read: val
+                .prompt_tokens_details
+                .and_then(|p| p.cached_tokens)
+                .unwrap_or_default(),
             reasoning_tokens: val
                 .completion_tokens_details
                 .and_then(|p| p.reasoning_tokens)
@@ -289,30 +291,20 @@ struct OpenRouterResponseMessage {
 struct OpenRouterResponseChoices {
     /// The model response and related metadata
     message: OpenRouterResponseMessage,
-    /// For multiple responses, a mapping to log-probabilities
-    logprobs: Option<HashMap<String, f64>>,
     /// Finish reason, usually "stop", though it might indicate token limit
-    finish_reason: String,
-    /// Index of the message
-    index: usize,
+    #[serde(default)]
+    finish_reason: Option<String>,
 }
 
 /// Response from the OpenRouter API
 /// * `content` - The content blocks in the response
 #[derive(Clone, Serialize, Deserialize)]
 struct OpenRouterResponse {
-    /// Unique identifier for the response
-    id: String,
     /// The model that generated the response
     model: String,
-    /// The model provider (e.g., "OpenAI")
-    provider: String,
-    /// The type of this message; we expect it to be "chat.completion"
-    object: String,
-    /// Timestamp this object was created
-    created: u64,
     /// Token usage statistics
-    usage: OpenRouterUsageStats,
+    #[serde(default)]
+    usage: Option<OpenRouterUsageStats>,
     /// Model response choices
     choices: Vec<OpenRouterResponseChoices>,
 }
@@ -501,7 +493,7 @@ impl<T: HttpClient> AgenticClient for OpenRouterClient<T> {
             config.max_retries,
         )
         .await?;
-        let usage = vec![response.usage.into()];
+        let usage = vec![response.usage.map_or_else(ModelUsage::default, Into::into)];
         let choice = response.choices.into_iter().next().ok_or_else(|| {
             LLMError::DeserializationError("OpenRouter response contained no choices".to_string())
         })?;
@@ -585,19 +577,13 @@ mod tests {
 
         // Create a proper OpenRouterResponse that matches the structure we expect to deserialize
         let mock_response = OpenRouterResponse {
-            id: String::from("test"),
             model: String::from("openai/gpt-5.2"),
-            provider: String::from("OpenAI"),
-            object: String::from("chat.completion"),
-            created: 1000,
-            usage: OpenRouterUsageStats {
+            usage: Some(OpenRouterUsageStats {
                 prompt_tokens: 14,
                 completion_tokens: 163,
-                total_tokens: 177,
                 completion_tokens_details: None,
                 prompt_tokens_details: None,
-                cost: None,
-            },
+            }),
             choices: vec![OpenRouterResponseChoices {
                 message: OpenRouterResponseMessage {
                     role: MessageRole::Assistant,
@@ -608,9 +594,7 @@ mod tests {
                     reasoning_details: None,
                     reasoning_content: None,
                 },
-                finish_reason: String::from("stop"),
-                logprobs: Some(HashMap::new()),
-                index: 0,
+                finish_reason: Some(String::from("stop")),
             }],
         };
 
@@ -621,14 +605,9 @@ mod tests {
         };
 
         let request = ChatRequest {
-            chat_history: Vec::new(),
             max_tokens: Some(1024),
             message: "Hello!".to_owned(),
-            system_prompt: None,
-            reasoning: None,
-            tools: None,
-            on_event: None,
-            tool_iteration_limit: None,
+            ..ChatRequest::default()
         };
 
         let res = mock_client.send_message(&request).await;
@@ -643,6 +622,62 @@ mod tests {
             test_eq!(text, "Hi there! How can I help you today?");
         } else {
             panic!("Expected Text content type");
+        }
+
+        // Optional or nullable response fields (cache token details, finish_reason, usage,
+        // provider, and object-shaped logprobs) must not fail deserialization.
+        let msg = serde_json::json!({"role": "assistant", "content": "ok"});
+        let with_details = |details: serde_json::Value| {
+            serde_json::json!({
+                "model": "moonshotai/kimi-k3",
+                "usage": {"prompt_tokens": 10, "completion_tokens": 4, "prompt_tokens_details": details},
+                "choices": [{"message": msg, "finish_reason": "stop"}]
+            })
+        };
+        for (body, expected_input, expected_cache_read, expected_cache_write) in [
+            (
+                with_details(serde_json::json!({"cached_tokens": 2})),
+                10,
+                2,
+                0,
+            ),
+            (
+                with_details(
+                    serde_json::json!({"cached_tokens": null, "cache_write_tokens": null}),
+                ),
+                10,
+                0,
+                0,
+            ),
+            (
+                with_details(serde_json::json!({"cache_write_tokens": 5})),
+                10,
+                0,
+                5,
+            ),
+            (with_details(serde_json::json!({})), 10, 0, 0),
+            (
+                serde_json::json!({
+                    "model": "moonshotai/kimi-k3",
+                    "choices": [{"message": msg, "finish_reason": null, "logprobs": {"content": []}}]
+                }),
+                0,
+                0,
+                0,
+            ),
+        ] {
+            let client = OpenRouterClient {
+                client: MockHttpClient::new(body),
+                config: crate::config::OpenRouterConfig::default(),
+            };
+            let res = client.send_message(&request).await;
+            test_ok!(res);
+            let res = res.unwrap();
+            test_eq!(res.text(), "ok");
+            let usage = res.total_usage();
+            test_eq!(usage.input_tokens, expected_input);
+            test_eq!(usage.input_cache_read, expected_cache_read);
+            test_eq!(usage.input_cache_written, expected_cache_write);
         }
     }
 
@@ -711,19 +746,13 @@ mod tests {
         dotenv().ok();
 
         let tool_call_response = OpenRouterResponse {
-            id: "resp-1".into(),
             model: "openai/gpt-5.2".into(),
-            provider: "OpenAI".into(),
-            object: "chat.completion".into(),
-            created: 0,
-            usage: OpenRouterUsageStats {
+            usage: Some(OpenRouterUsageStats {
                 prompt_tokens: 10,
                 completion_tokens: 5,
-                total_tokens: 15,
                 completion_tokens_details: None,
                 prompt_tokens_details: None,
-                cost: None,
-            },
+            }),
             choices: vec![OpenRouterResponseChoices {
                 message: OpenRouterResponseMessage {
                     role: MessageRole::Assistant,
@@ -741,25 +770,17 @@ mod tests {
                     reasoning_details: None,
                     reasoning_content: None,
                 },
-                finish_reason: "tool_calls".into(),
-                logprobs: None,
-                index: 0,
+                finish_reason: Some("tool_calls".into()),
             }],
         };
         let text_response = OpenRouterResponse {
-            id: "resp-2".into(),
             model: "openai/gpt-5.2".into(),
-            provider: "OpenAI".into(),
-            object: "chat.completion".into(),
-            created: 0,
-            usage: OpenRouterUsageStats {
+            usage: Some(OpenRouterUsageStats {
                 prompt_tokens: 20,
                 completion_tokens: 8,
-                total_tokens: 28,
                 completion_tokens_details: None,
                 prompt_tokens_details: None,
-                cost: None,
-            },
+            }),
             choices: vec![OpenRouterResponseChoices {
                 message: OpenRouterResponseMessage {
                     role: MessageRole::Assistant,
@@ -770,9 +791,7 @@ mod tests {
                     reasoning_details: None,
                     reasoning_content: None,
                 },
-                finish_reason: "stop".into(),
-                logprobs: None,
-                index: 0,
+                finish_reason: Some("stop".into()),
             }],
         };
 
@@ -898,20 +917,16 @@ mod tests {
             {"type": "reasoning.text", "text": "Thinking hard.", "signature": "opaque signature"},
             {"type": "reasoning.encrypted", "data": "opaque data", "provider_extra": 42}
         ]);
-        let usage = || OpenRouterUsageStats {
-            prompt_tokens: 10,
-            completion_tokens: 5,
-            total_tokens: 15,
-            completion_tokens_details: None,
-            prompt_tokens_details: None,
-            cost: None,
+        let usage = || {
+            Some(OpenRouterUsageStats {
+                prompt_tokens: 10,
+                completion_tokens: 5,
+                completion_tokens_details: None,
+                prompt_tokens_details: None,
+            })
         };
         let tool_call_response = OpenRouterResponse {
-            id: "resp-1".into(),
             model: "openai/gpt-5.2".into(),
-            provider: "OpenAI".into(),
-            object: "chat.completion".into(),
-            created: 0,
             usage: usage(),
             choices: vec![OpenRouterResponseChoices {
                 message: OpenRouterResponseMessage {
@@ -930,9 +945,7 @@ mod tests {
                     reasoning_details: Some(reasoning_details.clone()),
                     reasoning_content: None,
                 },
-                finish_reason: "tool_calls".into(),
-                logprobs: None,
-                index: 0,
+                finish_reason: Some("tool_calls".into()),
             }],
         };
         let text_response = OpenRouterResponse {
@@ -946,14 +959,10 @@ mod tests {
                     reasoning_details: None,
                     reasoning_content: None,
                 },
-                finish_reason: "stop".into(),
-                logprobs: None,
-                index: 0,
+                finish_reason: Some("stop".into()),
             }],
             ..tool_call_response.clone()
         };
-        let mut text_response = text_response;
-        text_response.id = "resp-2".into();
 
         let tool = MockTool {
             call_count: Arc::new(Mutex::new(0)),

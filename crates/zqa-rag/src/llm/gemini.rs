@@ -176,7 +176,10 @@ fn gemini_thinking_level(model: &str, reasoning: &ReasoningConfig) -> Option<&'s
             // being a "version" number, since Helium for some reason uses `gemini-helium`; since
             // there are only three such models, we'll use hard-coded values for now.
             // TODO: Based on future model strings, update this.
-            if ["helium", "neon"].into_iter().any(|m| model.contains(m)) {
+            if ["helium", "hydrogen", "neon"]
+                .into_iter()
+                .any(|m| model.contains(m))
+            {
                 Some("xhigh")
             } else {
                 Some("high")
@@ -489,7 +492,12 @@ impl<T: HttpClient> AgenticClient for GeminiClient<T> {
             steps.retain(|step| *step != GeminiStep::Unsupported);
 
             let contents = map_response_to_chat_contents(&steps);
-            if status == "completed" && contents.is_empty() && attempt < max_retries {
+            let has_output = contents.iter().any(|content| match content {
+                ChatHistoryContent::Text(text) => !text.is_empty(),
+                ChatHistoryContent::ToolCallRequest(_) => true,
+                ChatHistoryContent::Reasoning(_) | ChatHistoryContent::ToolCallResponse(_) => false,
+            });
+            if status == "completed" && !has_output && attempt < max_retries {
                 // The model sometimes finishes a turn without any output; a new attempt usually
                 // produces one. Truncated or cancelled turns are not retried, since a retry under
                 // the same limits would likely end the same way.
@@ -503,7 +511,7 @@ impl<T: HttpClient> AgenticClient for GeminiClient<T> {
             if !matches!(
                 status.as_str(),
                 "completed" | "requires_action" | "incomplete"
-            ) || contents.is_empty()
+            ) || !has_output
             {
                 return Err(LLMError::GenerationError {
                     provider: "Gemini",
@@ -603,8 +611,9 @@ mod tests {
             ("gemini-3.1-pro-preview", None, None, Some("high")),
             // Gemini 4 Carbon does not support xhigh...
             ("gemini-4-carbon", Some("xhigh"), None, Some("high")),
-            // ...but Neon and Helium do!
+            // ...but Neon, Hydrogen, and Helium do!
             ("gemini-4-neon", Some("xhigh"), None, Some("xhigh")),
+            ("gemini-4-hydrogen", Some("xhigh"), None, Some("xhigh")),
             ("gemini-helium", Some("xhigh"), None, Some("xhigh")),
             ("gemini-helium", None, Some(32_001), Some("xhigh")),
         ] {
@@ -915,6 +924,10 @@ mod tests {
         for steps in [
             serde_json::json!([]),
             serde_json::json!([{"type": "model_output", "content": []}]),
+            serde_json::json!([{"type": "model_output", "content": [{"type": "text", "text": ""}]}]),
+            serde_json::json!([
+                {"type": "thought", "summary": [{"type": "text", "text": "Thinking..."}]}
+            ]),
         ] {
             let mut response: serde_json::Value = serde_json::from_str(FAILED_RESPONSE).unwrap();
             response["status"] = "completed".into();
@@ -952,6 +965,12 @@ mod tests {
             (
                 "incomplete",
                 Some(serde_json::json!([{"type": "model_output", "content": []}])),
+            ),
+            (
+                "incomplete",
+                Some(serde_json::json!([
+                    {"type": "thought", "summary": [{"type": "text", "text": "Thinking..."}]}
+                ])),
             ),
         ] {
             let mut response: serde_json::Value = serde_json::from_str(FAILED_RESPONSE).unwrap();
@@ -1006,11 +1025,9 @@ mod tests {
         let text_segments_cb = Arc::clone(&text_segments);
 
         let request = ChatRequest {
-            chat_history: Vec::new(),
             max_tokens: Some(1024),
             message: "Test".into(),
             system_prompt: Some("Follow the system instructions.".into()),
-            reasoning: None,
             tools: Some(&[Box::new(tool)]),
             on_event: Some(Arc::new(move |event| match event {
                 AgentEvent::ToolCall { .. } => *tool_call_count_cb.lock().unwrap() += 1,
@@ -1019,12 +1036,17 @@ mod tests {
             })),
             // The second turn is the last, which forbids tool calls.
             tool_iteration_limit: Some(2),
+            ..ChatRequest::default()
         };
 
         let failed_response: serde_json::Value = serde_json::from_str(FAILED_RESPONSE).unwrap();
-        // A turn that completes without any output is retried like a failed one.
+        // A turn that completes without answer text or tool calls (even with a thought summary)
+        // is retried like a failed one.
         let mut empty_response = failed_response.clone();
         empty_response["status"] = "completed".into();
+        empty_response["steps"] = serde_json::json!([
+            {"type": "thought", "summary": [{"type": "text", "text": "Abandoned thought."}]}
+        ]);
         let http_client = RecordingSequentialMockHttpClient::new([
             failed_response,
             tool_call_response,

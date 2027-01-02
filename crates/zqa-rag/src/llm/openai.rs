@@ -176,11 +176,15 @@ impl OpenAIReasoning {
     // TODO: We might want something more intricate here in the future, such as we do for Anthropic
     // (or even something like Gemini); for example, ZOT-185 might eventually benefit from
     // [Persistent Reasoning](https://developers.openai.com/api/docs/guides/persistent-reasoning).
-    /// Preserve explicit effort settings and adapt only budget-derived levels to `model`.
+    /// Preserve explicit effort settings except `"none"` on models that reject it, and adapt
+    /// budget-derived levels to `model`.
     fn from_config(model: &str, config: &ReasoningConfig) -> Self {
-        let effort = match (&config.effort, config.max_tokens) {
-            (Some(effort), _) => effort.clone(),
-            (None, Some(budget)) => budget_effort(model, budget).to_string(),
+        let effort = match (config.effort.as_deref(), config.max_tokens) {
+            (Some("none"), _) => adapt_effort(model, ReasoningEffort::None).to_string(),
+            (Some(effort), _) => effort.to_owned(),
+            (None, Some(budget)) => {
+                adapt_effort(model, ReasoningEffort::from_budget(budget)).to_string()
+            }
             (None, None) => DEFAULT_OPENAI_REASONING_EFFORT.into(),
         };
 
@@ -191,12 +195,13 @@ impl OpenAIReasoning {
     }
 }
 
-/// Map a token budget to a reasoning effort. For unknown families, stick to `low` through `high`.
-/// See the effort ranges for [GPT-5](https://developers.openai.com/api/docs/models/gpt-5),
+/// Adapt a reasoning effort to the range `model` accepts. For unknown families, stick to `low`
+/// through `high`. See the effort ranges for
+/// [GPT-5](https://developers.openai.com/api/docs/models/gpt-5),
 /// [GPT-5.1](https://developers.openai.com/api/docs/models/gpt-5.1),
 /// [GPT-5.2](https://developers.openai.com/api/docs/models/gpt-5.2) and
 /// [GPT-6](https://developers.openai.com/api/docs/guides/reasoning#reasoning-effort).
-fn budget_effort(model: &str, budget: u32) -> ReasoningEffort {
+fn adapt_effort(model: &str, effort: ReasoningEffort) -> ReasoningEffort {
     let lower = model.to_ascii_lowercase();
 
     // Fine-tuned model IDs embed the base model in `ft:<model>:<organization>:...`.
@@ -211,9 +216,10 @@ fn budget_effort(model: &str, budget: u32) -> ReasoningEffort {
         .strip_prefix("gpt-5.")
         .and_then(|s| s.split('-').next()?.parse::<u32>().ok());
     let gpt6 = model.starts_with("gpt-6");
+    let gpt6_supports_none = gpt6 && (model.contains("-luna") || model.contains("-terra"));
     let supports_xhigh = gpt6 || minor.is_some_and(|v| v >= 2);
 
-    match ReasoningEffort::from_budget(budget) {
+    match effort {
         // GPT-5 Pro accepts only `high`, even for small budgets.
         _ if gpt5 && pro => ReasoningEffort::High,
 
@@ -226,10 +232,11 @@ fn budget_effort(model: &str, budget: u32) -> ReasoningEffort {
             ReasoningEffort::Medium
         }
 
-        // GPT-5 starts at `minimal`. GPT-5.1 and later 5.x models allow `none` but skip
-        // `minimal`, so the smallest positive budget gets `low`.
+        // GPT-5 starts at `minimal`. GPT-5.1+ and GPT-6 Luna/Terra allow `none` but skip
+        // `minimal`, so the smallest positive budget gets `low`. Other GPT-6 and o-series models
+        // reject `none` and start at `low`.
         ReasoningEffort::None | ReasoningEffort::Minimal if gpt5 => ReasoningEffort::Minimal,
-        ReasoningEffort::None if minor.is_some() => ReasoningEffort::None,
+        ReasoningEffort::None if minor.is_some() || gpt6_supports_none => ReasoningEffort::None,
         ReasoningEffort::None | ReasoningEffort::Minimal => ReasoningEffort::Low,
         effort => effort,
     }
@@ -692,6 +699,13 @@ mod tests {
             ("gpt-5.1", None, Some(0), "none"),
             ("gpt-5.1", None, Some(2048), "low"),
             ("gpt-6.2-sol", None, Some(0), "low"),
+            ("gpt-6.2-sol", Some("none"), None, "low"),
+            ("gpt-6-luna", Some("none"), None, "none"),
+            ("gpt-6-luna", None, Some(0), "none"),
+            ("gpt-6.1-terra", Some("none"), None, "none"),
+            ("gpt-5", Some("none"), None, "minimal"),
+            ("gpt-5.2-pro", Some("none"), None, "medium"),
+            ("o4-mini", Some("none"), None, "low"),
             ("gpt-6.2-sol", None, Some(32_000), "xhigh"),
             ("gpt-6.2-sol", None, Some(32_001), "max"),
             ("gpt-5.1", None, None, "high"),

@@ -128,17 +128,20 @@ fn parse_model_name(model: &str) -> Option<(&'static str, (u32, u32))> {
         .enumerate()
         .find_map(|(i, t)| FAMILIES.into_iter().find(|f| f == t).map(|f| (i, f)))?;
 
-    let version = |a: usize, b: usize| {
-        Some((
-            tokens.get(a)?.parse::<u32>().ok()?,
-            tokens.get(b)?.parse::<u32>().ok()?,
-        ))
+    let parse_version_part = |idx: usize| {
+        let token = *tokens.get(idx)?;
+        // Ignore 8-digit YYYYMMDD date suffixes (e.g. "claude-sonnet-4-20250514").
+        if token.len() == 8 {
+            return None;
+        }
+        token.parse::<u32>().ok()
     };
+    let version = |a: usize, b: usize| Some((parse_version_part(a)?, parse_version_part(b)?));
     let version = i
         .checked_sub(2)
         .and_then(|j| version(j, j + 1))
         .or_else(|| version(i + 1, i + 2))
-        .or_else(|| tokens.get(i + 1)?.parse::<u32>().ok().map(|m| (m, 0)))?;
+        .or_else(|| parse_version_part(i + 1).map(|m| (m, 0)))?;
 
     Some((family, version))
 }
@@ -237,6 +240,10 @@ pub(crate) fn make_thinking_config(
     match reasoning.effort.as_deref() {
         Some("minimal") => reasoning.effort = Some(ReasoningEffort::Low.to_string()),
         Some("none") => reasoning.effort = None,
+        // Claude 4.6 models support `max` but not `xhigh`.
+        Some("xhigh") if parse_model_name(model).is_some_and(|(_, v)| v == (4, 6)) => {
+            reasoning.effort = Some(ReasoningEffort::High.to_string());
+        }
         _ => {}
     }
 
@@ -671,7 +678,7 @@ mod tests {
         AnthropicClient, AnthropicRedactedThinkingResponseContent, AnthropicResponse,
         AnthropicResponseContent, AnthropicThinkingResponseContent,
         AnthropicToolUseResponseContent, AnthropicUsageStats, make_thinking_config,
-        supports_adaptive_thinking,
+        parse_model_name, supports_adaptive_thinking,
     };
     use crate::config::AnthropicConfig;
     use crate::constants::{DEFAULT_ANTHROPIC_MODEL, DEFAULT_MAX_RETRIES};
@@ -739,11 +746,21 @@ mod tests {
             "claude-opus-4-1",
             "claude-opus-4",
             "claude-sonnet-4",
+            "claude-sonnet-4-20250514",
+            "claude-opus-4-20250514",
             "claude-haiku-4-5",
             "claude-3-7-sonnet",
         ] {
             assert!(!supports_adaptive_thinking(model), "{model}");
         }
+        test_eq!(
+            parse_model_name("claude-sonnet-4-20250514"),
+            Some(("sonnet", (4, 0)))
+        );
+        test_eq!(
+            parse_model_name("claude-opus-5-20260724"),
+            Some(("opus", (5, 0)))
+        );
     }
 
     #[test]
@@ -774,6 +791,24 @@ mod tests {
         assert!(thinking.get("budget_tokens").is_none());
         let output_config = serde_json::to_value(output_config).unwrap();
         test_eq!(output_config["effort"].as_str(), Some("low"));
+
+        // Claude 4.6 models do not support `xhigh`, so map it to `high` while preserving `max`.
+        for (model, effort, max_tokens, expected) in [
+            ("claude-opus-4-6", Some("xhigh"), None, "high"),
+            ("claude-sonnet-4-6", Some("xhigh"), None, "high"),
+            ("claude-opus-4-6", None, Some(20_000), "high"),
+            ("claude-opus-4-6", Some("max"), None, "max"),
+            ("claude-opus-4-7", Some("xhigh"), None, "xhigh"),
+        ] {
+            let reasoning = ReasoningConfig {
+                max_tokens,
+                effort: effort.map(str::to_owned),
+                summary: None,
+            };
+            let (_, output_config) = make_thinking_config(model, Some(&reasoning));
+            let output_config = serde_json::to_value(output_config).unwrap();
+            test_eq!(output_config["effort"].as_str(), Some(expected));
+        }
     }
 
     #[test]
@@ -836,9 +871,11 @@ mod tests {
             let output_config = serde_json::to_value(output_config).unwrap();
             test_eq!(output_config["effort"].as_str(), Some("low"));
         }
-        let (thinking, _) = make_thinking_config("claude-opus-5", None);
-        let thinking = serde_json::to_value(thinking).unwrap();
-        test_eq!(thinking["type"].as_str(), Some("disabled"));
+        for model in ["claude-opus-5", "claude-opus-5-20260724"] {
+            let (thinking, _) = make_thinking_config(model, None);
+            let thinking = serde_json::to_value(thinking).unwrap();
+            test_eq!(thinking["type"].as_str(), Some("disabled"));
+        }
     }
 
     fn content_block<'a>(
