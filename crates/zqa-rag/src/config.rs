@@ -274,8 +274,8 @@ impl LLMClientConfig {
     }
 }
 
-/// Provider configs for tests that call live APIs, with API keys and optional model or concurrency
-/// overrides read from the environment.
+/// Provider configs for tests that call live APIs, with API keys and optional model, dimension, or
+/// concurrency overrides read from the environment.
 ///
 /// The crate never reads the environment itself; callers pass configs explicitly. Live tests still
 /// need real keys (and, for Ollama, the server URL), and CI sets cheaper model overrides and
@@ -289,9 +289,13 @@ pub(crate) mod test_env {
         VoyageAIConfig,
     };
     use crate::constants::{
-        DEFAULT_COHERE_EMBEDDING_DIM, DEFAULT_COHERE_EMBEDDING_MODEL, DEFAULT_COHERE_RERANK_MODEL,
-        DEFAULT_MAX_CONCURRENT_REQUESTS, DEFAULT_MAX_RETRIES, DEFAULT_VOYAGE_EMBEDDING_DIM,
-        DEFAULT_VOYAGE_EMBEDDING_MODEL, DEFAULT_VOYAGE_RERANK_MODEL,
+        DEFAULT_ANTHROPIC_MODEL, DEFAULT_COHERE_EMBEDDING_DIM, DEFAULT_COHERE_EMBEDDING_MODEL,
+        DEFAULT_COHERE_RERANK_MODEL, DEFAULT_GEMINI_EMBEDDING_MODEL, DEFAULT_GEMINI_MODEL,
+        DEFAULT_MAX_CONCURRENT_REQUESTS, DEFAULT_MAX_RETRIES, DEFAULT_OLLAMA_BASE_URL,
+        DEFAULT_OLLAMA_EMBEDDING_DIM, DEFAULT_OLLAMA_EMBEDDING_MODEL, DEFAULT_OLLAMA_MODEL,
+        DEFAULT_OPENAI_EMBEDDING_DIM, DEFAULT_OPENAI_EMBEDDING_MODEL, DEFAULT_OPENAI_MODEL,
+        DEFAULT_OPENROUTER_MODEL, DEFAULT_VOYAGE_EMBEDDING_DIM, DEFAULT_VOYAGE_EMBEDDING_MODEL,
+        DEFAULT_VOYAGE_RERANK_MODEL,
     };
 
     /// Builds provider test configs from an environment lookup closure so unit tests can verify
@@ -305,41 +309,46 @@ pub(crate) mod test_env {
                 .filter(|value| !value.is_empty())
         }
 
+        fn or_default(&self, var: &str, default: &str) -> String {
+            self.non_empty(var).unwrap_or_else(|| default.into())
+        }
+
         fn api_key(&self, var: &str) -> String {
             self.non_empty(var).unwrap_or_default()
         }
 
-        fn max_concurrent_requests(&self) -> usize {
-            self.non_empty("MAX_CONCURRENT_REQUESTS")
+        fn positive_usize(&self, var: &str, default: usize) -> usize {
+            self.non_empty(var)
                 .and_then(|value| value.parse::<usize>().ok())
                 .filter(|&n| n > 0)
-                .unwrap_or(DEFAULT_MAX_CONCURRENT_REQUESTS)
+                .unwrap_or(default)
+        }
+
+        fn max_concurrent_requests(&self) -> usize {
+            self.positive_usize("MAX_CONCURRENT_REQUESTS", DEFAULT_MAX_CONCURRENT_REQUESTS)
         }
 
         fn anthropic(&self) -> AnthropicConfig {
-            let mut config = AnthropicConfig {
+            AnthropicConfig {
                 api_key: self.api_key("ANTHROPIC_API_KEY"),
+                model: self.or_default("ANTHROPIC_MODEL", DEFAULT_ANTHROPIC_MODEL),
                 ..AnthropicConfig::default()
-            };
-            if let Some(model) = self.non_empty("ANTHROPIC_MODEL") {
-                config.model = model;
             }
-            config
         }
 
         fn openai(&self) -> OpenAIConfig {
-            let mut config = OpenAIConfig {
+            OpenAIConfig {
                 api_key: self.api_key("OPENAI_API_KEY"),
+                model: self.or_default("OPENAI_MODEL", DEFAULT_OPENAI_MODEL),
+                embedding_model: self
+                    .or_default("OPENAI_EMBEDDING_MODEL", DEFAULT_OPENAI_EMBEDDING_MODEL),
+                embedding_dims: self.positive_usize(
+                    "OPENAI_EMBEDDING_DIMS",
+                    DEFAULT_OPENAI_EMBEDDING_DIM as usize,
+                ),
                 max_concurrent_requests: self.max_concurrent_requests(),
                 ..OpenAIConfig::default()
-            };
-            if let Some(model) = self.non_empty("OPENAI_MODEL") {
-                config.model = model;
             }
-            if let Some(embedding_model) = self.non_empty("OPENAI_EMBEDDING_MODEL") {
-                config.embedding_model = embedding_model;
-            }
-            config
         }
 
         fn gemini(&self) -> GeminiConfig {
@@ -348,58 +357,43 @@ pub(crate) mod test_env {
                 .or_else(|| self.non_empty("GOOGLE_API_KEY"))
                 .unwrap_or_default();
 
-            let mut config = GeminiConfig {
+            GeminiConfig {
                 api_key,
+                model: self.or_default("GEMINI_MODEL", DEFAULT_GEMINI_MODEL),
+                embedding_model: self
+                    .or_default("GEMINI_EMBEDDING_MODEL", DEFAULT_GEMINI_EMBEDDING_MODEL),
                 max_concurrent_requests: self.max_concurrent_requests(),
                 ..GeminiConfig::default()
-            };
-            if let Some(model) = self.non_empty("GEMINI_MODEL") {
-                config.model = model;
             }
-            if let Some(embedding_model) = self.non_empty("GEMINI_EMBEDDING_MODEL") {
-                config.embedding_model = embedding_model;
-            }
-            config
         }
 
         fn ollama(&self) -> OllamaConfig {
-            let mut config = OllamaConfig {
+            OllamaConfig {
+                base_url: self.or_default("OLLAMA_BASE_URL", DEFAULT_OLLAMA_BASE_URL),
+                model: self.or_default("OLLAMA_MODEL", DEFAULT_OLLAMA_MODEL),
+                embedding_model: self
+                    .or_default("OLLAMA_EMBEDDING_MODEL", DEFAULT_OLLAMA_EMBEDDING_MODEL),
+                embedding_dims: self
+                    .positive_usize("OLLAMA_EMBEDDING_DIMS", DEFAULT_OLLAMA_EMBEDDING_DIM),
                 max_concurrent_requests: self.max_concurrent_requests(),
                 ..OllamaConfig::default()
-            };
-            if let Some(base_url) = self.non_empty("OLLAMA_BASE_URL") {
-                config.base_url = base_url;
             }
-            if let Some(model) = self.non_empty("OLLAMA_MODEL") {
-                config.model = model;
-            }
-            if let Some(embedding_model) = self.non_empty("OLLAMA_EMBEDDING_MODEL") {
-                config.embedding_model = embedding_model;
-            }
-            config
         }
 
         fn openrouter(&self) -> OpenRouterConfig {
-            let mut config = OpenRouterConfig {
+            OpenRouterConfig {
                 api_key: self.api_key("OPENROUTER_API_KEY"),
+                model: self.or_default("OPENROUTER_MODEL", DEFAULT_OPENROUTER_MODEL),
                 ..OpenRouterConfig::default()
-            };
-            if let Some(model) = self.non_empty("OPENROUTER_MODEL") {
-                config.model = model;
             }
-            config
         }
 
         fn voyage(&self) -> VoyageAIConfig {
             VoyageAIConfig {
                 api_key: self.api_key("VOYAGE_AI_API_KEY"),
-                embedding_model: self
-                    .non_empty("VOYAGE_AI_MODEL")
-                    .unwrap_or_else(|| DEFAULT_VOYAGE_EMBEDDING_MODEL.into()),
+                embedding_model: self.or_default("VOYAGE_AI_MODEL", DEFAULT_VOYAGE_EMBEDDING_MODEL),
                 embedding_dims: DEFAULT_VOYAGE_EMBEDDING_DIM as usize,
-                reranker: self
-                    .non_empty("VOYAGE_AI_RERANKER")
-                    .unwrap_or_else(|| DEFAULT_VOYAGE_RERANK_MODEL.into()),
+                reranker: self.or_default("VOYAGE_AI_RERANKER", DEFAULT_VOYAGE_RERANK_MODEL),
                 max_concurrent_requests: self.max_concurrent_requests(),
                 max_retries: DEFAULT_MAX_RETRIES,
             }
@@ -408,13 +402,9 @@ pub(crate) mod test_env {
         fn cohere(&self) -> CohereConfig {
             CohereConfig {
                 api_key: self.api_key("COHERE_API_KEY"),
-                embedding_model: self
-                    .non_empty("COHERE_MODEL")
-                    .unwrap_or_else(|| DEFAULT_COHERE_EMBEDDING_MODEL.into()),
+                embedding_model: self.or_default("COHERE_MODEL", DEFAULT_COHERE_EMBEDDING_MODEL),
                 embedding_dims: DEFAULT_COHERE_EMBEDDING_DIM as usize,
-                reranker: self
-                    .non_empty("COHERE_RERANKER")
-                    .unwrap_or_else(|| DEFAULT_COHERE_RERANK_MODEL.into()),
+                reranker: self.or_default("COHERE_RERANKER", DEFAULT_COHERE_RERANK_MODEL),
                 max_concurrent_requests: self.max_concurrent_requests(),
                 max_retries: DEFAULT_MAX_RETRIES,
             }
@@ -431,7 +421,7 @@ pub(crate) mod test_env {
     }
 
     /// An OpenAI config using `OPENAI_API_KEY` and optional `OPENAI_MODEL`,
-    /// `OPENAI_EMBEDDING_MODEL`, and `MAX_CONCURRENT_REQUESTS`.
+    /// `OPENAI_EMBEDDING_MODEL`, `OPENAI_EMBEDDING_DIMS`, and `MAX_CONCURRENT_REQUESTS`.
     pub(crate) fn openai() -> OpenAIConfig {
         EnvConfig(env_lookup).openai()
     }
@@ -443,8 +433,9 @@ pub(crate) mod test_env {
         EnvConfig(env_lookup).gemini()
     }
 
-    /// An Ollama config using `OLLAMA_BASE_URL`, `OLLAMA_MODEL`, `OLLAMA_EMBEDDING_MODEL`, and
-    /// `MAX_CONCURRENT_REQUESTS` where set and non-empty, and the defaults otherwise.
+    /// An Ollama config using `OLLAMA_BASE_URL`, `OLLAMA_MODEL`, `OLLAMA_EMBEDDING_MODEL`,
+    /// `OLLAMA_EMBEDDING_DIMS`, and `MAX_CONCURRENT_REQUESTS` where set and non-empty, and the
+    /// defaults otherwise.
     pub(crate) fn ollama() -> OllamaConfig {
         EnvConfig(env_lookup).ollama()
     }
@@ -474,10 +465,10 @@ pub(crate) mod test_env {
             DEFAULT_ANTHROPIC_MODEL, DEFAULT_COHERE_EMBEDDING_DIM, DEFAULT_COHERE_EMBEDDING_MODEL,
             DEFAULT_COHERE_RERANK_MODEL, DEFAULT_GEMINI_EMBEDDING_DIM,
             DEFAULT_GEMINI_EMBEDDING_MODEL, DEFAULT_GEMINI_MODEL, DEFAULT_MAX_CONCURRENT_REQUESTS,
-            DEFAULT_OLLAMA_BASE_URL, DEFAULT_OLLAMA_EMBEDDING_MODEL, DEFAULT_OLLAMA_MODEL,
-            DEFAULT_OPENAI_EMBEDDING_DIM, DEFAULT_OPENAI_EMBEDDING_MODEL, DEFAULT_OPENAI_MODEL,
-            DEFAULT_OPENROUTER_MODEL, DEFAULT_VOYAGE_EMBEDDING_DIM, DEFAULT_VOYAGE_EMBEDDING_MODEL,
-            DEFAULT_VOYAGE_RERANK_MODEL,
+            DEFAULT_OLLAMA_BASE_URL, DEFAULT_OLLAMA_EMBEDDING_DIM, DEFAULT_OLLAMA_EMBEDDING_MODEL,
+            DEFAULT_OLLAMA_MODEL, DEFAULT_OPENAI_EMBEDDING_DIM, DEFAULT_OPENAI_EMBEDDING_MODEL,
+            DEFAULT_OPENAI_MODEL, DEFAULT_OPENROUTER_MODEL, DEFAULT_VOYAGE_EMBEDDING_DIM,
+            DEFAULT_VOYAGE_EMBEDDING_MODEL, DEFAULT_VOYAGE_RERANK_MODEL,
         };
 
         fn env_config(vars: &[(&str, &str)]) -> EnvConfig<impl Fn(&str) -> Option<String> + use<>> {
@@ -513,15 +504,17 @@ pub(crate) mod test_env {
             assert_eq!(ollama.base_url, DEFAULT_OLLAMA_BASE_URL);
             assert_eq!(ollama.model, DEFAULT_OLLAMA_MODEL);
             assert_eq!(ollama.embedding_model, DEFAULT_OLLAMA_EMBEDDING_MODEL);
-            for concurrency in [
-                openai.max_concurrent_requests,
-                voyage.max_concurrent_requests,
-                cohere.max_concurrent_requests,
-                gemini.max_concurrent_requests,
-                ollama.max_concurrent_requests,
-            ] {
-                assert_eq!(concurrency, DEFAULT_MAX_CONCURRENT_REQUESTS);
-            }
+            assert_eq!(ollama.embedding_dims, DEFAULT_OLLAMA_EMBEDDING_DIM);
+            assert_eq!(
+                [
+                    openai.max_concurrent_requests,
+                    voyage.max_concurrent_requests,
+                    cohere.max_concurrent_requests,
+                    gemini.max_concurrent_requests,
+                    ollama.max_concurrent_requests,
+                ],
+                [DEFAULT_MAX_CONCURRENT_REQUESTS; 5]
+            );
         }
 
         #[test]
@@ -531,6 +524,7 @@ pub(crate) mod test_env {
                 ("ANTHROPIC_MODEL", ""),
                 ("OPENAI_MODEL", "   "),
                 ("OPENAI_EMBEDDING_MODEL", "\t"),
+                ("OPENAI_EMBEDDING_DIMS", "  "),
                 ("OPENROUTER_MODEL", " \n "),
                 ("VOYAGE_AI_MODEL", ""),
                 ("VOYAGE_AI_RERANKER", "  "),
@@ -541,32 +535,33 @@ pub(crate) mod test_env {
                 ("OLLAMA_BASE_URL", " "),
                 ("OLLAMA_MODEL", ""),
                 ("OLLAMA_EMBEDDING_MODEL", "  "),
+                ("OLLAMA_EMBEDDING_DIMS", "\t"),
                 ("MAX_CONCURRENT_REQUESTS", "   "),
             ]));
 
-            // Invalid or zero concurrency values fall back to default, and blank GEMINI_API_KEY
+            // Invalid or zero numeric values fall back to defaults, and blank GEMINI_API_KEY
             // falls back to GOOGLE_API_KEY.
             for invalid in ["0", "not-a-number"] {
                 let env = env_config(&[
                     ("MAX_CONCURRENT_REQUESTS", invalid),
+                    ("OPENAI_EMBEDDING_DIMS", invalid),
+                    ("OLLAMA_EMBEDDING_DIMS", invalid),
                     ("GEMINI_API_KEY", "  "),
                     ("GOOGLE_API_KEY", "google-fallback"),
                 ]);
-                assert_eq!(
-                    env.voyage().max_concurrent_requests,
-                    DEFAULT_MAX_CONCURRENT_REQUESTS
-                );
+                assert_defaults(&env);
                 assert_eq!(env.gemini().api_key, "google-fallback");
             }
 
-            // Non-empty overrides (including CI's cheap-model settings) are applied while keeping
-            // default embedding dimensions unchanged.
+            // Non-empty overrides (including CI's cheap-model settings and explicit embedding
+            // dimensions) are applied.
             let overridden = env_config(&[
                 ("ANTHROPIC_API_KEY", "ant-key"),
                 ("ANTHROPIC_MODEL", " claude-haiku-5-5 "),
                 ("OPENAI_API_KEY", "oai-key"),
                 ("OPENAI_MODEL", "gpt-6-luna"),
                 ("OPENAI_EMBEDDING_MODEL", "text-embedding-3-small"),
+                ("OPENAI_EMBEDDING_DIMS", "1536"),
                 ("OPENROUTER_API_KEY", "or-key"),
                 ("OPENROUTER_MODEL", "openai/gpt-6-luna"),
                 ("VOYAGE_AI_API_KEY", "voy-key"),
@@ -582,6 +577,7 @@ pub(crate) mod test_env {
                 ("OLLAMA_BASE_URL", "http://127.0.0.1:1234"),
                 ("OLLAMA_MODEL", "qwen3.5:0.8b"),
                 ("OLLAMA_EMBEDDING_MODEL", "nomic-embed-text"),
+                ("OLLAMA_EMBEDDING_DIMS", " 512 "),
                 ("MAX_CONCURRENT_REQUESTS", " 5 "),
             ]);
 
@@ -599,7 +595,7 @@ pub(crate) mod test_env {
             assert_eq!(openai.api_key, "oai-key");
             assert_eq!(openai.model, "gpt-6-luna");
             assert_eq!(openai.embedding_model, "text-embedding-3-small");
-            assert_eq!(openai.embedding_dims, DEFAULT_OPENAI_EMBEDDING_DIM as usize);
+            assert_eq!(openai.embedding_dims, 1536);
             assert_eq!(openrouter.api_key, "or-key");
             assert_eq!(openrouter.model, "openai/gpt-6-luna");
             assert_eq!(voyage.api_key, "voy-key");
@@ -617,15 +613,17 @@ pub(crate) mod test_env {
             assert_eq!(ollama.base_url, "http://127.0.0.1:1234");
             assert_eq!(ollama.model, "qwen3.5:0.8b");
             assert_eq!(ollama.embedding_model, "nomic-embed-text");
-            for concurrency in [
-                openai.max_concurrent_requests,
-                voyage.max_concurrent_requests,
-                cohere.max_concurrent_requests,
-                gemini.max_concurrent_requests,
-                ollama.max_concurrent_requests,
-            ] {
-                assert_eq!(concurrency, 5);
-            }
+            assert_eq!(ollama.embedding_dims, 512);
+            assert_eq!(
+                [
+                    openai.max_concurrent_requests,
+                    voyage.max_concurrent_requests,
+                    cohere.max_concurrent_requests,
+                    gemini.max_concurrent_requests,
+                    ollama.max_concurrent_requests,
+                ],
+                [5; 5]
+            );
         }
     }
 }
