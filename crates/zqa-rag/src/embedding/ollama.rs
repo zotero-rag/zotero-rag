@@ -224,7 +224,6 @@ mod tests {
         OllamaEmbeddingSuccessResponse,
     };
     use crate::config::OllamaConfig;
-    use crate::constants::DEFAULT_OLLAMA_EMBEDDING_DIM;
     use crate::embedding::common::EmbeddingApiResponse;
     use crate::http_client::{MockHttpClient, ReqwestClient};
 
@@ -400,7 +399,9 @@ mod tests {
             "A sixth string",
         ]);
 
-        let client = OllamaClient::<ReqwestClient>::with_config(crate::config::test_env::ollama());
+        let config = crate::config::test_env::ollama();
+        let expected_dims = config.embedding_dims as i32;
+        let client = OllamaClient::<ReqwestClient>::with_config(config);
         let embeddings = client.compute_embeddings_internal(Arc::new(array));
 
         test_ok!(embeddings);
@@ -408,6 +409,6 @@ mod tests {
         let embeddings = embeddings.unwrap();
         let vector = arrow_array::cast::as_fixed_size_list_array(&embeddings);
         test_eq!(vector.len(), 6);
-        test_eq!(vector.value_length(), DEFAULT_OLLAMA_EMBEDDING_DIM as i32);
+        test_eq!(vector.value_length(), expected_dims);
     }
 }

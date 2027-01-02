@@ -3,10 +3,13 @@ permissions:
   contents: read
 
 on:
+  # NOTE: maintainers, keep `paths` here in sync with `paths-ignore` in
+  # `.github/workflows/build.yml` so the required `build` check is always reported.
   pull_request:
     paths:
       - '**/*.md'
-      - 'zqa/**'
+      - 'crates/zqa/**'
+      - 'crates/zqa-gui/**'
 
 jobs:
  build:

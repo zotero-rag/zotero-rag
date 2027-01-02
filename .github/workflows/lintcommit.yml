@@ -7,8 +7,6 @@ concurrency:
   cancel-in-progress: true
 
 on:
-  push:
-    branches: [ "master" ]
   pull_request:
     branches: [ master ]
 
@@ -25,7 +23,6 @@ jobs:
       - name: Lint commit messages
         run: |
           ALLOWED_TYPES="build|ci|chore|docs|feat|fix|perf|refactor|revert|test|lint"
-          PATTERN="^(${ALLOWED_TYPES})(\([^)]+\))?!?: .+"
           FAILED=0
 
           while IFS= read -r subject; do
@@ -42,20 +39,13 @@ jobs:
             if ! echo "$subject" | grep -qP "^(${ALLOWED_TYPES})(\([^)]+\))?!?: .+"; then
               echo "ERROR: invalid commit message format: $subject"
               echo "       Expected: type(scope): description"
-              echo "       Allowed types: build, ci, chore, docs, feat, fix, perf, refactor, revert, test"
+              echo "       Allowed types: ${ALLOWED_TYPES//|/, }"
               FAILED=1
               continue
             fi
 
             # Extract description (everything after ': ')
             desc="${subject#*: }"
-
-            # Description must not be empty
-            if [ -z "$desc" ] || [ "$desc" = "$subject" ]; then
-              echo "ERROR: empty description: $subject"
-              FAILED=1
-              continue
-            fi
 
             # Description must not end with a period
             if echo "$desc" | grep -qP '\.$'; then

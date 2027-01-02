@@ -7,20 +7,20 @@ concurrency:
   cancel-in-progress: true
 
 on:
+  # NOTE: maintainers, keep `paths-ignore` here in sync with `paths` in
+  # `.github/workflows/build-dummy.yml` so the required `build` check is always reported.
   push:
     branches: [ "master" ]
     paths-ignore:
       - '**/*.md'
-      - 'zqa/**'
-      - 'zqa-gui/**'
-      - 'wiki/**'
+      - 'crates/zqa/**'
+      - 'crates/zqa-gui/**'
   pull_request:
     branches: [ "master" ]
     paths-ignore:
       - '**/*.md'
-      - 'zqa/**'
-      - 'zqa-gui/**'
-      - 'wiki/**'
+      - 'crates/zqa/**'
+      - 'crates/zqa-gui/**'
 
 env:
   CARGO_TERM_COLOR: always
@@ -63,6 +63,7 @@ jobs:
         COHERE_API_KEY: ${{ secrets.COHERE_API_KEY }}
         OPENROUTER_MODEL: openai/gpt-6-luna
         ANTHROPIC_MODEL: claude-haiku-5-5
+        OPENAI_MODEL: gpt-6-luna
         VOYAGE_AI_MODEL: voyage-4-lite
         OPENAI_EMBEDDING_MODEL: text-embedding-3-large
         MAX_CONCURRENT_REQUESTS: 5

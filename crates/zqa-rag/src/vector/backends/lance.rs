@@ -2048,7 +2048,10 @@ mod tests {
         let sample_texts: Vec<&str> = chunks.iter().take(3).map(|c| c.content.as_str()).collect();
         assert!(!sample_texts.is_empty(), "Need at least one chunk to embed");
 
-        let client = OpenAIClient::<ReqwestClient>::with_config(crate::config::test_env::openai());
+        let config = crate::config::test_env::openai();
+        let expected_dims = config.embedding_dims as i32;
+        let embedding_model = config.embedding_model.clone();
+        let client = OpenAIClient::<ReqwestClient>::with_config(config);
         let source: Arc<dyn arrow_array::Array> = Arc::new(StringArray::from(sample_texts.clone()));
         let embeddings = client.compute_source_embeddings(source);
 
@@ -2067,8 +2070,8 @@ mod tests {
         );
         assert_eq!(
             list_array.value_length(),
-            DEFAULT_OPENAI_EMBEDDING_DIM as i32,
-            "Embedding dimension mismatch — expected text-embedding-3-small size"
+            expected_dims,
+            "Embedding dimension mismatch: expected {expected_dims} for {embedding_model}"
         );
 
         for i in 0..list_array.len() {
