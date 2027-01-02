@@ -36,7 +36,8 @@ pub enum ChunkingStrategy {
     WholeDocument,
     /// Chunk by sections. Adjacent sections that fit within the limit together share a chunk, and
     /// a section longer than the limit is split into several chunks. Takes the maximum number of
-    /// characters (Unicode scalar values, not bytes or tokens) per chunk.
+    /// characters (Unicode scalar values, not bytes or tokens) per chunk. A budget of `0` is
+    /// treated as `1`.
     SectionBased(usize),
 }
 
@@ -60,7 +61,7 @@ impl Chunker {
     /// # Arguments
     ///
     /// * `text` - The content to chunk
-    /// * `budget` - The maximum number of *characters* per chunk. As noted by
+    /// * `budget` - The maximum number of *characters* per chunk (must be at least 1). As noted by
     ///   [`core::str::Chars`], a character corresponds to a Unicode scalar value, not a grapheme
     ///   cluster or a byte.
     /// * `start_chunk_id` - The starting index to use for each `chunk_id`.
@@ -132,6 +133,7 @@ impl Chunker {
                 }]
             }
             ChunkingStrategy::SectionBased(max_chars) => {
+                let max_chars = (*max_chars).max(1);
                 let text_len = self.content.text_content.len();
                 let mut sections: Vec<_> = self.content.sections.iter().collect();
                 sections.sort_by_key(|s| s.byte_index);
@@ -141,7 +143,7 @@ impl Chunker {
                     // Treat entire doc as one section and chunk by `max_chars`.
                     let chunks = Chunker::chunk_text(
                         &self.content.text_content,
-                        *max_chars,
+                        max_chars,
                         1,
                         0,
                         (1, self.content.page_count),
@@ -171,7 +173,7 @@ impl Chunker {
                 for i in 0..sections.len() {
                     let chars = text[section_start(i)..section_end(i)].chars().count();
 
-                    if i > run_first && run_chars + chars > *max_chars {
+                    if i > run_first && run_chars + chars > max_chars {
                         runs.push((run_first, i - 1));
                         run_first = i;
                         run_chars = 0;
@@ -205,7 +207,7 @@ impl Chunker {
 
                         let run_chunks = Chunker::chunk_text(
                             &text[byte_start..section_end(last)],
-                            *max_chars,
+                            max_chars,
                             running_count + 1,
                             byte_start,
                             (page_start, page_end),
@@ -461,6 +463,45 @@ mod tests {
         assert_eq!(chunks.len(), 1);
         assert_eq!(chunks[0].content, "a");
         assert_eq!(chunks[0].byte_range, (0, 1));
+
+        // A zero budget must be clamped to 1 rather than dividing by zero.
+        let chunks = Chunker::new(
+            create_simple_content("abc", 1),
+            ChunkingStrategy::SectionBased(0),
+        )
+        .chunk();
+        assert_eq!(chunks.len(), 3);
+        assert_eq!(chunks[0].content, "a");
+        assert_eq!(chunks[1].content, "b");
+        assert_eq!(chunks[2].content, "c");
+        assert_eq!(chunks[2].chunk_count, 3);
+
+        // Zero budget with section boundaries should also clamp safely.
+        let sections = vec![
+            SectionBoundary {
+                page_number: 1,
+                byte_index: 0,
+                level: 0,
+                parent_idx: None,
+                font_size: 14.0,
+            },
+            SectionBoundary {
+                page_number: 1,
+                byte_index: 2,
+                level: 0,
+                parent_idx: None,
+                font_size: 14.0,
+            },
+        ];
+        let chunks = Chunker::new(
+            create_content_with_sections("abc", sections, 1),
+            ChunkingStrategy::SectionBased(0),
+        )
+        .chunk();
+        assert_eq!(chunks.len(), 3);
+        assert_eq!(chunks[0].content, "a");
+        assert_eq!(chunks[1].content, "b");
+        assert_eq!(chunks[2].content, "c");
     }
 
     #[test]

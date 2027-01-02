@@ -26,7 +26,7 @@ pub(crate) fn from_cmmi(ch: u8) -> Option<Cow<'static, str>> {
         12 => Some(Cow::Borrowed("\\beta")),
         13 => Some(Cow::Borrowed("\\gamma")),
         14 => Some(Cow::Borrowed("\\delta")),
-        15 => Some(Cow::Borrowed("\\varepsilon")),
+        15 => Some(Cow::Borrowed("\\epsilon")),
         16 => Some(Cow::Borrowed("\\zeta")),
         17 => Some(Cow::Borrowed("\\eta")),
         18 => Some(Cow::Borrowed("\\theta")),
@@ -45,7 +45,7 @@ pub(crate) fn from_cmmi(ch: u8) -> Option<Cow<'static, str>> {
         31 => Some(Cow::Borrowed("\\chi")),
         32 => Some(Cow::Borrowed("\\psi")),
         33 => Some(Cow::Borrowed("\\omega")),
-        34 => Some(Cow::Borrowed("\\epsilon")),
+        34 => Some(Cow::Borrowed("\\varepsilon")),
         35 => Some(Cow::Borrowed("\\vartheta")),
         36 => Some(Cow::Borrowed("\\varpi")),
         37 => Some(Cow::Borrowed("\\varrho")),
@@ -72,6 +72,8 @@ mod tests {
     #[test]
     fn maps_common_cmmi_symbols() {
         assert_eq!(from_cmmi(11).as_deref(), Some("\\alpha"));
+        assert_eq!(from_cmmi(15).as_deref(), Some("\\epsilon"));
+        assert_eq!(from_cmmi(34).as_deref(), Some("\\varepsilon"));
         assert_eq!(from_cmmi(35).as_deref(), Some("\\vartheta"));
         assert_eq!(from_cmmi(b'@').as_deref(), Some("\\partial"));
         assert_eq!(from_cmmi(b'}').as_deref(), Some("\\wp"));

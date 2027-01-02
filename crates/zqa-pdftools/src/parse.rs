@@ -192,16 +192,15 @@ pub(crate) type PageID = (u32, u16);
 ///
 /// # Arguments
 ///
-/// * `y_history`: A slice of (position, font size) tuples where each `position` refers to an
+/// * `y_history` - A slice of `(position, y)` tuples where each `position` refers to a byte
 ///   index in `parsed`.
-/// * `parsed`: A mutable reference to a string that should be updated with sub/superscript
-///   markers.
+/// * `parsed` - The extracted text to inspect when computing sub/superscript marker edits.
 ///
 /// # Returns
 ///
 /// A list of `Edit`s to apply.
 #[must_use]
-fn get_script_marker_edits(y_history: &[(usize, f32)], parsed: &mut String) -> Vec<Edit> {
+fn get_script_marker_edits(y_history: &[(usize, f32)], parsed: &str) -> Vec<Edit> {
     let mut additions: Vec<Edit> = Vec::new();
     let mut i = y_history.len().saturating_sub(1);
     while i > 0 {
@@ -222,22 +221,17 @@ fn get_script_marker_edits(y_history: &[(usize, f32)], parsed: &mut String) -> V
         // ...and go in pairs. We can only collect the additions at this point, since they may
         // be overlapping.
         while j < i {
-            const BACKSLASH_ASCII: u8 = 92;
-
-            // The offset measures how much we need to shift the opening curly braces by. This
-            // is because while symbols are single characters in math fonts (such as CMEX),
-            // they expand to a longer string, so we account for the difference in lengths.
-            let offset = if parsed.as_bytes().get(y_history[j].0) == Some(&BACKSLASH_ASCII)
-                && let Some(space_pos) = parsed[y_history[j].0..].find(' ')
-            {
-                space_pos
-            } else {
-                0
-            };
+            let script_start = y_history[j].0;
+            let script_end = y_history[j + 1].0;
 
             // Keep the space that separates the script from the next word outside the braces.
-            let script_end = y_history[j + 1].0;
-            let closing_idx = script_end - usize::from(parsed[..script_end].ends_with(' '));
+            let closing_idx =
+                script_end - usize::from(parsed[script_start..script_end].ends_with(' '));
+            if closing_idx <= script_start {
+                j += 2;
+                continue;
+            }
+
             additions.push(Edit {
                 start: closing_idx,
                 end: closing_idx + 1,
@@ -246,8 +240,8 @@ fn get_script_marker_edits(y_history: &[(usize, f32)], parsed: &mut String) -> V
 
             // TODO: Refine the below rule.
             additions.push(Edit {
-                start: y_history[j].0 + offset,
-                end: y_history[j].0 + offset + 2, // both cases below have length 2
+                start: script_start,
+                end: script_start + 2, // both cases below have length 2
                 r#type: EditType::Insert(if y_history[j].1 > y_history[j_orig].1 {
                     "^{".into()
                 } else {
@@ -375,6 +369,53 @@ fn append_simple_hex(result: &mut String, hex: &[u8], mappings: Option<&CMap>, f
     }
 }
 
+/// Decode a hexadecimal string for a CID-keyed font using its `ToUnicode` CMap.
+///
+/// PDF whitespace between hexadecimal digits is ignored, and a short final four-digit CID group is
+/// padded with trailing zeros per ISO 32000-1:2008, Section 7.3.4.3, "Hexadecimal strings". Groups
+/// containing non-hexadecimal bytes are skipped.
+///
+/// # Arguments
+///
+/// * `result` - The extracted text buffer to append decoded text to.
+/// * `hex` - The raw bytes between the PDF hexadecimal string delimiters.
+/// * `mappings` - The font's parsed `ToUnicode` CMap.
+fn append_cid_hex(result: &mut String, hex: &[u8], mappings: &CMap) {
+    let mut decode_group = |mut group: [u8; 4]| {
+        if !group.iter().all(u8::is_ascii_hexdigit) {
+            log::warn!("Skipping non-hexadecimal group in CID-keyed text string");
+            return;
+        }
+        group.make_ascii_lowercase();
+        if let Ok(cid) = std::str::from_utf8(&group) {
+            if let Some(unicode) = mappings.get(cid) {
+                result.push_str(unicode);
+            } else {
+                log::warn!("CID {cid} not found in ToUnicode CMap");
+            }
+        }
+    };
+
+    let mut group = [b'0'; 4];
+    let mut len = 0;
+    for &byte in hex
+        .iter()
+        .filter(|&&b| !b.is_ascii_whitespace() && b != b'\0')
+    {
+        group[len] = byte;
+        len += 1;
+        if len == 4 {
+            decode_group(group);
+            len = 0;
+        }
+    }
+
+    if len > 0 {
+        group[len..].fill(b'0');
+        decode_group(group);
+    }
+}
+
 impl PdfParser {
     /// Creates a new parser with the given configuration
     ///
@@ -408,7 +449,6 @@ impl PdfParser {
     /// * `PdfError::PageFontError` if getting page fonts failed.
     /// * `PdfError::FontNotFound` if the font key does not exist.
     /// * `PdfError::EncodingError` if the font dictionary:
-    ///      * Has an /Encoding that could not be read
     ///      * Has a ToUnicode CMap that could not be read or deflated.
     ///      * Has a ToUnicode CMap without a `beginbfchar` or `endbfchar` marker.
     /// * `PdfError::InternalError` if the font dictionary:
@@ -697,17 +737,7 @@ impl PdfParser {
                     // CID-keyed font - process hex string
                     match &*font_encoding {
                         FontEncoding::CIDKeyed { mappings, .. } => {
-                            let hex_text = std::str::from_utf8(hex_str).unwrap_or("");
-                            let mut j = 0;
-                            while j + 4 <= hex_text.len() {
-                                let cid = hex_text[j..j + 4].to_lowercase();
-                                if let Some(unicode) = mappings.get(&cid) {
-                                    result += unicode;
-                                } else {
-                                    log::warn!("CID {cid} not found in ToUnicode CMap");
-                                }
-                                j += 4;
-                            }
+                            append_cid_hex(&mut result, hex_str, mappings);
                         }
                         FontEncoding::Simple { mappings, .. } => {
                             append_simple_hex(
@@ -1091,21 +1121,36 @@ impl PdfParser {
         }
 
         // Add edits for sub/super-script markers
-        let script_edits = get_script_marker_edits(&y_history, &mut parsed);
+        let script_edits = get_script_marker_edits(&y_history, &parsed);
         edits.extend_from_slice(&script_edits);
 
         apply_edits(&edits, &mut parsed, &mut tf_history);
 
-        let body_font_size = if compute_body_font_size && tf_history.len() > 1 {
-            Some(Into::<f32>::into(
-                tf_history
-                    .iter()
-                    .zip(tf_history.iter().skip(1))
-                    .map(|(a, b)| (a.font_size, b.byte_index.saturating_sub(a.byte_index)))
-                    .max_by_key(|f| f.1)
-                    .unwrap()
-                    .0,
-            ))
+        let body_font_size = if compute_body_font_size && !tf_history.is_empty() {
+            let mut totals: Vec<(OrderedFloat<f32>, usize)> = Vec::new();
+            for (idx, marker) in tf_history.iter().enumerate() {
+                let end = tf_history
+                    .get(idx + 1)
+                    .map_or(parsed.len(), |next| next.byte_index);
+                let len = parsed.get(marker.byte_index..end).map_or_else(
+                    || end.saturating_sub(marker.byte_index),
+                    |segment| segment.chars().count(),
+                );
+                if let Some((_, total)) = totals
+                    .iter_mut()
+                    .find(|(size, _)| *size == marker.font_size)
+                {
+                    *total += len;
+                } else {
+                    totals.push((marker.font_size, len));
+                }
+            }
+
+            totals
+                .into_iter()
+                .filter(|&(_, len)| len > 0)
+                .max_by_key(|&(_, len)| len)
+                .map(|(size, _)| Into::<f32>::into(size))
         } else {
             None
         };
@@ -1598,24 +1643,32 @@ mod tests {
 
         let content = content.unwrap().text_content;
         dbg!(&content);
-        for op in [r"\int", r"\sum", r"\infty"] {
+        for op in [r"\int", r"\sum", r"\infty", r"^{\infty}"] {
             assert!(content.contains(op));
         }
+        assert!(!content.contains(r"\infty}^{"));
     }
 
     #[test]
     fn test_script_markers_enclose_whole_script() {
-        // Each script starts at byte 1. It may end in a multi-byte character, and a space may or may
-        // not separate it from the text that follows.
-        for (text, script_end, expected) in [
-            ("a\u{b2}\u{e9} b", 5, "a^{\u{b2}\u{e9}} b"),
-            ("a\u{b2}\u{e9} b", 6, "a^{\u{b2}\u{e9}} b"),
-            ("a\u{e9}b", 3, "a^{\u{e9}}b"),
-            ("a2b", 2, "a^{2}b"),
+        // Each script may end in a multi-byte character, start with a math symbol, and may or may
+        // not be separated from the following text by a space.
+        for (text, script_start, script_y, script_end, expected) in [
+            ("a\u{b2}\u{e9} b", 1, 1.0, 5, "a^{\u{b2}\u{e9}} b"),
+            ("a\u{b2}\u{e9} b", 1, 1.0, 6, "a^{\u{b2}\u{e9}} b"),
+            ("a\u{e9}b", 1, 1.0, 3, "a^{\u{e9}}b"),
+            ("a2b", 1, 1.0, 2, "a^{2}b"),
+            (r"x \infty y", 2, 1.0, 9, r"x ^{\infty} y"),
+            (r"x \infty y", 2, -1.0, 9, r"x _{\infty} y"),
+            (r"a\alpha 2", 1, 1.0, 9, r"a^{\alpha 2}"),
+            (r"a\alpha 2 b", 1, 1.0, 10, r"a^{\alpha 2} b"),
+            ("a b", 2, 1.0, 2, "a b"),
         ] {
             let mut parsed = text.to_string();
-            let edits =
-                get_script_marker_edits(&[(0, 0.0), (1, 1.0), (script_end, 0.0)], &mut parsed);
+            let edits = get_script_marker_edits(
+                &[(0, 0.0), (script_start, script_y), (script_end, 0.0)],
+                &parsed,
+            );
             apply_edits(&edits, &mut parsed, &mut []);
 
             test_eq!(parsed, expected);
@@ -2113,6 +2166,80 @@ endbfrange";
             "Expected adjacent Tj ops to form one word 'Hello', got {:?}",
             result.content
         );
+    }
+
+    #[test]
+    fn test_cid_keyed_hex_handles_whitespace_padding_and_non_ascii() {
+        let cmap = b"\
+5 beginbfchar
+<0040> <0040>
+<0041> <0041>
+<0042> <0042>
+<0043> <4e2d>
+<004a> <004a>
+endbfchar";
+
+        // Spaces, newlines, tabs, and NUL inside hex strings, uppercase hex digits, an odd
+        // trailing CID group padded with trailing zero (<004> -> 0040), non-ASCII bytes inside a
+        // malformed hex string (<123\xc3\xa9>), and an /ActualText property list with non-ASCII
+        // text before valid hex.
+        let content = concat!(
+            "BT /F1 12 Tf ",
+            "<00 41\n00\t42\x000043 004A> Tj ",
+            "<004> Tj ",
+            "<123\u{00e9}> Tj ",
+            "/Span <</ActualText (h\u{00e9}h\u{00e9}h\u{00e9}h\u{00e9})>> BDC ",
+            "<0041 0042> Tj ",
+            "EMC ET"
+        );
+        let (doc, page_id) = doc_with_font(
+            content.as_bytes(),
+            vec![
+                ("Type", lopdf::Object::Name(b"Font".to_vec())),
+                ("Subtype", lopdf::Object::Name(b"Type0".to_vec())),
+                ("BaseFont", lopdf::Object::Name(b"CJKFont".to_vec())),
+                ("Encoding", lopdf::Object::Name(b"UniGB-UCS2-H".to_vec())),
+            ],
+            Some(cmap),
+        );
+
+        let mut parser = PdfParser::default();
+        let result = parser
+            .parse_content(&doc, page_id, 0, false)
+            .expect("CID-keyed hex decoding should not fail or panic");
+
+        test_eq!(result.content, "AB\u{4e2d}J@AB");
+    }
+
+    #[test]
+    fn test_body_font_size_sums_runs_and_final_segment() {
+        // An 8pt run of 25 chars is the single longest contiguous run, while two 10pt runs
+        // (15 chars + 20 chars in the final segment) sum to 35 chars and should win.
+        let content = b"\
+BT \
+/F1 14 Tf (Heading) Tj \
+/F1 8 Tf (Abstract run of 25 chars!) Tj \
+/F1 10 Tf (First body run.) Tj \
+/F1 12 Tf (Sub) Tj \
+/F1 10 Tf (Final body segment!!) Tj \
+ET";
+        let (doc, page_id) = doc_with_simple_type1_font(content);
+
+        let mut parser = PdfParser::default();
+        let result = parser
+            .parse_content(&doc, page_id, 0, true)
+            .expect("Parsing should succeed");
+
+        test_eq!(result.body_font_size, Some(10.0));
+
+        // A single font on the page should still yield its size when non-empty.
+        let (doc, page_id) = doc_with_simple_type1_font(b"BT /F1 11 Tf (Only body text) Tj ET");
+        let mut parser = PdfParser::default();
+        let result = parser
+            .parse_content(&doc, page_id, 0, true)
+            .expect("Parsing should succeed");
+
+        test_eq!(result.body_font_size, Some(11.0));
     }
 
     #[test]

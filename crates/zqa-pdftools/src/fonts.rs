@@ -566,7 +566,6 @@ fn read_to_unicode_cmap(
 /// * `PdfError::PageFontError` if getting page fonts failed.
 /// * `PdfError::FontNotFound` if the font key does not exist.
 /// * `PdfError::EncodingError` if the font dictionary:
-///      * Has an /Encoding that could not be read
 ///      * Has a ToUnicode CMap that could not be read or deflated.
 ///      * Has a ToUnicode CMap without a `beginbfchar`, `endbfchar`, `beginbfrange`, or
 ///        `endbfrange` marker.
@@ -626,42 +625,16 @@ pub(crate) fn compute_font_encoding(
         });
     }
 
-    // Test 2: if the font has:
-    //   /Encoding /Identity-H
-    //   /Encoding /Identity-V
-    // then it is likely a CID-keyed font. However, if it has:
-    //   /Encoding /WinAnsiEncoding
-    //   /Encoding /MacRomanEncoding
-    // it is likely a "simple" font.
-    let Some(font_encoding) = font_obj.get("Encoding") else {
-        log::warn!(
-            "Could not determine font type for {font_key}, assuming simple. This may be wrong."
-        );
-        return Ok(FontEncoding::Simple {
-            mappings: None,
-            space_code: None,
-        });
-    };
-    let font_encoding = str::from_utf8(font_encoding.as_name().map_err(|_| {
-        PdfError::EncodingError(format!(
-            "Expected font {font_key}'s Encoding key to be a `name`"
-        ))
-    })?)
-    .map_err(|e| {
-        PdfError::EncodingError(format!(
-            "Font {font_key}'s Encoding name is not valid UTF-8: {e}"
-        ))
-    })?;
+    // Test 2: Type0 fonts are composite (CID-keyed) fonts regardless of their /Encoding
+    // (Identity-H/V, named CJK CMaps such as UniGB-UCS2-H, or embedded CMap streams).
+    // Also recognize Identity-H/V encodings when a non-standard subtype is used.
+    let is_cid_keyed = font_subtype == "Type0"
+        || font_obj
+            .get("Encoding")
+            .and_then(|enc| enc.as_name().ok())
+            .is_some_and(|enc| matches!(enc, b"Identity-H" | b"Identity-V"));
 
-    if ["WinAnsiEncoding", "MacRomanEncoding"].contains(&font_encoding) {
-        Ok(FontEncoding::Simple {
-            mappings: None,
-            space_code: None,
-        })
-    } else if ["Identity-H", "Identity-V"].contains(&font_encoding) || font_encoding == "Type0" {
-        // Test 3: if the font has:
-        //   /Subtype /Type0
-        // then it is likely a CID-keyed font.
+    if is_cid_keyed {
         let Some(to_unicode) = font_obj.get("ToUnicode") else {
             log::debug!(
                 "CID-keyed font {font_key} does not have a ToUnicode CMap; text using it will be skipped."
@@ -1209,5 +1182,64 @@ endbfchar";
 
         let width = get_space_width(&doc, &font_dict, "F1", &encoding);
         test_eq!(Some(width), Some(600.0));
+    }
+
+    #[test]
+    fn test_compute_font_encoding_type0_with_named_and_stream_cmaps() {
+        let mut doc = Document::with_version("1.5");
+        let cmap = b"\
+2 beginbfchar
+<0001> <4e2d>
+<0002> <6587>
+endbfchar";
+        let cmap_id = doc.add_object(lopdf::Stream::new(Dictionary::new(), cmap.to_vec()));
+        let enc_stream_id = doc.add_object(lopdf::Stream::new(Dictionary::new(), Vec::new()));
+
+        // Type0 with a named CJK CMap and ToUnicode should decode as CIDKeyed.
+        let named_id = doc.add_object(Dictionary::from_iter(vec![
+            ("Type", Object::Name(b"Font".to_vec())),
+            ("Subtype", Object::Name(b"Type0".to_vec())),
+            ("Encoding", Object::Name(b"UniGB-UCS2-H".to_vec())),
+            ("ToUnicode", Object::Reference(cmap_id)),
+        ]));
+        let named_dict = font_dict_map(&doc, named_id);
+        let encoding = compute_font_encoding(&doc, &named_dict, "F1")
+            .expect("Type0 font with named CMap and ToUnicode should succeed");
+        match encoding {
+            FontEncoding::CIDKeyed { mappings, .. } => {
+                test_eq!(mappings.get("0001").map(String::as_str), Some("\u{4e2d}"));
+                test_eq!(mappings.get("0002").map(String::as_str), Some("\u{6587}"));
+            }
+            other => panic!("Expected CIDKeyed, got {other:?}"),
+        }
+
+        // Type0 with an embedded CMap stream reference and ToUnicode should also decode as CIDKeyed.
+        let stream_id = doc.add_object(Dictionary::from_iter(vec![
+            ("Type", Object::Name(b"Font".to_vec())),
+            ("Subtype", Object::Name(b"Type0".to_vec())),
+            ("Encoding", Object::Reference(enc_stream_id)),
+            ("ToUnicode", Object::Reference(cmap_id)),
+        ]));
+        let stream_dict = font_dict_map(&doc, stream_id);
+        let encoding = compute_font_encoding(&doc, &stream_dict, "F2")
+            .expect("Type0 font with embedded CMap stream and ToUnicode should succeed");
+        assert!(
+            matches!(encoding, FontEncoding::CIDKeyed { .. }),
+            "Expected CIDKeyed, got {encoding:?}"
+        );
+
+        // Type0 with a named CMap and no ToUnicode is Unmappable, not Simple.
+        let unmappable_id = doc.add_object(Dictionary::from_iter(vec![
+            ("Type", Object::Name(b"Font".to_vec())),
+            ("Subtype", Object::Name(b"Type0".to_vec())),
+            ("Encoding", Object::Name(b"UniGB-UCS2-H".to_vec())),
+        ]));
+        let unmappable_dict = font_dict_map(&doc, unmappable_id);
+        let encoding = compute_font_encoding(&doc, &unmappable_dict, "F3")
+            .expect("Type0 font without ToUnicode should not error");
+        assert!(
+            matches!(encoding, FontEncoding::Unmappable),
+            "Expected Unmappable, got {encoding:?}"
+        );
     }
 }

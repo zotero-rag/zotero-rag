@@ -71,10 +71,7 @@ pub(crate) fn apply_edits(edits: &[Edit], input: &mut String, update_idx: &mut [
             }
         }
 
-        let change_start_idx = match update_idx.binary_search_by_key(&edit.start, |f| f.byte_index)
-        {
-            Ok(i) | Err(i) => i,
-        };
+        let change_start_idx = update_idx.partition_point(|f| f.byte_index < edit.start);
 
         for val in &mut updates[change_start_idx..] {
             match &edit.r#type {
@@ -90,5 +87,38 @@ pub(crate) fn apply_edits(edits: &[Edit], input: &mut String, update_idx: &mut [
 
     for (orig, update) in update_idx.iter_mut().zip(updates) {
         orig.byte_index = (orig.byte_index as i64 + update) as usize;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ordered_float::OrderedFloat;
+
+    use super::*;
+
+    fn marker(byte_index: usize) -> FontSizeMarker {
+        FontSizeMarker {
+            page_number: 0,
+            byte_index,
+            font_size: OrderedFloat(10.0),
+            font_name: "CMR10".to_string(),
+        }
+    }
+
+    #[test]
+    fn test_apply_edits_shifts_all_markers_at_same_byte_index() {
+        let mut text = "abcdef".to_string();
+        let mut markers = vec![marker(0), marker(2), marker(2), marker(2), marker(4)];
+        let edits = vec![Edit {
+            start: 2,
+            end: 4,
+            r#type: EditType::Insert("^{".to_string()),
+        }];
+
+        apply_edits(&edits, &mut text, &mut markers);
+
+        assert_eq!(text, "ab^{cdef");
+        let indices: Vec<usize> = markers.iter().map(|m| m.byte_index).collect();
+        assert_eq!(indices, vec![0, 4, 4, 4, 6]);
     }
 }
