@@ -141,7 +141,6 @@ Model on `zqa-rag/src/llm/openrouter.rs`. Requirements:
 - Add a new section to `read_env` in `zqa/src/config.rs`.
 - Add the config example to the `README.md`.
 - Add a section to the `oobe` function in `state.rs`.
-- Add the new config to the initializer in `zqa/tests/new_library.rs`.
 
 ## Step 8: Post-scaffold checklist
 

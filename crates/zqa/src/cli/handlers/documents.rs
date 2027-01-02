@@ -87,7 +87,14 @@ pub(super) fn get_user_document_tools(
     )
 }
 
+/// Trailing sentence punctuation stripped from unquoted `@mention` paths when the exact path
+/// does not exist on disk.
+const TRAILING_MENTION_PUNCTUATION: &[char] = &['.', ',', '?', '!', ';', ':', ')', ']'];
+
 /// Extract file paths referenced as `@path.pdf` or `@"path with spaces.pdf"`.
+///
+/// For unquoted mentions, if the exact extracted path is not an existing file, trailing sentence
+/// punctuation is trimmed. Quoted mentions are kept intact.
 ///
 /// # Arguments
 ///
@@ -127,7 +134,10 @@ pub(crate) fn get_document_mentions(query: &str) -> Vec<String> {
             cursor = at_idx + 2 + end_quote_idx + 1;
         } else {
             let end_idx = rest.find(char::is_whitespace).unwrap_or(rest.len());
-            let mention = &rest[..end_idx];
+            let mut mention = &rest[..end_idx];
+            if !mention.is_empty() && !Path::new(mention).is_file() {
+                mention = mention.trim_end_matches(TRAILING_MENTION_PUNCTUATION);
+            }
             if !mention.is_empty() {
                 mentions.push(mention.to_string());
             }
@@ -197,8 +207,19 @@ pub(crate) async fn handle_docs_cmd(
             imports.clear();
         }
         DocsCommand::Remove { key } => {
-            let mut imports = ctx.state.imports.write()?;
-            imports.remove(&key);
+            let removed = ctx.state.imports.write()?.remove(&key).is_some();
+
+            if removed {
+                ctx.emit(EngineEvent::StatusUpdate {
+                    message: format!("Removed document: {key}\n"),
+                })
+                .await?;
+            } else {
+                ctx.emit(EngineEvent::Error {
+                    message: format!("Document not found: {key}\n"),
+                })
+                .await?;
+            }
         }
         DocsCommand::List => {
             let keys: Vec<String> = ctx.state.imports.read()?.keys().cloned().collect();
@@ -224,11 +245,20 @@ pub(crate) async fn handle_docs_cmd(
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+    use std::sync::Arc;
+
     use tokio::sync::mpsc;
     use zqa_macros::{test_eq, test_ok};
+    use zqa_pdftools::parse::ExtractedContent;
 
-    use super::{get_document_mentions, get_document_session_key, get_user_document_tools};
-    use crate::common::test_support::create_test_context;
+    use super::{
+        get_document_mentions, get_document_session_key, get_user_document_tools, handle_docs_cmd,
+    };
+    use crate::cli::commands::DocsCommand;
+    use crate::common::UserDocument;
+    use crate::common::test_support::{capture_events, create_test_context};
+    use crate::io::EngineEvent;
 
     #[test]
     fn test_get_user_document_tools_registered_without_imports() {
@@ -247,12 +277,43 @@ mod tests {
     fn test_get_document_mentions_unquoted() {
         let mentions = get_document_mentions("Compare @symbols.pdf with @subtables.pdf");
         test_eq!(mentions, vec!["symbols.pdf", "subtables.pdf"]);
+
+        let punctuated = get_document_mentions(
+            "Summarize @a.pdf, @b.pdf; @c.pdf: @d.pdf! @e.pdf? (see @f.pdf) [see @g.pdf].",
+        );
+        test_eq!(
+            punctuated,
+            vec![
+                "a.pdf", "b.pdf", "c.pdf", "d.pdf", "e.pdf", "f.pdf", "g.pdf"
+            ]
+        );
+
+        // An exact match on disk keeps its trailing punctuation, while a missing suffixed path
+        // falls back to the trimmed filename.
+        let tmp = tempfile::tempdir().unwrap();
+        let with_dot = tmp.path().join("kept.pdf.");
+        let plain = tmp.path().join("trimmed.pdf");
+        fs::write(&with_dot, b"%PDF-1.4\n").unwrap();
+        fs::write(&plain, b"%PDF-1.4\n").unwrap();
+
+        let query = format!("Read @{} and @{}.", with_dot.display(), plain.display());
+        let resolved = get_document_mentions(&query);
+        test_eq!(
+            resolved,
+            vec![
+                with_dot.to_string_lossy().into_owned(),
+                plain.to_string_lossy().into_owned(),
+            ]
+        );
     }
 
     #[test]
     fn test_get_document_mentions_quoted_spaces() {
         let mentions = get_document_mentions("Summarize @\"image 1.pdf\" for me");
         test_eq!(mentions, vec!["image 1.pdf"]);
+
+        let quoted_punct = get_document_mentions("Summarize @\"paper.pdf.\" for me");
+        test_eq!(quoted_punct, vec!["paper.pdf."]);
     }
 
     #[test]
@@ -270,5 +331,56 @@ mod tests {
         let key = key.unwrap();
 
         test_eq!(key, "papers/image 1.pdf");
+    }
+
+    #[tokio::test]
+    async fn test_handle_docs_remove_reports_outcome() {
+        let mut ctx = create_test_context(vec![]);
+        ctx.state.imports.write().unwrap().insert(
+            "paper.pdf".into(),
+            Arc::new(UserDocument {
+                filename: "paper.pdf".into(),
+                contents: ExtractedContent {
+                    text_content: String::new(),
+                    page_count: 1,
+                    sections: Vec::new(),
+                },
+                summary: String::new(),
+            }),
+        );
+
+        let (result, events) = capture_events(&mut ctx, async |ctx| {
+            handle_docs_cmd(
+                DocsCommand::Remove {
+                    key: "missing.pdf".into(),
+                },
+                ctx,
+            )
+            .await
+        })
+        .await;
+        test_ok!(result);
+        assert!(events.iter().any(|event| matches!(
+            event,
+            EngineEvent::Error { message } if message.contains("Document not found: missing.pdf")
+        )));
+        assert!(ctx.state.imports.read().unwrap().contains_key("paper.pdf"));
+
+        let (result, events) = capture_events(&mut ctx, async |ctx| {
+            handle_docs_cmd(
+                DocsCommand::Remove {
+                    key: "paper.pdf".into(),
+                },
+                ctx,
+            )
+            .await
+        })
+        .await;
+        test_ok!(result);
+        assert!(events.iter().any(|event| matches!(
+            event,
+            EngineEvent::StatusUpdate { message } if message.contains("Removed document: paper.pdf")
+        )));
+        assert!(ctx.state.imports.read().unwrap().is_empty());
     }
 }

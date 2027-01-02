@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic;
 use std::sync::atomic::AtomicUsize;
 use std::time::{Duration, Instant, SystemTime};
-use std::{env, fs, io, thread};
+use std::{fs, io, thread};
 
 use arrow_array::cast::AsArray;
 use arrow_array::{Array, ArrayAccessor, RecordBatch, StringArray};
@@ -27,36 +27,18 @@ use crate::io::EngineEvent;
 use crate::store::common::ZoteroStore;
 use crate::utils::arrow::DbFields;
 
-/// Gets the Zotero library path. Works on Linux, macOS, and Windows systems.
-/// On CI environments, returns a location to a toy library in assets/ instead.
+/// Gets the default Zotero library path (`<home>/Zotero`).
 ///
-/// Returns None if either the OS is not one of the above, or if we could not
-/// get the directory.
+/// # Returns
+///
+/// The default Zotero library directory, or `None` if the user's home directory could not be
+/// determined.
 fn get_lib_path() -> Option<PathBuf> {
-    if env::var("CI").is_ok() {
-        let assets_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("assets")
-            .join("Zotero");
-
-        if assets_dir.exists() {
-            return Some(assets_dir);
-        }
-        return None;
-    }
-
-    match env::consts::OS {
-        "linux" | "macos" | "windows" => {
-            UserDirs::new().map(|user_dirs| PathBuf::from(user_dirs.home_dir()).join("Zotero"))
-        }
-        _ => None,
-    }
+    UserDirs::new().map(|user_dirs| user_dirs.home_dir().join("Zotero"))
 }
 
 /// Resolves the Zotero library path, preferring an explicit `override_path` and otherwise falling
-/// back to [`get_lib_path`]'s environment-based resolution.
-///
-/// The override is how tests point at the isolated toy library under `assets/` without setting the
-/// process-global `CI` env var, which is what lets them avoid `#[serial]`.
+/// back to [`get_lib_path`].
 fn resolve_lib_path(override_path: Option<&Path>) -> Option<PathBuf> {
     override_path.map(Path::to_path_buf).or_else(get_lib_path)
 }
@@ -1165,7 +1147,7 @@ pub(crate) async fn parse_library_items(
     let start_time = Instant::now();
 
     if metadata.is_empty() {
-        log::warn!("The library seems to be empty.");
+        log::info!("No new items to parse.");
 
         return Ok((Vec::new(), Vec::new()));
     }
@@ -1381,6 +1363,7 @@ pub(crate) async fn parse_library_items(
 
 #[cfg(test)]
 mod tests {
+    use std::env;
     use std::sync::Arc;
 
     use arrow_array::Int32Array;
@@ -1623,39 +1606,6 @@ mod tests {
         let in_wal = parse_library_metadata(Some(&library_path), None, None).unwrap();
         test_eq!(in_wal.len(), unlocked.len());
         assert!(in_wal.iter().all(|item| item.title.ends_with(" (in WAL)")));
-    }
-
-    /// Test that on CI, the toy library is loaded instead of searching for a non-existent "real"
-    /// library. The "toy" library is a real Zotero library copied over to the `assets/` directory,
-    /// but only contains 10 papers, so that the other tests can run much faster.
-    ///
-    /// This is never meant to run on CI! Use this locally to ensure that the `get_lib_path`
-    /// function correctly handles CI instead, by removing the `#[ignore]` and adding a `FAKE_CI`
-    /// variable to your `.env`. The value of this does not matter, it just has to exist.
-    #[test]
-    #[ignore = "This test is meant to be run locally only"]
-    fn test_toy_library_loaded_in_ci() {
-        dotenv().ok();
-
-        if env::var("FAKE_CI").is_ok() {
-            let lib_path = temp_env::with_vars([("CI", Some("true"))], get_lib_path);
-
-            assert!(lib_path.is_some());
-            let lib_path = lib_path.unwrap();
-            assert!(lib_path.to_str().unwrap().contains("zqa"));
-
-            let library_items = parse_library_metadata(None, None, None);
-            test_ok!(library_items);
-
-            let items = library_items.unwrap();
-            assert_ne!(items, [] as [ZoteroItemMetadata; 0]);
-            assert_eq!(items.len(), 10);
-        } else {
-            panic!(concat!(
-                "You have enabled `test_toy_library_loaded_in_ci`, but ",
-                "have not set the `FAKE_CI` variable. This is not valid."
-            ));
-        }
     }
 
     #[tokio::test]

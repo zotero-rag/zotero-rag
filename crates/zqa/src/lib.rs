@@ -3,7 +3,6 @@
 #![allow(clippy::cast_precision_loss)]
 #![allow(clippy::cast_possible_wrap)]
 
-use std::fs;
 use std::io::{IsTerminal, Write, stderr, stdout};
 use std::path::Path;
 
@@ -24,10 +23,9 @@ pub mod utils;
 use cli::app::{cli, render_while, run_subcommand};
 use common::{Args, Context, setup_logger};
 use config::Config;
-use state::{check_or_create_first_run_file, oobe};
+use state::{is_first_run, mark_first_run_complete, oobe};
 pub use store::lance::LanceZoteroStore;
 use tokio::sync::{mpsc, oneshot};
-pub use utils::arrow::full_library_to_arrow;
 use zqa_rag::config::{LLMClientConfig, OllamaConfig};
 use zqa_rag::embedding::common::EmbeddingProviderConfig;
 use zqa_rag::reranking::common::RerankProviderConfig;
@@ -169,41 +167,6 @@ fn missing_api_key_events(config: &Config) -> Vec<EngineEvent> {
     events
 }
 
-/// Count the embedding batches submitted to a batch API whose results haven't been collected.
-///
-/// Each pending batch has a `batch_*.log` file in `<state dir>/batches`, which is created lazily on
-/// the first batch. [`crate::cli::handlers::batch`] has more details about the batch lifecycle.
-///
-/// This counts the log files without asking the batch APIs about each batch, since waiting on those
-/// requests would slow startup. `/batch check` does that.
-///
-/// # Returns
-///
-/// The number of pending batches, or 0 if no batch was ever submitted.
-///
-/// # Errors
-///
-/// * Returns a [`CLIError`] if the state directory can't be found or the batch directory can't be
-///   read.
-fn pending_batch_count() -> Result<usize, CLIError> {
-    let batch_dir = state::get_state_dir()?.join("batches");
-    if !batch_dir.exists() {
-        return Ok(0);
-    }
-
-    let count = fs::read_dir(&batch_dir)?
-        .filter_map(|x| x.ok()?.file_name().into_string().ok())
-        .filter(|f| {
-            f.starts_with("batch_")
-                && Path::new(f)
-                    .extension()
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("log"))
-        })
-        .count();
-
-    Ok(count)
-}
-
 /// Build the store for `config`, or a placeholder if `config` can't build one yet.
 ///
 /// First-run setup can complete a config that has no section for its embedding provider, so a store
@@ -297,11 +260,14 @@ pub(crate) async fn update_indices_or_warn(
 ///
 /// 1. Checks for the first-run marker. If that fails, the user picks whether to retry, continue as
 ///    if this weren't a first run (optionally seeing the full error), or quit.
-/// 2. Runs first-run setup if this is the first run. A setup failure is reported as an `Error`
-///    event and startup continues with the config `ctx` already has.
+/// 2. Runs first-run setup if this is the first run, and creates the `first_run` marker only after
+///    setup finishes or is declined. A setup failure is reported as an `Error` event, leaves the
+///    marker absent so setup is offered again on the next start, and continues with the config
+///    `ctx` already has.
 /// 3. Reports each missing API key as a `Warning` or `Error` event. This comes after setup so a
 ///    first run isn't warned about keys it is about to ask for.
-/// 4. Reports pending embedding batches as a `StatusUpdate`.
+/// 4. Reports pending embedding batches as a `StatusUpdate`, logging and continuing if the batch
+///    directory cannot be read.
 ///
 /// When `interactive` is `false`, steps 1 and 2 are skipped. Nothing marks the first run as done
 /// then, so setup is still offered the next time an interactive frontend starts.
@@ -321,13 +287,12 @@ pub(crate) async fn update_indices_or_warn(
 ///
 /// # Errors
 ///
-/// * Returns a [`CLIError`] if an event can't be sent, a prompt is dropped without a reply, or the
-///   batch directory can't be read.
+/// * Returns a [`CLIError`] if an event can't be sent or a prompt is dropped without a reply.
 pub(crate) async fn start(ctx: &mut Context, interactive: bool) -> Result<bool, CLIError> {
-    let is_first_run = interactive
+    let first_run = interactive
         && loop {
-            let error = match check_or_create_first_run_file() {
-                Ok(is_first_run) => break is_first_run,
+            let error = match is_first_run() {
+                Ok(first_run) => break first_run,
                 Err(error) => error,
             };
 
@@ -360,17 +325,36 @@ pub(crate) async fn start(ctx: &mut Context, interactive: bool) -> Result<bool, 
             }
         };
 
-    if is_first_run && let Err(e) = run_setup(ctx).await {
-        ctx.emit(EngineEvent::Error {
-            message: format!("Error during setup: {e}\n"),
-        })
-        .await?;
+    if first_run {
+        match run_setup(ctx).await {
+            Ok(()) => {
+                if let Err(e) = mark_first_run_complete() {
+                    ctx.emit(EngineEvent::Error {
+                        message: format!("Error saving first-run state: {e}\n"),
+                    })
+                    .await?;
+                }
+            }
+            Err(e) => {
+                ctx.emit(EngineEvent::Error {
+                    message: format!("Error during setup: {e}\n"),
+                })
+                .await?;
+            }
+        }
     }
 
     ctx.emit_multiple(missing_api_key_events(&ctx.config))
         .await?;
 
-    let pending = pending_batch_count()?;
+    // Count log files without asking providers, since waiting on those requests would slow startup.
+    let pending = match cli::handlers::batch::batch_seq_ids() {
+        Ok(ids) => ids.len(),
+        Err(e) => {
+            log::warn!("Could not check pending embedding batches: {e}");
+            0
+        }
+    };
     if pending > 0 {
         ctx.emit(EngineEvent::StatusUpdate {
             message: format!(
@@ -504,12 +488,14 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use serial_test::serial;
     use zqa_rag::capabilities::ModelProvider;
 
     use super::{load_config_from_path, missing_api_key_events, start};
     use crate::cli::errors::CLIError;
-    use crate::common::test_support::{capture_events, create_test_context};
+    use crate::common::test_support::{capture_events, create_test_context, respond_to_events};
     use crate::config::Config;
     use crate::io::EngineEvent;
     use crate::store::lance::LanceZoteroStore;
@@ -571,7 +557,104 @@ mod tests {
 
             // The first run stays pending, so the next interactive start still offers setup.
             assert!(!temp_dir.path().join("first_run").exists());
+
+            // Non-numeric batch log names are ignored, matching `/batch check`.
+            let batch_dir = temp_dir.path().join("batches");
+            fs::create_dir_all(&batch_dir).unwrap();
+            fs::write(batch_dir.join("batch_old.log"), "").unwrap();
+            fs::write(batch_dir.join("batch_2.log"), "").unwrap();
+
+            let (result, events) =
+                capture_events(&mut ctx, async |ctx| start(ctx, false).await).await;
+            assert!(result.unwrap());
+            assert!(events.iter().any(|event| matches!(
+                event,
+                EngineEvent::StatusUpdate { message }
+                    if message.contains("You have 1 embedding batch pending.")
+            )));
+
+            // An unreadable batches path does not abort startup.
+            fs::remove_dir_all(&batch_dir).unwrap();
+            fs::write(&batch_dir, "not a directory").unwrap();
+
+            let (result, events) =
+                capture_events(&mut ctx, async |ctx| start(ctx, false).await).await;
+            assert!(result.unwrap());
+            assert!(!events.iter().any(|event| matches!(
+                event,
+                EngineEvent::StatusUpdate { message } if message.contains("embedding batch")
+            )));
         })
+        .await;
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn start_writes_first_run_only_after_setup_finishes_or_is_declined() {
+        let temp_state = tempfile::tempdir().unwrap();
+        let temp_home = tempfile::tempdir().unwrap();
+
+        temp_env::async_with_vars(
+            [
+                ("ZQA_STATE_DIR", Some(temp_state.path().to_str().unwrap())),
+                ("HOME", Some(temp_home.path().to_str().unwrap())),
+                ("MAX_CONCURRENT_REQUESTS", None),
+            ],
+            async {
+                let mut ctx = create_test_context(vec![]);
+                ctx.config.model_provider = ModelProvider::Anthropic;
+
+                // Interrupting setup mid-way (dropping the API key prompt) leaves `first_run`
+                // absent so setup is offered again on the next start.
+                let mut saw_error = false;
+                let result = respond_to_events(
+                    &mut ctx,
+                    async |ctx| start(ctx, true).await,
+                    |event| match event {
+                        EngineEvent::Confirm { reply, .. } => reply.send(true).unwrap(),
+                        EngineEvent::Choose { default, reply, .. } => reply.send(default).unwrap(),
+                        EngineEvent::Secret { reply, .. } => drop(reply),
+                        EngineEvent::Error { message }
+                            if message.contains("Error during setup") =>
+                        {
+                            saw_error = true;
+                        }
+                        _ => {}
+                    },
+                )
+                .await;
+                assert!(result.unwrap());
+                assert!(saw_error);
+                assert!(!temp_state.path().join("first_run").exists());
+
+                // The next start offers setup again; declining it writes the marker.
+                let mut offered = false;
+                let result = respond_to_events(
+                    &mut ctx,
+                    async |ctx| start(ctx, true).await,
+                    |event| {
+                        if let EngineEvent::Confirm { reply, .. } = event {
+                            offered = true;
+                            reply.send(false).unwrap();
+                        }
+                    },
+                )
+                .await;
+                assert!(result.unwrap());
+                assert!(offered);
+                assert!(temp_state.path().join("first_run").exists());
+
+                // Once marked complete, subsequent starts skip setup.
+                let (result, events) =
+                    capture_events(&mut ctx, async |ctx| start(ctx, true).await).await;
+                assert!(result.unwrap());
+                assert!(
+                    !events
+                        .iter()
+                        .any(|event| matches!(event, EngineEvent::Confirm { .. }))
+                );
+            },
+        )
         .await;
     }
 }

@@ -355,28 +355,41 @@ pub(crate) fn save_conversation(conversation: &SavedChatHistory) -> Result<(), S
     Ok(())
 }
 
-/// Determine if this is the first run of the application. We simply use a blank file's existence to determine this;
-/// any contents are ignored. This is also a nice way for users to reset, if for whatever reason they want to.
+/// Determine if this is the first run of the application without creating the marker file.
+///
+/// We simply use a blank file's existence to determine this; any contents are ignored. This is also
+/// a nice way for users to reset, if for whatever reason they want to. Call
+/// [`mark_first_run_complete`] once first-run setup finishes or is declined so an interrupted setup
+/// is offered again on the next start.
 ///
 /// # Returns
 ///
-/// `true` if this is the first run of the application (i.e., the `first_run` file does *not* exist); false otherwise.
+/// `true` if this is the first run of the application (i.e., the `first_run` file does *not*
+/// exist); `false` otherwise.
 ///
 /// # Errors
 ///
-/// * `StateErrors::DirectoryError` when the state dir could not be obtained.
-/// * `StateErrors::FileWriteError` if we do not have permissions to create the `first_run` file.
-pub(crate) fn check_or_create_first_run_file() -> Result<bool, StateError> {
-    let state_dir = get_state_dir()?;
-    let first_run_file = state_dir.join("first_run");
+/// * [`StateError::DirectoryError`] when the state dir could not be obtained.
+/// * [`StateError::FileWriteError`] or [`StateError::Other`] if checking the `first_run` file
+///   fails.
+pub(crate) fn is_first_run() -> Result<bool, StateError> {
+    let first_run_file = get_state_dir()?.join("first_run");
+    Ok(!first_run_file.try_exists()?)
+}
 
-    if first_run_file.exists() {
-        Ok(false)
-    } else {
-        fs::create_dir_all(&state_dir)?;
-        fs::File::create(&first_run_file)?;
-        Ok(true)
-    }
+/// Create the `first_run` marker file in the state directory so first-run setup is not offered
+/// again on subsequent starts.
+///
+/// # Errors
+///
+/// * [`StateError::DirectoryError`] when the state dir could not be obtained.
+/// * [`StateError::FileWriteError`] or [`StateError::Other`] if the state directory or `first_run`
+///   file cannot be created.
+pub(crate) fn mark_first_run_complete() -> Result<(), StateError> {
+    let state_dir = get_state_dir()?;
+    fs::create_dir_all(&state_dir)?;
+    fs::File::create(state_dir.join("first_run"))?;
+    Ok(())
 }
 
 /// The model providers offered during setup, in the order they are shown.

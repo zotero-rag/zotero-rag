@@ -6,14 +6,11 @@ use arrow_array::types::Float32Type;
 use arrow_array::{Array, ArrayRef, FixedSizeListArray, Float32Array, RecordBatch, StringArray};
 use arrow_schema;
 use thiserror::Error;
-use tokio::sync::mpsc;
 use zqa_rag::embedding::common::{EmbeddingProviderConfig, get_embedding_provider_with_config};
 use zqa_rag::llm::errors::LLMError;
 use zqa_rag::vector::backends::lance::LanceError;
 
-use super::library::{LibraryParsingError, parse_library};
-use crate::io::EngineEvent;
-use crate::store::lance::LanceZoteroStore;
+use super::library::LibraryParsingError;
 use crate::utils::library::{ZoteroItem, ZoteroItemMetadata};
 
 /// Version of the schema returned by [`get_schema`]. When you change the schema, increase this and
@@ -400,54 +397,6 @@ fn embedded_items_to_arrow(
     ))
 }
 
-/// Converts new Zotero library items to an Arrow `RecordBatch`.
-///
-/// This function parses the Zotero library using `parse_library()` and converts
-/// the resulting `ZoteroItemMetadata` entries into a structured Arrow `RecordBatch`.
-/// The `RecordBatch` contains the following columns:
-/// - `library_key`: The unique key for each item in the Zotero library
-/// - `title`: The title of the paper/document
-/// - `file_path`: Path to the document file
-/// - `pdf_text`: The text extracted from the PDF
-/// - `embeddings`: The embedding of `pdf_text`, with the configured provider's dimension
-///
-/// # Arguments
-///
-/// * `event_tx` - Where parsing progress and the failure summary are sent. `None` discards them.
-/// * `store` - [`LanceZoteroStore`] with configuration
-/// * `library_path` - An optional override for the Zotero library directory. When `None`, the path
-///   is resolved from the environment.
-/// * `start_from` - An optional offset for the SQL query. Useful for debugging, pagination,
-///   multi-threading, etc.
-/// * `limit` - Optional limit, meant to be used in conjunction with `start_from`.
-///
-/// # Errors
-///
-/// This function returns an error if:
-/// * The Zotero library can't be found or parsed
-/// * There's an error creating the Arrow schema
-/// * There's an error converting the data to Arrow format
-/// * Any file paths contain invalid UTF-8 characters
-///
-/// # Returns
-///
-/// A `RecordBatch` with one row per new item that was both parsed and embedded. Items that failed
-/// either step are left out: parse failures are summarized through `event_tx`, but embedding
-/// failures are only logged. Callers that need to know which items failed to embed should call
-/// [`parse_library`] and [`library_to_arrow`] themselves.
-pub async fn full_library_to_arrow(
-    event_tx: Option<&mpsc::Sender<EngineEvent>>,
-    store: &LanceZoteroStore,
-    library_path: Option<&std::path::Path>,
-    start_from: Option<usize>,
-    limit: Option<usize>,
-) -> Result<RecordBatch, ArrowError> {
-    let lib_items = parse_library(event_tx, store, library_path, start_from, limit).await?;
-    log::info!("Finished parsing library items.");
-
-    library_to_arrow(&lib_items, &store.get_embedding_config()).map(|(batch, _)| batch)
-}
-
 /// Convert Zotero items to a `RecordBatch` using embeddings that were already computed.
 ///
 /// This is an alternative to [`library_to_arrow`] for when you already have the embeddings, such as
@@ -510,7 +459,8 @@ mod tests {
     use crate::common::test_support::make_zotero_item;
     use crate::config::{Config, VoyageAIConfig};
     use crate::store::common::ZoteroStore;
-    use crate::utils::library::ZoteroItemSet;
+    use crate::store::lance::LanceZoteroStore;
+    use crate::utils::library::{ZoteroItemSet, parse_library};
 
     fn get_config() -> Config {
         let mut config = Config {
@@ -546,10 +496,11 @@ mod tests {
         let schema = Arc::new(get_schema(&embedding_config));
         let store = LanceZoteroStore::from_schema(embedding_config, schema)
             .with_uri(db_uri.to_str().unwrap());
-        let record_batch =
-            full_library_to_arrow(None, &store, Some(&library_path), Some(0), Some(5))
-                .await
-                .expect("Failed to fetch library");
+        let lib_items = parse_library(None, &store, Some(&library_path), Some(0), Some(5))
+            .await
+            .expect("Failed to fetch library");
+        let (record_batch, _) = library_to_arrow(&lib_items, &store.get_embedding_config())
+            .expect("Failed to convert library to Arrow");
         let schema = record_batch.schema();
         let batches = vec![Ok(record_batch)];
         let mut batch_iter = RecordBatchIterator::new(batches.into_iter(), schema);

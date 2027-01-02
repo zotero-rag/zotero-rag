@@ -149,6 +149,11 @@ pub(crate) async fn save_current_conversation(ctx: &mut Context) -> Result<bool,
 
         let conversation = {
             let history = chat_history.lock()?;
+            if history.is_empty() {
+                ctx.state.dirty.store(false, atomic::Ordering::Relaxed);
+                return Ok(true);
+            }
+
             SavedChatHistory {
                 history: history.clone(),
                 date,
@@ -166,6 +171,8 @@ pub(crate) async fn save_current_conversation(ctx: &mut Context) -> Result<bool,
             .await?;
             return Ok(false);
         }
+
+        ctx.state.dirty.store(false, atomic::Ordering::Relaxed);
     }
 
     Ok(true)
@@ -182,10 +189,12 @@ mod tests {
     use zqa_macros::{test_contains, test_eq};
     use zqa_rag::llm::base::{ChatHistoryContent, ChatHistoryItem, MessageRole};
 
-    use super::{handle_resume_cmd, resume_conversation};
+    use super::{handle_resume_cmd, resume_conversation, save_current_conversation};
     use crate::common::test_support::{create_test_context, respond_to_events};
     use crate::io::EngineEvent;
-    use crate::state::{SavedChatHistory, UsageMetadata, save_conversation};
+    use crate::state::{
+        SavedChatHistory, UsageMetadata, get_conversation_history, save_conversation,
+    };
 
     #[tokio::test]
     #[serial]
@@ -199,6 +208,22 @@ mod tests {
 
             let output = rx.try_recv().unwrap().to_string();
             test_contains!(output, "No saved conversations found.");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_save_current_conversation_skips_empty_history() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        temp_env::async_with_vars([("ZQA_STATE_DIR", Some(temp_dir.path()))], async {
+            let mut ctx = create_test_context(vec![]);
+            *ctx.state.title.lock().unwrap() = Some("Generated title".into());
+            ctx.state.dirty.store(true, Ordering::Relaxed);
+
+            assert!(save_current_conversation(&mut ctx).await.unwrap());
+            assert!(!ctx.state.dirty.load(Ordering::Relaxed));
+            test_eq!(get_conversation_history().unwrap(), None);
         })
         .await;
     }
