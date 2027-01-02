@@ -222,6 +222,10 @@ pub(crate) fn make_thinking_config(
     Option<AnthropicThinkingConfig>,
     Option<AnthropicOutputConfig>,
 ) {
+    let reasoning = reasoning.filter(|r| match r.effort.as_deref() {
+        Some(effort) => effort != "none",
+        None => r.max_tokens != Some(0),
+    });
     let Some(mut reasoning) = reasoning.cloned() else {
         if thinking_always_on(model) {
             let effort = ReasoningEffort::Low.to_string();
@@ -239,7 +243,6 @@ pub(crate) fn make_thinking_config(
     // Handle invalid values
     match reasoning.effort.as_deref() {
         Some("minimal") => reasoning.effort = Some(ReasoningEffort::Low.to_string()),
-        Some("none") => reasoning.effort = None,
         // Claude 4.6 and Mythos Preview models support `max` but not `xhigh`.
         Some("xhigh")
             if parse_model_name(model).is_some_and(|(_, v)| v == (4, 6))
@@ -883,6 +886,40 @@ mod tests {
             let thinking = serde_json::to_value(thinking).unwrap();
             test_eq!(thinking["type"].as_str(), Some("disabled"));
         }
+
+        // Explicit `"none"` effort and zero token budgets follow the same disabled path.
+        let effort_none = ReasoningConfig {
+            max_tokens: None,
+            effort: Some("none".into()),
+            summary: None,
+        };
+        let budget_zero = ReasoningConfig {
+            max_tokens: Some(0),
+            effort: None,
+            summary: None,
+        };
+        for (model, cfg) in [
+            ("claude-opus-5", &effort_none),
+            ("claude-opus-5", &budget_zero),
+            ("claude-haiku-4-5", &budget_zero),
+        ] {
+            let (thinking, output_config) = make_thinking_config(model, Some(cfg));
+            let thinking = serde_json::to_value(thinking).unwrap();
+            test_eq!(thinking["type"].as_str(), Some("disabled"));
+            assert!(output_config.is_none());
+        }
+        let (thinking, output_config) =
+            make_thinking_config("claude-sonnet-5-5", Some(&effort_none));
+        test_eq!(
+            serde_json::to_value(thinking).unwrap(),
+            serde_json::json!({ "type": "between_tools" })
+        );
+        assert!(output_config.is_none());
+        let (thinking, output_config) =
+            make_thinking_config("claude-sonnet-5-6", Some(&effort_none));
+        assert!(thinking.is_none());
+        let output_config = serde_json::to_value(output_config).unwrap();
+        test_eq!(output_config["effort"].as_str(), Some("low"));
     }
 
     fn content_block<'a>(
