@@ -330,8 +330,9 @@ pub(crate) async fn run_subcommand<O: Write>(
 ///
 /// `UnexpectedEof` while reading a prompt inside a command cancels only that command so an
 /// unsaved conversation is not lost. `ReadlineError::Interrupted` delegates to `/quit`, staying in
-/// the REPL if saving fails. `ReadlineError::Eof` saves the conversation before exiting and
-/// returns `Ok(false)` even if saving fails so a closed `stdin` cannot spin forever.
+/// the REPL if saving fails. `ReadlineError::Eof` and other readline errors save the conversation
+/// before exiting and return `Ok(false)` even if saving fails so a closed `stdin` cannot spin
+/// forever.
 ///
 /// # Arguments
 ///
@@ -352,7 +353,7 @@ pub(crate) async fn run_subcommand<O: Write>(
 /// * [`CLIError::IOError`] if rendering an event, writing a notice, or reading a prompt reply
 ///   fails (other than `UnexpectedEof` from an inner prompt, which cancels the command).
 /// * [`CLIError::LockPoisoningError`] or [`CLIError::ChannelSendError`] if saving the conversation
-///   on EOF fails to lock state or emit an error event.
+///   on EOF or another readline error fails to lock state or emit an error event.
 async fn handle_readline<R: BufRead, O: Write, E: Write>(
     readline: Result<String, ReadlineError>,
     ctx: &mut Context,
@@ -381,9 +382,9 @@ async fn handle_readline<R: BufRead, O: Write, E: Write>(
             // Ctrl-C saves and exits like `/quit`, and stays in the REPL if saving fails.
             run_command("/quit", ctx, rx, input, output, err, pbar_manager).await
         }
-        Err(ReadlineError::Eof) => {
-            // Ctrl-D saves the conversation before exiting, and still exits if saving fails so a
-            // closed stdin cannot spin forever.
+        Err(_) => {
+            // Ctrl-D and readline failures save the conversation before exiting, and still exit if
+            // saving fails so a closed stdin cannot spin forever.
             let (save_result, _) = render_while(
                 save_current_conversation(ctx),
                 rx,
@@ -396,7 +397,6 @@ async fn handle_readline<R: BufRead, O: Write, E: Write>(
             let _ = save_result?;
             Ok(false)
         }
-        _ => Ok(false),
     }
 }
 
