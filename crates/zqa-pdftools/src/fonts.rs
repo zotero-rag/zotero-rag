@@ -12,6 +12,8 @@ use crate::parse::{PageID, PdfError};
 
 /// Size bound for CMaps, to avoid memory overflow from malformed PDFs.
 const MAX_CMAP_ENTRIES: usize = 8192;
+/// Maximum number of `begincodespacerange` entries accepted in a single CMap.
+const MAX_CODESPACE_RANGES: usize = 1024;
 
 /// Fraction of a font's space width used as the `TJ` gap threshold: a negative adjustment whose
 /// magnitude exceeds this fraction of the space width is emitted as a space. See the heuristics in
@@ -158,6 +160,187 @@ pub(crate) static FONT_TRANSFORMS: LazyLock<HashMap<&'static str, ByteTransformF
 /// The mappings of a ToUnicode CMap. For now, we do not support other kinds of CMaps.
 pub(crate) type CMap = HashMap<String, String>;
 
+/// Set all bits in `lo..=hi` (inclusive) in a 256-bit byte bitmap.
+const fn set_byte_range(bits: &mut [u64; 4], lo: u8, hi: u8) {
+    let mut b = lo;
+    loop {
+        bits[(b >> 6) as usize] |= 1_u64 << (b & 63);
+        if b == hi {
+            break;
+        }
+        b += 1;
+    }
+}
+
+/// Test whether bit `b` is set in a 256-bit byte bitmap.
+const fn test_byte(bits: &[u64; 4], b: u8) -> bool {
+    (bits[(b >> 6) as usize] & (1_u64 << (b & 63))) != 0
+}
+
+/// A single inclusive byte-wise codespace range from a CMap's `begincodespacerange` block
+/// (ISO 32000-1:2008, Section 9.7.6.3).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CodespaceRange {
+    /// A one-byte range `<lo> <hi>` matching `lo <= b <= hi`.
+    OneByte {
+        /// Inclusive lower byte bound.
+        lo: u8,
+        /// Inclusive upper byte bound.
+        hi: u8,
+    },
+    /// A two-byte range `<lo_hi lo_lo> <hi_hi hi_lo>` matching each byte independently:
+    /// `lo[0] <= b0 <= hi[0]` and `lo[1] <= b1 <= hi[1]`.
+    TwoByte {
+        /// Inclusive lower byte bounds `[hi_byte, lo_byte]`.
+        lo: [u8; 2],
+        /// Inclusive upper byte bounds `[hi_byte, lo_byte]`.
+        hi: [u8; 2],
+    },
+}
+
+/// Bit-packed O(1) lookup table compiled from a CMap's `begincodespacerange` entries.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct CodespaceTable {
+    /// Bit `b` is set if `b` belongs to a 1-byte codespace range.
+    one_byte: [u64; 4],
+    /// Bit `b0` is set if `b0` is a valid lead byte of any 2-byte codespace range.
+    two_byte_lead: [u64; 4],
+    /// Bit `b1` of `two_byte[b0]` is set if `(b0, b1)` belongs to a 2-byte codespace range.
+    two_byte: [[u64; 4]; 256],
+}
+
+impl CodespaceTable {
+    /// Compile a slice of codespace ranges into an O(1) lookup table.
+    pub(crate) fn from_ranges(ranges: &[CodespaceRange]) -> Box<Self> {
+        let mut table = Box::new(Self {
+            one_byte: [0; 4],
+            two_byte_lead: [0; 4],
+            two_byte: [[0; 4]; 256],
+        });
+        for &range in ranges {
+            match range {
+                CodespaceRange::OneByte { lo, hi } => {
+                    set_byte_range(&mut table.one_byte, lo, hi);
+                }
+                CodespaceRange::TwoByte { lo, hi } => {
+                    set_byte_range(&mut table.two_byte_lead, lo[0], hi[0]);
+                    let mut mask = [0_u64; 4];
+                    set_byte_range(&mut mask, lo[1], hi[1]);
+                    let mut b0 = lo[0];
+                    loop {
+                        for (dst, src) in table.two_byte[usize::from(b0)].iter_mut().zip(mask) {
+                            *dst |= src;
+                        }
+                        if b0 == hi[0] {
+                            break;
+                        }
+                        b0 += 1;
+                    }
+                }
+            }
+        }
+        table
+    }
+
+    /// Return whether `b` belongs to a one-byte codespace range.
+    pub(crate) const fn matches_one_byte(&self, b: u8) -> bool {
+        test_byte(&self.one_byte, b)
+    }
+
+    /// Return whether `b0` is a valid lead byte of any two-byte codespace range.
+    pub(crate) const fn is_two_byte_lead(&self, b0: u8) -> bool {
+        test_byte(&self.two_byte_lead, b0)
+    }
+
+    /// Return whether `(b0, b1)` belongs to a two-byte codespace range.
+    pub(crate) const fn matches_two_byte(&self, b0: u8, b1: u8) -> bool {
+        test_byte(&self.two_byte[b0 as usize], b1)
+    }
+}
+
+/// Result of parsing a `ToUnicode` CMap stream.
+#[derive(Debug)]
+pub(crate) struct ParsedCMap {
+    /// Character code (lowercase hex) to Unicode mappings.
+    pub(crate) mappings: CMap,
+    /// The character code mapped to ASCII space (U+0020), if present.
+    pub(crate) space_cid: Option<i64>,
+    /// Inclusive codespace ranges parsed from `begincodespacerange` blocks, if present.
+    pub(crate) codespace_ranges: Vec<CodespaceRange>,
+}
+
+/// How to segment character code byte streams for a `ToUnicode` CMap.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum CMapCodeWidth {
+    /// All character codes are one byte (two hex digits).
+    OneByte,
+    /// All character codes are two bytes (four hex digits), the common `Identity-H`/`V` case.
+    TwoByte,
+    /// Variable-length codespace table compiled from `begincodespacerange` (both 1- and 2-byte).
+    Codespace(Box<CodespaceTable>),
+    /// Fallback when `begincodespacerange` is absent (or does not cover `mappings`'s key widths)
+    /// and `ToUnicode` contains both 1- and 2-byte keys.
+    Mixed,
+}
+
+impl CMapCodeWidth {
+    /// Determine how to segment character codes for a `Type0` font's `ToUnicode` CMap.
+    ///
+    /// `Identity-H` and `Identity-V` encodings always use two-byte character codes
+    /// (ISO 32000-1:2008, Section 9.7.5.2), regardless of `begincodespacerange`. For other
+    /// encodings, `begincodespacerange` is used when present and covers every 1- or 2-byte key
+    /// width present in `mappings`; otherwise widths are inferred from `mappings`.
+    pub(crate) fn resolve(
+        codespace_ranges: &[CodespaceRange],
+        mappings: &CMap,
+        is_identity_encoding: bool,
+    ) -> Self {
+        if is_identity_encoding {
+            return Self::TwoByte;
+        }
+
+        let mut map_has_one_byte = false;
+        let mut map_has_two_byte = false;
+        for key in mappings.keys() {
+            match key.len() {
+                2 => map_has_one_byte = true,
+                4 => map_has_two_byte = true,
+                _ => {}
+            }
+            if map_has_one_byte && map_has_two_byte {
+                break;
+            }
+        }
+
+        if !codespace_ranges.is_empty() {
+            let cs_has_one_byte = codespace_ranges
+                .iter()
+                .any(|r| matches!(r, CodespaceRange::OneByte { .. }));
+            let cs_has_two_byte = codespace_ranges
+                .iter()
+                .any(|r| matches!(r, CodespaceRange::TwoByte { .. }));
+
+            // Use `begincodespacerange` only when it declares every 1- or 2-byte key width
+            // present in `mappings`, so an inaccurate codespace declaration does not drop text.
+            let covers_mapped_widths =
+                (!map_has_one_byte || cs_has_one_byte) && (!map_has_two_byte || cs_has_two_byte);
+            if covers_mapped_widths {
+                return match (cs_has_one_byte, cs_has_two_byte) {
+                    (true, false) => Self::OneByte,
+                    (false, true) => Self::TwoByte,
+                    _ => Self::Codespace(CodespaceTable::from_ranges(codespace_ranges)),
+                };
+            }
+        }
+
+        match (map_has_one_byte, map_has_two_byte) {
+            (true, true) => Self::Mixed,
+            (true, false) => Self::OneByte,
+            (false, _) => Self::TwoByte,
+        }
+    }
+}
+
 /// The type of encoding used by a font.
 #[derive(Clone, Debug)]
 pub(crate) enum FontEncoding {
@@ -170,17 +353,15 @@ pub(crate) enum FontEncoding {
     },
     /// CID-keyed, or glyph ID-encoded font. For this encoding, the font usually is a subsetted
     /// embedded font (i.e., a CID-keyed subset of a font that's embedded), and we need to check
-    /// the `ToUnicode` CMap for that font. It is possible to also use non-ToUnicode CMaps; we do
-    /// not yet handle this case.
-    ///
-    /// Modern PDFs, such as those generated by `pdflatex`, use CID-keyed font subsets, with
-    /// two-byte (or multi-byte, but we don't yet handle this) CIDs, custom glyph ID maps, and
-    /// `ToUnicode` CMaps for real text extraction.
+    /// the `ToUnicode` CMap for that font. Predefined non-ToUnicode Adobe CID CMaps and 3/4-byte
+    /// codes are not directly interpreted; decoding relies on the `ToUnicode` CMap keys.
     CIDKeyed {
         /// The char-code-to-Unicode mappings parsed from the `ToUnicode` CMap.
         mappings: CMap,
         /// The char code that maps to a space (U+0020), if the CMap defines one.
         space_cid: Option<i64>,
+        /// The source code byte width(s) present in `mappings`.
+        code_width: CMapCodeWidth,
     },
     /// A CID-keyed font with no `ToUnicode` CMap. Text in such fonts cannot be reliably
     /// extracted, so instead of erroring out, the parser skips text set in these fonts and
@@ -396,7 +577,12 @@ fn parse_bfrange_block(
             if unicode == " " {
                 *space_cid = Some(i64::from(i));
             }
-            cmap.insert(format!("{i:04x}"), unicode);
+            let key = if start_cid.len() == 2 && end_cid.len() == 2 {
+                format!("{i:02x}")
+            } else {
+                format!("{i:04x}")
+            };
+            cmap.insert(key, unicode);
 
             if cmap.len() > MAX_CMAP_ENTRIES {
                 return Err(PdfError::EncodingError(format!(
@@ -409,13 +595,91 @@ fn parse_bfrange_block(
     Ok(())
 }
 
+/// Parse all `begincodespacerange`..`endcodespacerange` blocks in a CMap.
+///
+/// Extracts `<lo>` `<hi>` hex pairs regardless of spacing or line breaks. Only one-byte (2 hex
+/// digits) and two-byte (4 hex digits) ranges with matching widths and valid per-byte bounds
+/// (`lo[k] <= hi[k]`) are kept; malformed or 3/4-byte entries are ignored. Rejects CMaps with
+/// more than [`MAX_CODESPACE_RANGES`] range pairs.
+fn parse_codespace_ranges(cmap: &str, font_key: &str) -> Result<Vec<CodespaceRange>, PdfError> {
+    let mut ranges = Vec::new();
+    let mut seen_pairs = 0;
+    let mut pos = 0;
+
+    while let Some(rel_start) = cmap[pos..].find("begincodespacerange") {
+        let block_start = pos + rel_start + "begincodespacerange".len();
+        let Some(rel_end) = cmap[block_start..].find("endcodespacerange") else {
+            log::warn!("ToUnicode CMap has `begincodespacerange` without `endcodespacerange`");
+            break;
+        };
+        let block = &cmap[block_start..block_start + rel_end];
+        pos = block_start + rel_end + "endcodespacerange".len();
+
+        let mut cursor = block;
+        let mut next_hex_token = || -> Option<&str> {
+            let open = cursor.find('<')?;
+            let rest = &cursor[open + 1..];
+            let close = rest.find('>')?;
+            let token = rest[..close].trim();
+            cursor = &rest[close + 1..];
+            Some(token)
+        };
+
+        while let (Some(lo_hex), Some(hi_hex)) = (next_hex_token(), next_hex_token()) {
+            seen_pairs += 1;
+            if seen_pairs > MAX_CODESPACE_RANGES {
+                return Err(PdfError::EncodingError(format!(
+                    "CMap for {font_key} exceeds maximum allowed codespace ranges."
+                )));
+            }
+            if lo_hex.len() != hi_hex.len() {
+                log::warn!(
+                    "Ignoring codespace range with mismatched widths: <{lo_hex}> <{hi_hex}>"
+                );
+                continue;
+            }
+            match lo_hex.len() {
+                2 => {
+                    if let (Ok(lo), Ok(hi)) = (
+                        u8::from_str_radix(lo_hex, 16),
+                        u8::from_str_radix(hi_hex, 16),
+                    ) && lo <= hi
+                    {
+                        ranges.push(CodespaceRange::OneByte { lo, hi });
+                    }
+                }
+                4 => {
+                    if let (Ok(lo_val), Ok(hi_val)) = (
+                        u16::from_str_radix(lo_hex, 16),
+                        u16::from_str_radix(hi_hex, 16),
+                    ) {
+                        let lo = lo_val.to_be_bytes();
+                        let hi = hi_val.to_be_bytes();
+                        if lo[0] <= hi[0] && lo[1] <= hi[1] {
+                            ranges.push(CodespaceRange::TwoByte { lo, hi });
+                        }
+                    }
+                }
+                _ => {
+                    log::debug!(
+                        "Ignoring unsupported {}-hex-digit codespace range <{lo_hex}> <{hi_hex}>",
+                        lo_hex.len()
+                    );
+                }
+            }
+        }
+    }
+
+    Ok(ranges)
+}
+
 /// Parse a CMap string. A font key is taken as reference to provide more context in errors.
 ///
-/// Currently, this CMap parser supports multiple `beginbfchar`..`endbfchar` and
-/// `beginbfrange`..`endbfrange`s, but does not support more complex use cases such as those
-/// involving `begincidrange`..`endcidrange`. Note that per ISO 32000-1:2008, §9.7.5.4(e),
-/// `beginrearrangedfont`..`endrearrangedfont` should not be used in embedded CMaps; moreover,
-/// `usefont`s should only specify a font number of 0.
+/// Currently, this CMap parser supports `begincodespacerange`..`endcodespacerange` plus multiple
+/// `beginbfchar`..`endbfchar` and `beginbfrange`..`endbfrange` blocks, but does not support more
+/// complex use cases such as those involving `begincidrange`..`endcidrange`. Note that per ISO
+/// 32000-1:2008, Section 9.7.5.4(e), `beginrearrangedfont`..`endrearrangedfont` should not be used
+/// in embedded CMaps; moreover, `usefont`s should only specify a font number of 0.
 ///
 /// # Arguments
 ///
@@ -424,8 +688,8 @@ fn parse_bfrange_block(
 ///
 /// # Returns
 ///
-/// A tuple of a [`HashMap<String, String>`] mapping CIDs to readable characters, and the char
-/// code of the space character (U+0020), if the CMap defines one.
+/// A [`ParsedCMap`] containing the CID-to-Unicode mappings, optional space char code, and any
+/// parsed codespace ranges.
 ///
 /// # Errors
 ///
@@ -438,12 +702,10 @@ fn parse_bfrange_block(
 ///     * Any of the specified ranges in a `bfrange` block contains an end index that overflows,
 ///       disallowed by the spec.
 ///     * The CMap contains more than 8192 entries (heuristically chosen).
-pub(crate) fn parse_cmap(
-    cmap: &str,
-    font_key: &str,
-) -> Result<(HashMap<String, String>, Option<i64>), PdfError> {
+pub(crate) fn parse_cmap(cmap: &str, font_key: &str) -> Result<ParsedCMap, PdfError> {
     let mut mappings = HashMap::new();
     let mut space_cid = None;
+    let codespace_ranges = parse_codespace_ranges(cmap, font_key)?;
     let bytes = cmap.as_bytes();
 
     let mut cmap_pos = 0;
@@ -497,7 +759,11 @@ pub(crate) fn parse_cmap(
         )));
     }
 
-    Ok((mappings, space_cid))
+    Ok(ParsedCMap {
+        mappings,
+        space_cid,
+        codespace_ranges,
+    })
 }
 
 /// Read and parse a font's `ToUnicode` CMap.
@@ -510,7 +776,7 @@ pub(crate) fn parse_cmap(
 ///
 /// # Returns
 ///
-/// The parsed character-code mappings and the code mapped to U+0020, if present.
+/// The parsed [`ParsedCMap`] containing mappings, optional space code, and codespace ranges.
 ///
 /// # Errors
 ///
@@ -521,7 +787,7 @@ fn read_to_unicode_cmap(
     doc: &Document,
     to_unicode: &Object,
     font_key: &str,
-) -> Result<(CMap, Option<i64>), PdfError> {
+) -> Result<ParsedCMap, PdfError> {
     let cmap_ref = to_unicode.as_reference().map_err(|_| {
         PdfError::EncodingError(format!(
             "Font {font_key}'s ToUnicode CMap could not be read."
@@ -566,7 +832,6 @@ fn read_to_unicode_cmap(
 /// * `PdfError::PageFontError` if getting page fonts failed.
 /// * `PdfError::FontNotFound` if the font key does not exist.
 /// * `PdfError::EncodingError` if the font dictionary:
-///      * Has an /Encoding that could not be read
 ///      * Has a ToUnicode CMap that could not be read or deflated.
 ///      * Has a ToUnicode CMap without a `beginbfchar`, `endbfchar`, `beginbfrange`, or
 ///        `endbfrange` marker.
@@ -610,7 +875,7 @@ pub(crate) fn compute_font_encoding(
     if ["Type1", "MMType1", "TrueType", "Type3"].contains(&font_subtype) {
         let (mappings, space_code) = match font_obj.get("ToUnicode") {
             Some(to_unicode) => match read_to_unicode_cmap(doc, to_unicode, font_key) {
-                Ok((mappings, space_code)) => (Some(mappings), space_code),
+                Ok(parsed) => (Some(parsed.mappings), parsed.space_cid),
                 Err(error) => {
                     log::warn!(
                         "Ignoring unusable ToUnicode CMap for simple font {font_key}: {error}"
@@ -626,42 +891,17 @@ pub(crate) fn compute_font_encoding(
         });
     }
 
-    // Test 2: if the font has:
-    //   /Encoding /Identity-H
-    //   /Encoding /Identity-V
-    // then it is likely a CID-keyed font. However, if it has:
-    //   /Encoding /WinAnsiEncoding
-    //   /Encoding /MacRomanEncoding
-    // it is likely a "simple" font.
-    let Some(font_encoding) = font_obj.get("Encoding") else {
-        log::warn!(
-            "Could not determine font type for {font_key}, assuming simple. This may be wrong."
-        );
-        return Ok(FontEncoding::Simple {
-            mappings: None,
-            space_code: None,
-        });
-    };
-    let font_encoding = str::from_utf8(font_encoding.as_name().map_err(|_| {
-        PdfError::EncodingError(format!(
-            "Expected font {font_key}'s Encoding key to be a `name`"
-        ))
-    })?)
-    .map_err(|e| {
-        PdfError::EncodingError(format!(
-            "Font {font_key}'s Encoding name is not valid UTF-8: {e}"
-        ))
-    })?;
+    // Test 2: Type0 fonts are composite (CID-keyed) fonts. Decoding relies on their `ToUnicode`
+    // CMap (supporting 1-byte, 2-byte, and mixed 1/2-byte codes via `begincodespacerange` or key
+    // width fallback; predefined non-ToUnicode CMaps and 3/4-byte codes are not interpreted
+    // directly). Also recognize Identity-H/V encodings when a non-standard subtype is used.
+    let is_identity_encoding = font_obj
+        .get("Encoding")
+        .and_then(|enc| enc.as_name().ok())
+        .is_some_and(|enc| matches!(enc, b"Identity-H" | b"Identity-V"));
+    let is_cid_keyed = font_subtype == "Type0" || is_identity_encoding;
 
-    if ["WinAnsiEncoding", "MacRomanEncoding"].contains(&font_encoding) {
-        Ok(FontEncoding::Simple {
-            mappings: None,
-            space_code: None,
-        })
-    } else if ["Identity-H", "Identity-V"].contains(&font_encoding) || font_encoding == "Type0" {
-        // Test 3: if the font has:
-        //   /Subtype /Type0
-        // then it is likely a CID-keyed font.
+    if is_cid_keyed {
         let Some(to_unicode) = font_obj.get("ToUnicode") else {
             log::debug!(
                 "CID-keyed font {font_key} does not have a ToUnicode CMap; text using it will be skipped."
@@ -669,11 +909,17 @@ pub(crate) fn compute_font_encoding(
             return Ok(FontEncoding::Unmappable);
         };
 
-        let (mappings, space_cid) = read_to_unicode_cmap(doc, to_unicode, font_key)?;
+        let parsed = read_to_unicode_cmap(doc, to_unicode, font_key)?;
+        let code_width = CMapCodeWidth::resolve(
+            &parsed.codespace_ranges,
+            &parsed.mappings,
+            is_identity_encoding,
+        );
 
         Ok(FontEncoding::CIDKeyed {
-            mappings,
-            space_cid,
+            mappings: parsed.mappings,
+            space_cid: parsed.space_cid,
+            code_width,
         })
     } else {
         // If we got here, then we don't have a good idea; emit a warning and assume Simple.
@@ -912,7 +1158,7 @@ mod tests {
 <000b> <000c> <0028>
 endbfrange";
 
-        let (mappings, _) = parse_cmap(cmap, "F1").expect("ranged CMap should parse");
+        let ParsedCMap { mappings, .. } = parse_cmap(cmap, "F1").expect("ranged CMap should parse");
 
         assert_eq!(mappings.len(), 2);
         assert_eq!(mappings.get("000b"), Some(&"(".to_string()));
@@ -929,7 +1175,7 @@ endbfrange";
 <0050> <0050> <005a>
 endbfrange";
 
-        let (mappings, _) = parse_cmap(cmap, "F2").expect("ranged CMap should parse");
+        let ParsedCMap { mappings, .. } = parse_cmap(cmap, "F2").expect("ranged CMap should parse");
 
         assert_eq!(mappings.len(), 4);
         assert_eq!(mappings.get("0041"), Some(&"a".to_string()));
@@ -963,7 +1209,8 @@ endbfchar
 <0002> <0042>
 endbfchar";
 
-        let (mappings, _) = parse_cmap(cmap, "F5").expect("multi-block bfchar CMap should parse");
+        let ParsedCMap { mappings, .. } =
+            parse_cmap(cmap, "F5").expect("multi-block bfchar CMap should parse");
 
         test_eq!(mappings.len(), 2);
         test_eq!(mappings.get("0001"), Some(&"A".to_string()));
@@ -982,7 +1229,8 @@ endbfrange
 <0003> <0003> <005a>
 endbfrange";
 
-        let (mappings, _) = parse_cmap(cmap, "F6").expect("multi-block bfrange CMap should parse");
+        let ParsedCMap { mappings, .. } =
+            parse_cmap(cmap, "F6").expect("multi-block bfrange CMap should parse");
 
         test_eq!(mappings.len(), 3);
         test_eq!(mappings.get("0001"), Some(&"A".to_string()));
@@ -995,6 +1243,10 @@ endbfrange";
         // A CMap may contain both bfchar and bfrange blocks; mappings from both kinds must be
         // collected.
         let cmap = "\
+2 begincodespacerange
+<00><7F>
+<8140> <FEFE>
+endcodespacerange
 1 beginbfchar
 <0001> <0041>
 endbfchar
@@ -1002,12 +1254,36 @@ endbfchar
 <0002> <0003> <0042>
 endbfrange";
 
-        let (mappings, _) = parse_cmap(cmap, "F7").expect("mixed-kind CMap should parse");
+        let ParsedCMap {
+            mappings,
+            codespace_ranges,
+            ..
+        } = parse_cmap(cmap, "F7").expect("mixed-kind CMap should parse");
 
         test_eq!(mappings.len(), 3);
         test_eq!(mappings.get("0001"), Some(&"A".to_string()));
         test_eq!(mappings.get("0002"), Some(&"B".to_string()));
         test_eq!(mappings.get("0003"), Some(&"C".to_string()));
+        test_eq!(
+            codespace_ranges,
+            vec![
+                CodespaceRange::OneByte { lo: 0x00, hi: 0x7f },
+                CodespaceRange::TwoByte {
+                    lo: [0x81, 0x40],
+                    hi: [0xfe, 0xfe],
+                },
+            ]
+        );
+
+        // Oversized begincodespacerange blocks must be rejected rather than stalling parsing.
+        let mut oversized = String::from("1 begincodespacerange\n");
+        for _ in 0..=MAX_CODESPACE_RANGES {
+            oversized.push_str("<0000> <FFFF>\n");
+        }
+        oversized.push_str("endcodespacerange\n1 beginbfchar\n<0001> <0041>\nendbfchar");
+        let err = parse_cmap(&oversized, "F7_oversized")
+            .expect_err("oversized begincodespacerange should error");
+        assert!(matches!(err, PdfError::EncodingError(_)));
     }
 
     #[test]
@@ -1029,14 +1305,16 @@ endbfrange";
 1 beginbfchar
 <0003> <0020>
 endbfchar";
-        let (_, space_cid) = parse_cmap(cmap, "F8").expect("bfchar CMap should parse");
+        let ParsedCMap { space_cid, .. } =
+            parse_cmap(cmap, "F8").expect("bfchar CMap should parse");
         test_eq!(space_cid, Some(3));
 
         let cmap = "\
 1 beginbfrange
 <0001> <0002> <0020>
 endbfrange";
-        let (_, space_cid) = parse_cmap(cmap, "F9").expect("bfrange CMap should parse");
+        let ParsedCMap { space_cid, .. } =
+            parse_cmap(cmap, "F9").expect("bfrange CMap should parse");
         test_eq!(space_cid, Some(1));
 
         // No space mapping at all means no space CID.
@@ -1044,7 +1322,8 @@ endbfrange";
 1 beginbfchar
 <0001> <0041>
 endbfchar";
-        let (_, space_cid) = parse_cmap(cmap, "F10").expect("CMap without space should parse");
+        let ParsedCMap { space_cid, .. } =
+            parse_cmap(cmap, "F10").expect("CMap without space should parse");
         test_eq!(space_cid, None);
     }
 
@@ -1182,6 +1461,7 @@ endbfchar";
         let encoding = FontEncoding::CIDKeyed {
             mappings: HashMap::new(),
             space_cid: Some(32),
+            code_width: CMapCodeWidth::TwoByte,
         };
 
         let width = get_space_width(&doc, &font_dict, "F1", &encoding);
@@ -1205,9 +1485,105 @@ endbfchar";
         let encoding = FontEncoding::CIDKeyed {
             mappings: HashMap::new(),
             space_cid: Some(32),
+            code_width: CMapCodeWidth::TwoByte,
         };
 
         let width = get_space_width(&doc, &font_dict, "F1", &encoding);
         test_eq!(Some(width), Some(600.0));
+    }
+
+    #[test]
+    fn test_compute_font_encoding_type0_with_named_and_stream_cmaps() {
+        struct Case<'a> {
+            key: &'a str,
+            encoding: Object,
+            cmap: Option<&'a [u8]>,
+            expected_width: Option<CMapCodeWidth>,
+            expected_entries: &'a [(&'a str, &'a str)],
+        }
+
+        let mut doc = Document::with_version("1.5");
+        let enc_stream_id = doc.add_object(lopdf::Stream::new(Dictionary::new(), Vec::new()));
+
+        let cases = [
+            Case {
+                key: "F1",
+                encoding: Object::Name(b"UniGB-UCS2-H".to_vec()),
+                cmap: Some(b"2 beginbfchar\n<0001> <4e2d>\n<0002> <6587>\nendbfchar"),
+                expected_width: Some(CMapCodeWidth::TwoByte),
+                expected_entries: &[("0001", "\u{4e2d}"), ("0002", "\u{6587}")],
+            },
+            Case {
+                key: "F2",
+                encoding: Object::Reference(enc_stream_id),
+                cmap: Some(b"1 beginbfrange\n<41> <42> <0041>\nendbfrange"),
+                expected_width: Some(CMapCodeWidth::OneByte),
+                expected_entries: &[("41", "A"), ("42", "B")],
+            },
+            Case {
+                key: "F3",
+                encoding: Object::Name(b"GBK-EUC-H".to_vec()),
+                cmap: Some(b"2 beginbfchar\n<41> <0041>\n<b0a1> <554a>\nendbfchar"),
+                expected_width: Some(CMapCodeWidth::Mixed),
+                expected_entries: &[("41", "A"), ("b0a1", "\u{554a}")],
+            },
+            Case {
+                key: "F4",
+                encoding: Object::Name(b"GBK-EUC-H".to_vec()),
+                cmap: Some(
+                    b"2 begincodespacerange\n<00> <7F>\n<8140> <FEFE>\nendcodespacerange\n1 beginbfchar\n<b0a1> <554a>\nendbfchar",
+                ),
+                expected_width: Some(CMapCodeWidth::Codespace(CodespaceTable::from_ranges(&[
+                    CodespaceRange::OneByte { lo: 0x00, hi: 0x7f },
+                    CodespaceRange::TwoByte {
+                        lo: [0x81, 0x40],
+                        hi: [0xfe, 0xfe],
+                    },
+                ]))),
+                expected_entries: &[("b0a1", "\u{554a}")],
+            },
+            Case {
+                key: "F5",
+                encoding: Object::Name(b"UniGB-UCS2-H".to_vec()),
+                cmap: None,
+                expected_width: None,
+                expected_entries: &[],
+            },
+        ];
+
+        for case in cases {
+            let mut entries = vec![
+                ("Type", Object::Name(b"Font".to_vec())),
+                ("Subtype", Object::Name(b"Type0".to_vec())),
+                ("Encoding", case.encoding),
+            ];
+            if let Some(cmap) = case.cmap {
+                let cmap_id = doc.add_object(lopdf::Stream::new(Dictionary::new(), cmap.to_vec()));
+                entries.push(("ToUnicode", Object::Reference(cmap_id)));
+            }
+            let font_id = doc.add_object(Dictionary::from_iter(entries));
+            let dict = font_dict_map(&doc, font_id);
+            let encoding = compute_font_encoding(&doc, &dict, case.key)
+                .expect("Type0 font encoding computation should succeed");
+            match (encoding, case.expected_width) {
+                (
+                    FontEncoding::CIDKeyed {
+                        mappings,
+                        code_width,
+                        ..
+                    },
+                    Some(expected),
+                ) => {
+                    test_eq!(code_width, expected);
+                    for &(k, v) in case.expected_entries {
+                        test_eq!(mappings.get(k).map(String::as_str), Some(v));
+                    }
+                }
+                (FontEncoding::Unmappable, None) => {}
+                (other, expected) => {
+                    panic!("Font {}: expected {expected:?}, got {other:?}", case.key)
+                }
+            }
+        }
     }
 }

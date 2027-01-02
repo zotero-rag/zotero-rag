@@ -17,8 +17,8 @@ use ordered_float::OrderedFloat;
 
 use crate::edits::{Edit, EditType, apply_edits};
 use crate::fonts::{
-    CMap, DEFAULT_SPACE_WIDTH, FONT_TRANSFORMS, FontEncoding, FontSizeMarker, IterCodepoints,
-    SPACE_WIDTH_FRACTION, compute_font_encoding, get_font, get_space_width,
+    CMap, CMapCodeWidth, DEFAULT_SPACE_WIDTH, FONT_TRANSFORMS, FontEncoding, FontSizeMarker,
+    IterCodepoints, SPACE_WIDTH_FRACTION, compute_font_encoding, get_font, get_space_width,
 };
 use crate::tokenizer::{Token, tokenize};
 
@@ -192,16 +192,15 @@ pub(crate) type PageID = (u32, u16);
 ///
 /// # Arguments
 ///
-/// * `y_history`: A slice of (position, font size) tuples where each `position` refers to an
+/// * `y_history` - A slice of `(position, y)` tuples where each `position` refers to a byte
 ///   index in `parsed`.
-/// * `parsed`: A mutable reference to a string that should be updated with sub/superscript
-///   markers.
+/// * `parsed` - The extracted text to inspect when computing sub/superscript marker edits.
 ///
 /// # Returns
 ///
 /// A list of `Edit`s to apply.
 #[must_use]
-fn get_script_marker_edits(y_history: &[(usize, f32)], parsed: &mut String) -> Vec<Edit> {
+fn get_script_marker_edits(y_history: &[(usize, f32)], parsed: &str) -> Vec<Edit> {
     let mut additions: Vec<Edit> = Vec::new();
     let mut i = y_history.len().saturating_sub(1);
     while i > 0 {
@@ -222,22 +221,17 @@ fn get_script_marker_edits(y_history: &[(usize, f32)], parsed: &mut String) -> V
         // ...and go in pairs. We can only collect the additions at this point, since they may
         // be overlapping.
         while j < i {
-            const BACKSLASH_ASCII: u8 = 92;
-
-            // The offset measures how much we need to shift the opening curly braces by. This
-            // is because while symbols are single characters in math fonts (such as CMEX),
-            // they expand to a longer string, so we account for the difference in lengths.
-            let offset = if parsed.as_bytes().get(y_history[j].0) == Some(&BACKSLASH_ASCII)
-                && let Some(space_pos) = parsed[y_history[j].0..].find(' ')
-            {
-                space_pos
-            } else {
-                0
-            };
+            let script_start = y_history[j].0;
+            let script_end = y_history[j + 1].0;
 
             // Keep the space that separates the script from the next word outside the braces.
-            let script_end = y_history[j + 1].0;
-            let closing_idx = script_end - usize::from(parsed[..script_end].ends_with(' '));
+            let closing_idx =
+                script_end - usize::from(parsed[script_start..script_end].ends_with(' '));
+            if closing_idx <= script_start {
+                j += 2;
+                continue;
+            }
+
             additions.push(Edit {
                 start: closing_idx,
                 end: closing_idx + 1,
@@ -246,8 +240,8 @@ fn get_script_marker_edits(y_history: &[(usize, f32)], parsed: &mut String) -> V
 
             // TODO: Refine the below rule.
             additions.push(Edit {
-                start: y_history[j].0 + offset,
-                end: y_history[j].0 + offset + 2, // both cases below have length 2
+                start: script_start,
+                end: script_start + 2, // both cases below have length 2
                 r#type: EditType::Insert(if y_history[j].1 > y_history[j_orig].1 {
                     "^{".into()
                 } else {
@@ -279,28 +273,49 @@ struct ParseResult {
     font_size_markers: Vec<FontSizeMarker>,
     /// Body font size
     body_font_size: Option<f32>,
-    /// The number of characters that were skipped on this page because they used CID-keyed fonts
-    /// without a usable `ToUnicode` CMap.
+    /// The number of characters skipped on this page because they used unmappable CID-keyed fonts
+    /// or character codes missing from a `ToUnicode` CMap.
     skipped_chars: usize,
+}
+
+const LOWER_HEX: &[u8; 16] = b"0123456789abcdef";
+
+/// Look up a one-byte character code in a `ToUnicode` CMap without allocating a key.
+fn lookup_cid_1byte(mappings: &CMap, code: u8) -> Option<&str> {
+    let key = [
+        LOWER_HEX[usize::from(code >> 4)],
+        LOWER_HEX[usize::from(code & 0x0f)],
+    ];
+    std::str::from_utf8(&key)
+        .ok()
+        .and_then(|k| mappings.get(k))
+        .map(String::as_str)
+}
+
+/// Look up a two-byte character code in a `ToUnicode` CMap without allocating a key.
+fn lookup_cid_2byte(mappings: &CMap, hi: u8, lo: u8) -> Option<&str> {
+    let key = [
+        LOWER_HEX[usize::from(hi >> 4)],
+        LOWER_HEX[usize::from(hi & 0x0f)],
+        LOWER_HEX[usize::from(lo >> 4)],
+        LOWER_HEX[usize::from(lo & 0x0f)],
+    ];
+    std::str::from_utf8(&key)
+        .ok()
+        .and_then(|k| mappings.get(k))
+        .map(String::as_str)
+}
+
+/// Look up a two-byte character code in a `ToUnicode` CMap, falling back to the two-digit key
+/// when the high byte is zero (for malformed two-digit `bfrange` entries in two-byte fonts).
+fn lookup_cid_2byte_or_low_byte(mappings: &CMap, hi: u8, lo: u8) -> Option<&str> {
+    lookup_cid_2byte(mappings, hi, lo)
+        .or_else(|| (hi == 0).then(|| lookup_cid_1byte(mappings, lo)).flatten())
 }
 
 /// Look up a one-byte character code in a simple font's `ToUnicode` CMap without allocating a key.
 fn simple_cmap_mapping(mappings: &CMap, code: u8) -> Option<&str> {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let high = HEX[usize::from(code >> 4)];
-    let low = HEX[usize::from(code & 0x0f)];
-    let short_key = [high, low];
-    let short_key =
-        std::str::from_utf8(&short_key).expect("hexadecimal digits are always valid UTF-8");
-    mappings
-        .get(short_key)
-        .or_else(|| {
-            let padded_key = [b'0', b'0', high, low];
-            let padded_key = std::str::from_utf8(&padded_key)
-                .expect("hexadecimal digits are always valid UTF-8");
-            mappings.get(padded_key)
-        })
-        .map(String::as_str)
+    lookup_cid_1byte(mappings, code).or_else(|| lookup_cid_2byte(mappings, 0, code))
 }
 
 /// Append one simple-font character code using the available decoding methods in priority order.
@@ -341,38 +356,182 @@ fn append_simple_code(result: &mut String, code: u8, mappings: Option<&CMap>, fo
 ///
 /// Whitespace between hexadecimal digits is ignored. Character codes present in `mappings` are
 /// converted to Unicode, while unmapped codes use the simple-font fallback decoder. As required by
-/// ISO 32000-1:2008, §7.3.4.3, "Hexadecimal strings", an odd final digit is padded with a zero.
+/// ISO 32000-1:2008, Section 7.3.4.3, "Hexadecimal strings", an odd final digit is padded with a
+/// zero.
 ///
 /// # Arguments
 ///
 /// * `result` - The extracted text buffer to append decoded text to.
-/// * `hex` - The hexadecimal digits from the PDF string, with optional ASCII whitespace.
+/// * `hex` - The hexadecimal digits from the PDF string, with optional PDF whitespace.
 /// * `mappings` - The font's parsed `ToUnicode` mappings, if it has a usable CMap.
 /// * `font_name` - The font's base name, used to select any configured math-font transformation.
 fn append_simple_hex(result: &mut String, hex: &[u8], mappings: Option<&CMap>, font_name: &str) {
-    let mut high_nibble = None;
-    for &digit in hex.iter().filter(|digit| !digit.is_ascii_whitespace()) {
-        let Some(nibble) = char::from(digit)
-            .to_digit(16)
-            .and_then(|value| u8::try_from(value).ok())
-        else {
-            log::warn!("Invalid hexadecimal digit in simple-font text string");
-            return;
-        };
+    for code in IterHexBytes::new(hex) {
+        append_simple_code(result, code, mappings, font_name);
+    }
+}
 
-        if let Some(high) = high_nibble.take() {
-            let code = high << 4 | nibble;
-            append_simple_code(result, code, mappings, font_name);
-        } else {
-            high_nibble = Some(nibble);
+/// Zero-allocation iterator that decodes a PDF hexadecimal string into raw bytes.
+///
+/// PDF whitespace (ISO 32000-1:2008, Section 7.2.2) is ignored, and an odd final hexadecimal
+/// digit is padded with a trailing zero nibble per Section 7.3.4.3. Iteration stops immediately on
+/// the first non-hexadecimal byte so malformed tokens (such as `/ActualText` dictionaries) do not
+/// leak trailing hex-like substrings.
+struct IterHexBytes<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+    invalid: bool,
+}
+
+impl<'a> IterHexBytes<'a> {
+    const fn new(bytes: &'a [u8]) -> Self {
+        Self {
+            bytes,
+            pos: 0,
+            invalid: false,
         }
     }
 
-    // The standard pads an odd final hexadecimal digit with a low-order zero.
-    if let Some(high) = high_nibble {
-        let code = high << 4;
-        append_simple_code(result, code, mappings, font_name);
+    fn next_nibble(&mut self) -> Option<u8> {
+        while let Some(&byte) = self.bytes.get(self.pos) {
+            self.pos += 1;
+            if byte.is_ascii_whitespace() || byte == b'\0' {
+                continue;
+            }
+            if let Some(nibble) = char::from(byte)
+                .to_digit(16)
+                .and_then(|value| u8::try_from(value).ok())
+            {
+                return Some(nibble);
+            }
+            log::warn!("Invalid hexadecimal digit in PDF text string");
+            self.invalid = true;
+            return None;
+        }
+        None
     }
+}
+
+impl Iterator for IterHexBytes<'_> {
+    type Item = u8;
+
+    fn next(&mut self) -> Option<u8> {
+        if self.invalid {
+            return None;
+        }
+        let high = self.next_nibble()?;
+        if let Some(low) = self.next_nibble() {
+            Some((high << 4) | low)
+        } else if self.invalid {
+            None
+        } else {
+            // ISO 32000-1:2008, Section 7.3.4.3 pads an odd final hex digit with zero.
+            Some(high << 4)
+        }
+    }
+}
+
+/// Decode a stream of character code bytes for a CID-keyed font using its `ToUnicode` CMap.
+///
+/// Uses `begincodespacerange` byte bounds when present, or fixed 1-byte / 2-byte / mixed lookup
+/// derived from `mappings` otherwise.
+///
+/// # Arguments
+///
+/// * `result` - The extracted text buffer to append decoded text to.
+/// * `bytes` - Iterator yielding decoded character code bytes.
+/// * `mappings` - The font's parsed `ToUnicode` CMap.
+/// * `code_width` - How to segment `bytes` into character codes.
+///
+/// # Returns
+///
+/// The number of character codes that could not be mapped.
+fn append_cid_bytes(
+    result: &mut String,
+    bytes: impl Iterator<Item = u8>,
+    mappings: &CMap,
+    code_width: &CMapCodeWidth,
+) -> usize {
+    let mut skipped = 0;
+
+    match code_width {
+        CMapCodeWidth::OneByte => {
+            for b in bytes {
+                if let Some(unicode) = lookup_cid_1byte(mappings, b) {
+                    result.push_str(unicode);
+                } else {
+                    log::warn!("CID {b:02x} not found in ToUnicode CMap");
+                    skipped += 1;
+                }
+            }
+        }
+        CMapCodeWidth::TwoByte => {
+            let mut iter = bytes;
+            while let Some(hi) = iter.next() {
+                if let Some(lo) = iter.next() {
+                    if let Some(unicode) = lookup_cid_2byte_or_low_byte(mappings, hi, lo) {
+                        result.push_str(unicode);
+                    } else {
+                        log::warn!("CID {hi:02x}{lo:02x} not found in ToUnicode CMap");
+                        skipped += 1;
+                    }
+                } else {
+                    log::warn!("Truncated trailing byte {hi:02x} in two-byte CID text string");
+                    skipped += 1;
+                }
+            }
+        }
+        CMapCodeWidth::Codespace(table) => {
+            let mut iter = bytes;
+            while let Some(b0) = iter.next() {
+                if table.matches_one_byte(b0) {
+                    if let Some(unicode) = lookup_cid_1byte(mappings, b0) {
+                        result.push_str(unicode);
+                    } else {
+                        log::warn!("CID {b0:02x} not found in ToUnicode CMap");
+                        skipped += 1;
+                    }
+                } else if table.is_two_byte_lead(b0) {
+                    // Per ISO 32000-1:2008, Section 9.7.6.3, a valid lead byte consumes its
+                    // trailing byte even if `(b0, b1)` falls outside the valid two-byte range.
+                    if let Some(b1) = iter.next() {
+                        if table.matches_two_byte(b0, b1)
+                            && let Some(unicode) = lookup_cid_2byte_or_low_byte(mappings, b0, b1)
+                        {
+                            result.push_str(unicode);
+                        } else {
+                            log::warn!("CID {b0:02x}{b1:02x} not found in ToUnicode CMap");
+                            skipped += 1;
+                        }
+                    } else {
+                        log::warn!("Truncated trailing byte {b0:02x} in mixed CID text string");
+                        skipped += 1;
+                    }
+                } else {
+                    log::warn!("Character code byte {b0:02x} did not match any codespace range");
+                    skipped += 1;
+                }
+            }
+        }
+        CMapCodeWidth::Mixed => {
+            let mut iter = bytes.peekable();
+            while let Some(b0) = iter.next() {
+                if let Some(&b1) = iter.peek()
+                    && let Some(unicode) = lookup_cid_2byte(mappings, b0, b1)
+                {
+                    iter.next();
+                    result.push_str(unicode);
+                } else if let Some(unicode) = lookup_cid_1byte(mappings, b0) {
+                    result.push_str(unicode);
+                } else {
+                    log::warn!("CID {b0:02x} not found in ToUnicode CMap");
+                    skipped += 1;
+                }
+            }
+        }
+    }
+
+    skipped
 }
 
 impl PdfParser {
@@ -408,7 +567,6 @@ impl PdfParser {
     /// * `PdfError::PageFontError` if getting page fonts failed.
     /// * `PdfError::FontNotFound` if the font key does not exist.
     /// * `PdfError::EncodingError` if the font dictionary:
-    ///      * Has an /Encoding that could not be read
     ///      * Has a ToUnicode CMap that could not be read or deflated.
     ///      * Has a ToUnicode CMap without a `beginbfchar` or `endbfchar` marker.
     /// * `PdfError::InternalError` if the font dictionary:
@@ -615,8 +773,8 @@ impl PdfParser {
     /// # Returns
     ///
     /// A tuple of the extracted text string with proper spacing applied, and the number of
-    /// characters that were skipped because the current font is CID-keyed but has no usable
-    /// `ToUnicode` CMap (an estimate based on the number of CIDs skipped).
+    /// characters that were skipped because the current font is an unmappable CID-keyed font or a
+    /// character code was missing from its `ToUnicode` CMap.
     #[allow(clippy::too_many_lines)]
     fn process_tj_tokens(
         &mut self,
@@ -656,9 +814,17 @@ impl PdfParser {
                                 );
                             }
                         }
-                        FontEncoding::CIDKeyed { .. } => {
-                            // This shouldn't happen - CID-keyed fonts use Hex tokens
-                            log::warn!("Unexpected Literal token in CID-keyed font");
+                        FontEncoding::CIDKeyed {
+                            mappings,
+                            code_width,
+                            ..
+                        } => {
+                            skipped_chars += append_cid_bytes(
+                                &mut result,
+                                IterCodepoints::new(text),
+                                mappings,
+                                code_width,
+                            );
                         }
                         FontEncoding::Unmappable => {
                             // In a CID-keyed font, literal strings contain two-byte character
@@ -696,18 +862,17 @@ impl PdfParser {
                 Token::Hex(hex_str) => {
                     // CID-keyed font - process hex string
                     match &*font_encoding {
-                        FontEncoding::CIDKeyed { mappings, .. } => {
-                            let hex_text = std::str::from_utf8(hex_str).unwrap_or("");
-                            let mut j = 0;
-                            while j + 4 <= hex_text.len() {
-                                let cid = hex_text[j..j + 4].to_lowercase();
-                                if let Some(unicode) = mappings.get(&cid) {
-                                    result += unicode;
-                                } else {
-                                    log::warn!("CID {cid} not found in ToUnicode CMap");
-                                }
-                                j += 4;
-                            }
+                        FontEncoding::CIDKeyed {
+                            mappings,
+                            code_width,
+                            ..
+                        } => {
+                            skipped_chars += append_cid_bytes(
+                                &mut result,
+                                IterHexBytes::new(hex_str),
+                                mappings,
+                                code_width,
+                            );
                         }
                         FontEncoding::Simple { mappings, .. } => {
                             append_simple_hex(
@@ -1008,6 +1173,12 @@ impl PdfParser {
                         tj_start_idx = None;
                     }
                 }
+                Token::Op(b"BDC" | b"BMC" | b"EMC" | b"DP" | b"MP") => {
+                    // Marked-content operators consume their own property-list operands (such as
+                    // `/ActualText` or `/Lang (en-US)`), which must not carry over to a later
+                    // text-showing operator.
+                    tj_start_idx = None;
+                }
                 Token::Op(b"TJ" | b"Tj" | b"'" | b"\"") => {
                     if let Some(start_idx) = tj_start_idx {
                         let (text, skipped) = self.process_tj_tokens(
@@ -1091,21 +1262,26 @@ impl PdfParser {
         }
 
         // Add edits for sub/super-script markers
-        let script_edits = get_script_marker_edits(&y_history, &mut parsed);
+        let script_edits = get_script_marker_edits(&y_history, &parsed);
         edits.extend_from_slice(&script_edits);
 
         apply_edits(&edits, &mut parsed, &mut tf_history);
 
         let body_font_size = if compute_body_font_size && tf_history.len() > 1 {
-            Some(Into::<f32>::into(
-                tf_history
-                    .iter()
-                    .zip(tf_history.iter().skip(1))
-                    .map(|(a, b)| (a.font_size, b.byte_index.saturating_sub(a.byte_index)))
-                    .max_by_key(|f| f.1)
-                    .unwrap()
-                    .0,
-            ))
+            let mut totals: HashMap<OrderedFloat<f32>, usize> = HashMap::new();
+            for (idx, marker) in tf_history.iter().enumerate() {
+                let end = tf_history
+                    .get(idx + 1)
+                    .map_or(parsed.len(), |next| next.byte_index);
+                *totals.entry(marker.font_size).or_default() +=
+                    parsed[marker.byte_index..end].chars().count();
+            }
+
+            totals
+                .into_iter()
+                .filter(|&(_, len)| len > 0)
+                .max_by_key(|&(size, len)| (len, std::cmp::Reverse(size)))
+                .map(|(size, _)| Into::<f32>::into(size))
         } else {
             None
         };
@@ -1240,11 +1416,11 @@ pub fn extract_text(file_path: &str) -> Result<ExtractedContent, Box<dyn Error>>
         // TODO: Consider making this part of [`PdfParserThresholds`]
         if pct >= 5.0 {
             log::warn!(
-                "Skipped {skipped_chars_total} character(s) ({pct:.1}% of the document): text uses CID-keyed fonts with no usable ToUnicode CMap and could not be extracted."
+                "Skipped {skipped_chars_total} character(s) ({pct:.1}% of the document): text uses CID-keyed fonts without a complete ToUnicode CMap mapping and could not be extracted."
             );
         } else {
             log::debug!(
-                "Skipped {skipped_chars_total} character(s) ({pct:.1}% of the document): text uses CID-keyed fonts with no usable ToUnicode CMap and could not be extracted."
+                "Skipped {skipped_chars_total} character(s) ({pct:.1}% of the document): text uses CID-keyed fonts without a complete ToUnicode CMap mapping and could not be extracted."
             );
         }
     }
@@ -1598,24 +1774,32 @@ mod tests {
 
         let content = content.unwrap().text_content;
         dbg!(&content);
-        for op in [r"\int", r"\sum", r"\infty"] {
+        for op in [r"\int", r"\sum", r"\infty", r"^{\infty}"] {
             assert!(content.contains(op));
         }
+        assert!(!content.contains(r"\infty}^{"));
     }
 
     #[test]
     fn test_script_markers_enclose_whole_script() {
-        // Each script starts at byte 1. It may end in a multi-byte character, and a space may or may
-        // not separate it from the text that follows.
-        for (text, script_end, expected) in [
-            ("a\u{b2}\u{e9} b", 5, "a^{\u{b2}\u{e9}} b"),
-            ("a\u{b2}\u{e9} b", 6, "a^{\u{b2}\u{e9}} b"),
-            ("a\u{e9}b", 3, "a^{\u{e9}}b"),
-            ("a2b", 2, "a^{2}b"),
+        // Each script may end in a multi-byte character, start with a math symbol, and may or may
+        // not be separated from the following text by a space.
+        for (text, script_start, script_y, script_end, expected) in [
+            ("a\u{b2}\u{e9} b", 1, 1.0, 5, "a^{\u{b2}\u{e9}} b"),
+            ("a\u{b2}\u{e9} b", 1, 1.0, 6, "a^{\u{b2}\u{e9}} b"),
+            ("a\u{e9}b", 1, 1.0, 3, "a^{\u{e9}}b"),
+            ("a2b", 1, 1.0, 2, "a^{2}b"),
+            (r"x \infty y", 2, 1.0, 9, r"x ^{\infty} y"),
+            (r"x \infty y", 2, -1.0, 9, r"x _{\infty} y"),
+            (r"a\alpha 2", 1, 1.0, 9, r"a^{\alpha 2}"),
+            (r"a\alpha 2 b", 1, 1.0, 10, r"a^{\alpha 2} b"),
+            ("a b", 2, 1.0, 2, "a b"),
         ] {
             let mut parsed = text.to_string();
-            let edits =
-                get_script_marker_edits(&[(0, 0.0), (1, 1.0), (script_end, 0.0)], &mut parsed);
+            let edits = get_script_marker_edits(
+                &[(0, 0.0), (script_start, script_y), (script_end, 0.0)],
+                &parsed,
+            );
             apply_edits(&edits, &mut parsed, &mut []);
 
             test_eq!(parsed, expected);
@@ -2113,6 +2297,222 @@ endbfrange";
             "Expected adjacent Tj ops to form one word 'Hello', got {:?}",
             result.content
         );
+    }
+
+    #[test]
+    fn test_cid_keyed_hex_handles_whitespace_padding_and_non_ascii() {
+        let cmap = b"\
+7 beginbfchar
+<0040> <0040>
+<0041> <0041>
+<0042> <0042>
+<0043> <4e2d>
+<004a> <004a>
+<0066> <0058>
+<0069> <0059>
+endbfchar";
+
+        // Spaces, newlines, tabs, and NUL inside hex strings, uppercase hex digits, an odd
+        // trailing CID group padded with trailing zero (<004> -> 0040), non-ASCII bytes inside a
+        // malformed hex string (<123\xc3\xa9>), literal and hex /ActualText property lists before
+        // valid hex (neither may leak FEFF/0066/0069 as CIDs), and two-byte literal strings.
+        let content = concat!(
+            "BT /F1 12 Tf ",
+            "<00 41\n00\t42\x000043 004A> Tj ",
+            "<004> Tj ",
+            "<123\u{00e9}> Tj ",
+            "/Span <</ActualText (h\u{00e9}h\u{00e9}h\u{00e9}h\u{00e9})>> BDC ",
+            "<0041 0042> Tj ",
+            "EMC ",
+            "/Span <</ActualText <FEFF00660069>>> BDC ",
+            "<0041> Tj ",
+            "EMC ",
+            "/Span<</ActualText<FEFF00660069>>> BDC ",
+            "<0042> Tj ",
+            "EMC ",
+            "/Span << /ActualText <FEFF0041> /Lang (en-US) >> BDC ",
+            "<0041> Tj ",
+            "EMC ",
+            "(\\000A\\000B) Tj ",
+            "ET"
+        );
+        let (doc, page_id) = doc_with_font(
+            content.as_bytes(),
+            vec![
+                ("Type", lopdf::Object::Name(b"Font".to_vec())),
+                ("Subtype", lopdf::Object::Name(b"Type0".to_vec())),
+                ("BaseFont", lopdf::Object::Name(b"CJKFont".to_vec())),
+                ("Encoding", lopdf::Object::Name(b"UniGB-UCS2-H".to_vec())),
+            ],
+            Some(cmap),
+        );
+
+        let mut parser = PdfParser::default();
+        let result = parser
+            .parse_content(&doc, page_id, 0, false)
+            .expect("CID-keyed hex decoding should not fail or panic");
+
+        test_eq!(result.content, "AB\u{4e2d}J@ABABAAB");
+
+        // In a 1-byte Type0 font, `/Lang (AB)` after hex `/ActualText` must be discarded at BDC
+        // rather than decoded as displayed text by the following `Tj`.
+        let one_byte_cmap = b"\
+2 beginbfchar
+<41> <0041>
+<42> <0042>
+endbfchar";
+        let (doc, page_id) = doc_with_font(
+            b"BT /F1 12 Tf /Span << /ActualText <FEFF0041> /Lang (AB) >> BDC <41> Tj EMC ET",
+            vec![
+                ("Type", lopdf::Object::Name(b"Font".to_vec())),
+                ("Subtype", lopdf::Object::Name(b"Type0".to_vec())),
+                ("BaseFont", lopdf::Object::Name(b"OneByteFont".to_vec())),
+                ("Encoding", lopdf::Object::Name(b"CustomCMap".to_vec())),
+            ],
+            Some(one_byte_cmap),
+        );
+        let mut parser = PdfParser::default();
+        let result = parser
+            .parse_content(&doc, page_id, 0, false)
+            .expect("Marked-content properties before Tj should be discarded");
+
+        test_eq!(result.content, "A");
+        test_eq!(result.skipped_chars, 0);
+    }
+
+    #[test]
+    fn test_type0_one_byte_and_mixed_cmaps_decode_hex_and_literals() {
+        struct Case<'a> {
+            encoding: &'a [u8],
+            cmap: &'a [u8],
+            content: &'a [u8],
+            expected_text: &'a str,
+            expected_skipped: usize,
+        }
+
+        let cases = [
+            // 1-byte ToUnicode CMap in a Type0 font: decode hex and literal strings 1 byte each.
+            Case {
+                encoding: b"CustomCMap",
+                cmap: b"2 beginbfchar\n<41> <0041>\n<42> <0042>\nendbfchar",
+                content: b"BT /F1 12 Tf <4142> Tj (AB) Tj ET",
+                expected_text: "ABAB",
+                expected_skipped: 0,
+            },
+            // Mixed 1- and 2-byte keys without begincodespacerange: decodes literals and hex.
+            Case {
+                encoding: b"GBK-EUC-H",
+                cmap: b"5 beginbfchar\n<48> <0048>\n<65> <0065>\n<6c> <006c>\n<6f> <006f>\n<b0a1> <554a>\nendbfchar",
+                content: b"BT /F1 12 Tf (Hello\\260\\241) Tj <48 b0a1 6f> Tj (Z) Tj ET",
+                expected_text: "Hello\u{554a}H\u{554a}o",
+                expected_skipped: 1,
+            },
+            // Mixed codespace ranges: unmapped 2-byte codes (including trailing 0x41 = 'A',
+            // overlapping lead bytes, or a valid lead byte with an out-of-range trailing byte like
+            // 0x81 0x30) consume both bytes without misaligning subsequent codes.
+            Case {
+                encoding: b"GBK-EUC-H",
+                cmap: b"2 begincodespacerange\n<00> <7F>\n<8140> <FEFE>\nendcodespacerange\n5 beginbfchar\n<30> <0030>\n<41> <0041>\n<b0a1> <554a>\n<b1b0> <0058>\n<b0a2> <963f>\nendbfchar",
+                content: b"BT /F1 12 Tf <b0b1 b0a1 b0a2> Tj <8141 b0a1> Tj <8130 b0a1> Tj ET",
+                expected_text: "\u{554a}\u{963f}\u{554a}\u{554a}",
+                expected_skipped: 3,
+            },
+            // Mixed codespace ranges with only 2-byte bfchar entries: unmapped 1-byte 0x20 still
+            // consumes 1 byte so following 2-byte codes stay aligned.
+            Case {
+                encoding: b"GBK-EUC-H",
+                cmap: b"2 begincodespacerange\n<00> <7F>\n<8140> <FEFE>\nendcodespacerange\n2 beginbfchar\n<b0a1> <554a>\n<b0a2> <963f>\nendbfchar",
+                content: b"BT /F1 12 Tf <20 b0a1 b0a2> Tj ET",
+                expected_text: "\u{554a}\u{963f}",
+                expected_skipped: 1,
+            },
+            // Identity-H always uses 2-byte codes even if begincodespacerange declares 1-byte.
+            Case {
+                encoding: b"Identity-H",
+                cmap: b"1 begincodespacerange\n<00> <FF>\nendcodespacerange\n2 beginbfchar\n<0048> <0048>\n<0065> <0065>\nendbfchar",
+                content: b"BT /F1 12 Tf <0048 0065> Tj ET",
+                expected_text: "He",
+                expected_skipped: 0,
+            },
+            // Non-identity encoding whose begincodespacerange omits a mapped key width falls back
+            // to key-length inference instead of dropping text.
+            Case {
+                encoding: b"GBK-EUC-H",
+                cmap: b"1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n3 beginbfchar\n<41> <0041>\n<42> <0042>\n<b0a1> <554a>\nendbfchar",
+                content: b"BT /F1 12 Tf <41 b0a1 42> Tj (AB) Tj ET",
+                expected_text: "A\u{554a}BAB",
+                expected_skipped: 0,
+            },
+            // Identity-H with malformed 2-digit bfrange (with and without begincodespacerange)
+            // still decodes 2-byte codes with a zero high byte.
+            Case {
+                encoding: b"Identity-H",
+                cmap: b"1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n1 beginbfrange\n<00> <ff> <0000>\nendbfrange",
+                content: b"BT /F1 12 Tf <0048 0065> Tj ET",
+                expected_text: "He",
+                expected_skipped: 0,
+            },
+            Case {
+                encoding: b"Identity-H",
+                cmap: b"1 beginbfrange\n<00> <ff> <0000>\nendbfrange",
+                content: b"BT /F1 12 Tf <0048 0065> Tj ET",
+                expected_text: "He",
+                expected_skipped: 0,
+            },
+        ];
+
+        for case in cases {
+            let (doc, page_id) = doc_with_font(
+                case.content,
+                vec![
+                    ("Type", lopdf::Object::Name(b"Font".to_vec())),
+                    ("Subtype", lopdf::Object::Name(b"Type0".to_vec())),
+                    ("BaseFont", lopdf::Object::Name(b"TestType0".to_vec())),
+                    ("Encoding", lopdf::Object::Name(case.encoding.to_vec())),
+                ],
+                Some(case.cmap),
+            );
+
+            let mut parser = PdfParser::default();
+            let result = parser
+                .parse_content(&doc, page_id, 0, false)
+                .expect("Type0 decoding should succeed");
+
+            test_eq!(result.content, case.expected_text);
+            test_eq!(result.skipped_chars, case.expected_skipped);
+        }
+    }
+
+    #[test]
+    fn test_body_font_size_sums_runs_and_final_segment() {
+        // An 8pt run of 25 chars is the single longest contiguous run, while two 10pt runs
+        // (15 chars + 20 chars in the final segment) sum to 35 chars and should win.
+        let content = b"\
+BT \
+/F1 14 Tf (Heading) Tj \
+/F1 8 Tf (Abstract run of 25 chars!) Tj \
+/F1 10 Tf (First body run.) Tj \
+/F1 12 Tf (Sub) Tj \
+/F1 10 Tf (Final body segment!!) Tj \
+ET";
+        let (doc, page_id) = doc_with_simple_type1_font(content);
+
+        let mut parser = PdfParser::default();
+        let result = parser
+            .parse_content(&doc, page_id, 0, true)
+            .expect("Parsing should succeed");
+
+        test_eq!(result.body_font_size, Some(10.0));
+
+        // A single-font cover page must leave `body_font_size` unset so subsequent pages can
+        // establish the document-wide body size.
+        let (doc, page_id) = doc_with_simple_type1_font(b"BT /F1 24 Tf (Cover Title) Tj ET");
+        let mut parser = PdfParser::default();
+        let result = parser
+            .parse_content(&doc, page_id, 0, true)
+            .expect("Parsing should succeed");
+
+        test_eq!(result.body_font_size, None);
     }
 
     #[test]
