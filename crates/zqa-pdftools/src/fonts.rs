@@ -12,6 +12,8 @@ use crate::parse::{PageID, PdfError};
 
 /// Size bound for CMaps, to avoid memory overflow from malformed PDFs.
 const MAX_CMAP_ENTRIES: usize = 8192;
+/// Maximum number of `begincodespacerange` entries accepted in a single CMap.
+const MAX_CODESPACE_RANGES: usize = 1024;
 
 /// Fraction of a font's space width used as the `TJ` gap threshold: a negative adjustment whose
 /// magnitude exceeds this fraction of the space width is emitted as a space. See the heuristics in
@@ -158,6 +160,23 @@ pub(crate) static FONT_TRANSFORMS: LazyLock<HashMap<&'static str, ByteTransformF
 /// The mappings of a ToUnicode CMap. For now, we do not support other kinds of CMaps.
 pub(crate) type CMap = HashMap<String, String>;
 
+/// Set all bits in `lo..=hi` (inclusive) in a 256-bit byte bitmap.
+const fn set_byte_range(bits: &mut [u64; 4], lo: u8, hi: u8) {
+    let mut b = lo;
+    loop {
+        bits[(b >> 6) as usize] |= 1_u64 << (b & 63);
+        if b == hi {
+            break;
+        }
+        b += 1;
+    }
+}
+
+/// Test whether bit `b` is set in a 256-bit byte bitmap.
+const fn test_byte(bits: &[u64; 4], b: u8) -> bool {
+    (bits[(b >> 6) as usize] & (1_u64 << (b & 63))) != 0
+}
+
 /// A single inclusive byte-wise codespace range from a CMap's `begincodespacerange` block
 /// (ISO 32000-1:2008, Section 9.7.6.3).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -179,15 +198,63 @@ pub(crate) enum CodespaceRange {
     },
 }
 
-impl CodespaceRange {
-    /// Return whether `b` falls in this range as a one-byte character code.
-    pub(crate) const fn matches_one_byte(self, b: u8) -> bool {
-        matches!(self, Self::OneByte { lo, hi } if lo <= b && b <= hi)
+/// Bit-packed O(1) lookup table compiled from a CMap's `begincodespacerange` entries.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct CodespaceTable {
+    /// Bit `b` is set if `b` belongs to a 1-byte codespace range.
+    one_byte: [u64; 4],
+    /// Bit `b0` is set if `b0` is a valid lead byte of any 2-byte codespace range.
+    two_byte_lead: [u64; 4],
+    /// Bit `b1` of `two_byte[b0]` is set if `(b0, b1)` belongs to a 2-byte codespace range.
+    two_byte: [[u64; 4]; 256],
+}
+
+impl CodespaceTable {
+    /// Compile a slice of codespace ranges into an O(1) lookup table.
+    pub(crate) fn from_ranges(ranges: &[CodespaceRange]) -> Box<Self> {
+        let mut table = Box::new(Self {
+            one_byte: [0; 4],
+            two_byte_lead: [0; 4],
+            two_byte: [[0; 4]; 256],
+        });
+        for &range in ranges {
+            match range {
+                CodespaceRange::OneByte { lo, hi } => {
+                    set_byte_range(&mut table.one_byte, lo, hi);
+                }
+                CodespaceRange::TwoByte { lo, hi } => {
+                    set_byte_range(&mut table.two_byte_lead, lo[0], hi[0]);
+                    let mut mask = [0_u64; 4];
+                    set_byte_range(&mut mask, lo[1], hi[1]);
+                    let mut b0 = lo[0];
+                    loop {
+                        for (dst, src) in table.two_byte[usize::from(b0)].iter_mut().zip(mask) {
+                            *dst |= src;
+                        }
+                        if b0 == hi[0] {
+                            break;
+                        }
+                        b0 += 1;
+                    }
+                }
+            }
+        }
+        table
     }
 
-    /// Return whether `(b0, b1)` falls in this range as a two-byte character code.
-    pub(crate) const fn matches_two_byte(self, b0: u8, b1: u8) -> bool {
-        matches!(self, Self::TwoByte { lo, hi } if lo[0] <= b0 && b0 <= hi[0] && lo[1] <= b1 && b1 <= hi[1])
+    /// Return whether `b` belongs to a one-byte codespace range.
+    pub(crate) const fn matches_one_byte(&self, b: u8) -> bool {
+        test_byte(&self.one_byte, b)
+    }
+
+    /// Return whether `b0` is a valid lead byte of any two-byte codespace range.
+    pub(crate) const fn is_two_byte_lead(&self, b0: u8) -> bool {
+        test_byte(&self.two_byte_lead, b0)
+    }
+
+    /// Return whether `(b0, b1)` belongs to a two-byte codespace range.
+    pub(crate) const fn matches_two_byte(&self, b0: u8, b1: u8) -> bool {
+        test_byte(&self.two_byte[b0 as usize], b1)
     }
 }
 
@@ -209,56 +276,67 @@ pub(crate) enum CMapCodeWidth {
     OneByte,
     /// All character codes are two bytes (four hex digits), the common `Identity-H`/`V` case.
     TwoByte,
-    /// Variable-length codespace ranges parsed from `begincodespacerange` (both 1- and 2-byte).
-    Codespace(Vec<CodespaceRange>),
-    /// Fallback when `begincodespacerange` is absent and `ToUnicode` contains both 1- and 2-byte
-    /// keys.
+    /// Variable-length codespace table compiled from `begincodespacerange` (both 1- and 2-byte).
+    Codespace(Box<CodespaceTable>),
+    /// Fallback when `begincodespacerange` is absent (or does not cover `mappings`'s key widths)
+    /// and `ToUnicode` contains both 1- and 2-byte keys.
     Mixed,
 }
 
 impl CMapCodeWidth {
-    /// Determine how to segment character codes from parsed `begincodespacerange` entries, falling
-    /// back to `Identity-H`/`V` two-byte width or `ToUnicode` key lengths when no codespace ranges
-    /// are present.
+    /// Determine how to segment character codes for a `Type0` font's `ToUnicode` CMap.
+    ///
+    /// `Identity-H` and `Identity-V` encodings always use two-byte character codes
+    /// (ISO 32000-1:2008, Section 9.7.5.2), regardless of `begincodespacerange`. For other
+    /// encodings, `begincodespacerange` is used when present and covers every 1- or 2-byte key
+    /// width present in `mappings`; otherwise widths are inferred from `mappings`.
     pub(crate) fn resolve(
-        codespace_ranges: Vec<CodespaceRange>,
+        codespace_ranges: &[CodespaceRange],
         mappings: &CMap,
         is_identity_encoding: bool,
     ) -> Self {
-        if !codespace_ranges.is_empty() {
-            let has_one_byte = codespace_ranges
-                .iter()
-                .any(|r| matches!(r, CodespaceRange::OneByte { .. }));
-            let has_two_byte = codespace_ranges
-                .iter()
-                .any(|r| matches!(r, CodespaceRange::TwoByte { .. }));
-            return match (has_one_byte, has_two_byte) {
-                (true, false) => Self::OneByte,
-                (false, true) => Self::TwoByte,
-                _ => Self::Codespace(codespace_ranges),
-            };
-        }
-
         if is_identity_encoding {
             return Self::TwoByte;
         }
 
-        let mut has_one_byte = false;
-        let mut has_two_byte = false;
+        let mut map_has_one_byte = false;
+        let mut map_has_two_byte = false;
         for key in mappings.keys() {
             match key.len() {
-                2 => has_one_byte = true,
-                4 => has_two_byte = true,
+                2 => map_has_one_byte = true,
+                4 => map_has_two_byte = true,
                 _ => {}
             }
-            if has_one_byte && has_two_byte {
-                return Self::Mixed;
+            if map_has_one_byte && map_has_two_byte {
+                break;
             }
         }
-        if has_one_byte {
-            Self::OneByte
-        } else {
-            Self::TwoByte
+
+        if !codespace_ranges.is_empty() {
+            let cs_has_one_byte = codespace_ranges
+                .iter()
+                .any(|r| matches!(r, CodespaceRange::OneByte { .. }));
+            let cs_has_two_byte = codespace_ranges
+                .iter()
+                .any(|r| matches!(r, CodespaceRange::TwoByte { .. }));
+
+            // Use `begincodespacerange` only when it declares every 1- or 2-byte key width
+            // present in `mappings`, so an inaccurate codespace declaration does not drop text.
+            let covers_mapped_widths =
+                (!map_has_one_byte || cs_has_one_byte) && (!map_has_two_byte || cs_has_two_byte);
+            if covers_mapped_widths {
+                return match (cs_has_one_byte, cs_has_two_byte) {
+                    (true, false) => Self::OneByte,
+                    (false, true) => Self::TwoByte,
+                    _ => Self::Codespace(CodespaceTable::from_ranges(codespace_ranges)),
+                };
+            }
+        }
+
+        match (map_has_one_byte, map_has_two_byte) {
+            (true, true) => Self::Mixed,
+            (true, false) => Self::OneByte,
+            (false, _) => Self::TwoByte,
         }
     }
 }
@@ -521,9 +599,11 @@ fn parse_bfrange_block(
 ///
 /// Extracts `<lo>` `<hi>` hex pairs regardless of spacing or line breaks. Only one-byte (2 hex
 /// digits) and two-byte (4 hex digits) ranges with matching widths and valid per-byte bounds
-/// (`lo[k] <= hi[k]`) are kept; malformed or 3/4-byte entries are ignored.
-fn parse_codespace_ranges(cmap: &str) -> Vec<CodespaceRange> {
+/// (`lo[k] <= hi[k]`) are kept; malformed or 3/4-byte entries are ignored. Rejects CMaps with
+/// more than [`MAX_CODESPACE_RANGES`] range pairs.
+fn parse_codespace_ranges(cmap: &str, font_key: &str) -> Result<Vec<CodespaceRange>, PdfError> {
     let mut ranges = Vec::new();
+    let mut seen_pairs = 0;
     let mut pos = 0;
 
     while let Some(rel_start) = cmap[pos..].find("begincodespacerange") {
@@ -546,6 +626,12 @@ fn parse_codespace_ranges(cmap: &str) -> Vec<CodespaceRange> {
         };
 
         while let (Some(lo_hex), Some(hi_hex)) = (next_hex_token(), next_hex_token()) {
+            seen_pairs += 1;
+            if seen_pairs > MAX_CODESPACE_RANGES {
+                return Err(PdfError::EncodingError(format!(
+                    "CMap for {font_key} exceeds maximum allowed codespace ranges."
+                )));
+            }
             if lo_hex.len() != hi_hex.len() {
                 log::warn!(
                     "Ignoring codespace range with mismatched widths: <{lo_hex}> <{hi_hex}>"
@@ -584,7 +670,7 @@ fn parse_codespace_ranges(cmap: &str) -> Vec<CodespaceRange> {
         }
     }
 
-    ranges
+    Ok(ranges)
 }
 
 /// Parse a CMap string. A font key is taken as reference to provide more context in errors.
@@ -619,7 +705,7 @@ fn parse_codespace_ranges(cmap: &str) -> Vec<CodespaceRange> {
 pub(crate) fn parse_cmap(cmap: &str, font_key: &str) -> Result<ParsedCMap, PdfError> {
     let mut mappings = HashMap::new();
     let mut space_cid = None;
-    let codespace_ranges = parse_codespace_ranges(cmap);
+    let codespace_ranges = parse_codespace_ranges(cmap, font_key)?;
     let bytes = cmap.as_bytes();
 
     let mut cmap_pos = 0;
@@ -825,7 +911,7 @@ pub(crate) fn compute_font_encoding(
 
         let parsed = read_to_unicode_cmap(doc, to_unicode, font_key)?;
         let code_width = CMapCodeWidth::resolve(
-            parsed.codespace_ranges,
+            &parsed.codespace_ranges,
             &parsed.mappings,
             is_identity_encoding,
         );
@@ -1188,6 +1274,16 @@ endbfrange";
                 },
             ]
         );
+
+        // Oversized begincodespacerange blocks must be rejected rather than stalling parsing.
+        let mut oversized = String::from("1 begincodespacerange\n");
+        for _ in 0..=MAX_CODESPACE_RANGES {
+            oversized.push_str("<0000> <FFFF>\n");
+        }
+        oversized.push_str("endcodespacerange\n1 beginbfchar\n<0001> <0041>\nendbfchar");
+        let err = parse_cmap(&oversized, "F7_oversized")
+            .expect_err("oversized begincodespacerange should error");
+        assert!(matches!(err, PdfError::EncodingError(_)));
     }
 
     #[test]
@@ -1437,13 +1533,13 @@ endbfchar";
                 cmap: Some(
                     b"2 begincodespacerange\n<00> <7F>\n<8140> <FEFE>\nendcodespacerange\n1 beginbfchar\n<b0a1> <554a>\nendbfchar",
                 ),
-                expected_width: Some(CMapCodeWidth::Codespace(vec![
+                expected_width: Some(CMapCodeWidth::Codespace(CodespaceTable::from_ranges(&[
                     CodespaceRange::OneByte { lo: 0x00, hi: 0x7f },
                     CodespaceRange::TwoByte {
                         lo: [0x81, 0x40],
                         hi: [0xfe, 0xfe],
                     },
-                ])),
+                ]))),
                 expected_entries: &[("b0a1", "\u{554a}")],
             },
             Case {

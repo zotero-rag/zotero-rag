@@ -308,7 +308,7 @@ fn lookup_cid_2byte(mappings: &CMap, hi: u8, lo: u8) -> Option<&str> {
 
 /// Look up a two-byte character code in a `ToUnicode` CMap, falling back to the two-digit key
 /// when the high byte is zero (for malformed two-digit `bfrange` entries in two-byte fonts).
-fn lookup_two_byte_cid(mappings: &CMap, hi: u8, lo: u8) -> Option<&str> {
+fn lookup_cid_2byte_or_low_byte(mappings: &CMap, hi: u8, lo: u8) -> Option<&str> {
     lookup_cid_2byte(mappings, hi, lo)
         .or_else(|| (hi == 0).then(|| lookup_cid_1byte(mappings, lo)).flatten())
 }
@@ -469,7 +469,7 @@ fn append_cid_bytes(
             let mut iter = bytes;
             while let Some(hi) = iter.next() {
                 if let Some(lo) = iter.next() {
-                    if let Some(unicode) = lookup_two_byte_cid(mappings, hi, lo) {
+                    if let Some(unicode) = lookup_cid_2byte_or_low_byte(mappings, hi, lo) {
                         result.push_str(unicode);
                     } else {
                         log::warn!("CID {hi:02x}{lo:02x} not found in ToUnicode CMap");
@@ -481,24 +481,30 @@ fn append_cid_bytes(
                 }
             }
         }
-        CMapCodeWidth::Codespace(ranges) => {
-            let mut iter = bytes.peekable();
+        CMapCodeWidth::Codespace(table) => {
+            let mut iter = bytes;
             while let Some(b0) = iter.next() {
-                if ranges.iter().any(|r| r.matches_one_byte(b0)) {
+                if table.matches_one_byte(b0) {
                     if let Some(unicode) = lookup_cid_1byte(mappings, b0) {
                         result.push_str(unicode);
                     } else {
                         log::warn!("CID {b0:02x} not found in ToUnicode CMap");
                         skipped += 1;
                     }
-                } else if let Some(&b1) = iter.peek()
-                    && ranges.iter().any(|r| r.matches_two_byte(b0, b1))
-                {
-                    iter.next();
-                    if let Some(unicode) = lookup_two_byte_cid(mappings, b0, b1) {
-                        result.push_str(unicode);
+                } else if table.is_two_byte_lead(b0) {
+                    // Per ISO 32000-1:2008, Section 9.7.6.3, a valid lead byte consumes its
+                    // trailing byte even if `(b0, b1)` falls outside the valid two-byte range.
+                    if let Some(b1) = iter.next() {
+                        if table.matches_two_byte(b0, b1)
+                            && let Some(unicode) = lookup_cid_2byte_or_low_byte(mappings, b0, b1)
+                        {
+                            result.push_str(unicode);
+                        } else {
+                            log::warn!("CID {b0:02x}{b1:02x} not found in ToUnicode CMap");
+                            skipped += 1;
+                        }
                     } else {
-                        log::warn!("CID {b0:02x}{b1:02x} not found in ToUnicode CMap");
+                        log::warn!("Truncated trailing byte {b0:02x} in mixed CID text string");
                         skipped += 1;
                     }
                 } else {
@@ -2401,14 +2407,15 @@ endbfchar";
                 expected_text: "Hello\u{554a}H\u{554a}o",
                 expected_skipped: 1,
             },
-            // Mixed codespace ranges: unmapped 2-byte codes (including trailing 0x41 = 'A' or
-            // overlapping lead bytes) consume both bytes without misaligning subsequent codes.
+            // Mixed codespace ranges: unmapped 2-byte codes (including trailing 0x41 = 'A',
+            // overlapping lead bytes, or a valid lead byte with an out-of-range trailing byte like
+            // 0x81 0x30) consume both bytes without misaligning subsequent codes.
             Case {
                 encoding: b"GBK-EUC-H",
-                cmap: b"2 begincodespacerange\n<00> <7F>\n<8140> <FEFE>\nendcodespacerange\n4 beginbfchar\n<41> <0041>\n<b0a1> <554a>\n<b1b0> <0058>\n<b0a2> <963f>\nendbfchar",
-                content: b"BT /F1 12 Tf <b0b1 b0a1 b0a2> Tj <8141 b0a1> Tj ET",
-                expected_text: "\u{554a}\u{963f}\u{554a}",
-                expected_skipped: 2,
+                cmap: b"2 begincodespacerange\n<00> <7F>\n<8140> <FEFE>\nendcodespacerange\n5 beginbfchar\n<30> <0030>\n<41> <0041>\n<b0a1> <554a>\n<b1b0> <0058>\n<b0a2> <963f>\nendbfchar",
+                content: b"BT /F1 12 Tf <b0b1 b0a1 b0a2> Tj <8141 b0a1> Tj <8130 b0a1> Tj ET",
+                expected_text: "\u{554a}\u{963f}\u{554a}\u{554a}",
+                expected_skipped: 3,
             },
             // Mixed codespace ranges with only 2-byte bfchar entries: unmapped 1-byte 0x20 still
             // consumes 1 byte so following 2-byte codes stay aligned.
@@ -2418,6 +2425,23 @@ endbfchar";
                 content: b"BT /F1 12 Tf <20 b0a1 b0a2> Tj ET",
                 expected_text: "\u{554a}\u{963f}",
                 expected_skipped: 1,
+            },
+            // Identity-H always uses 2-byte codes even if begincodespacerange declares 1-byte.
+            Case {
+                encoding: b"Identity-H",
+                cmap: b"1 begincodespacerange\n<00> <FF>\nendcodespacerange\n2 beginbfchar\n<0048> <0048>\n<0065> <0065>\nendbfchar",
+                content: b"BT /F1 12 Tf <0048 0065> Tj ET",
+                expected_text: "He",
+                expected_skipped: 0,
+            },
+            // Non-identity encoding whose begincodespacerange omits a mapped key width falls back
+            // to key-length inference instead of dropping text.
+            Case {
+                encoding: b"GBK-EUC-H",
+                cmap: b"1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n3 beginbfchar\n<41> <0041>\n<42> <0042>\n<b0a1> <554a>\nendbfchar",
+                content: b"BT /F1 12 Tf <41 b0a1 42> Tj (AB) Tj ET",
+                expected_text: "A\u{554a}BAB",
+                expected_skipped: 0,
             },
             // Identity-H with malformed 2-digit bfrange (with and without begincodespacerange)
             // still decodes 2-byte codes with a zero high byte.
