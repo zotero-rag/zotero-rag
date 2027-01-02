@@ -384,15 +384,20 @@ impl ZqaApp {
                 let update = this.update_in(cx, |app, window, cx| {
                     match event {
                         UiEvent::Engine(event) => app.handle_engine_event(event, window, cx),
-                        UiEvent::ShutdownComplete(result) => match result {
-                            Ok(()) => cx.quit(),
-                            Err(message) => {
-                                app.phase = Phase::Ready;
-                                app.pane = Pane::Chat;
-                                app.rows.push(ChatRow::Failed(message.into()));
-                                Self::focus_input(&app.input_state, window, cx);
-                            }
-                        },
+                        UiEvent::ShutdownComplete(Ok(())) | UiEvent::Done(Ok(false)) => {
+                            app.clear_prompts();
+                            app.progress.clear();
+                            app.phase = Phase::Ended;
+                            window.remove_window();
+                            cx.quit();
+                            return true;
+                        }
+                        UiEvent::ShutdownComplete(Err(message)) => {
+                            app.phase = Phase::Ready;
+                            app.pane = Pane::Chat;
+                            app.rows.push(ChatRow::Failed(message.into()));
+                            Self::focus_input(&app.input_state, window, cx);
+                        }
                         UiEvent::Started => {
                             app.clear_prompts();
                             app.progress.clear();
@@ -468,9 +473,12 @@ impl ZqaApp {
                     }
                     app.transcript.scroll_to_end();
                     cx.notify();
+                    false
                 });
-                if update.is_err() {
-                    break;
+                match update {
+                    Ok(true) => return,
+                    Ok(false) => {}
+                    Err(_) => break,
                 }
             }
 
@@ -2100,6 +2108,20 @@ impl Render for ZqaApp {
     }
 }
 
+/// Bind window and settings shortcuts using `cmd` on macOS and `ctrl` elsewhere.
+fn bind_window_keys(cx: &mut App) {
+    let (close_key, quit_key, save_key) = if cfg!(target_os = "macos") {
+        ("cmd-w", "cmd-q", "cmd-s")
+    } else {
+        ("ctrl-w", "ctrl-q", "ctrl-s")
+    };
+    cx.bind_keys([
+        KeyBinding::new(close_key, CloseWindow, None),
+        KeyBinding::new(quit_key, QuitApp, None),
+        KeyBinding::new(save_key, SaveSettings, None),
+    ]);
+}
+
 fn main() {
     let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel::<EngineCommand>();
     let (cancel_tx, cancel_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
@@ -2109,20 +2131,7 @@ fn main() {
     let app = gpui_kit::application().with_assets(Assets);
     app.run(move |cx: &mut App| {
         gpui_kit::init(cx);
-
-        cx.bind_keys([
-            KeyBinding::new("cmd-w", CloseWindow, None),
-            KeyBinding::new("cmd-q", QuitApp, None),
-            KeyBinding::new(
-                if cfg!(target_os = "macos") {
-                    "cmd-s"
-                } else {
-                    "ctrl-s"
-                },
-                SaveSettings,
-                None,
-            ),
-        ]);
+        bind_window_keys(cx);
         cx.on_window_closed(|cx, _window_id| {
             if cx.windows().is_empty() {
                 cx.quit();
@@ -2260,7 +2269,10 @@ mod tests {
             config_path: Option<std::path::PathBuf>,
             cx: &mut TestAppContext,
         ) -> (Self, &mut VisualTestContext) {
-            cx.update(gpui_kit::init);
+            cx.update(|cx| {
+                gpui_kit::init(cx);
+                super::bind_window_keys(cx);
+            });
             let (cmd_tx, commands) = mpsc::unbounded_channel();
             let (cancel_tx, cancellations) = mpsc::unbounded_channel();
             let (events, event_rx) = futures::channel::mpsc::unbounded();
@@ -2781,6 +2793,41 @@ mod tests {
                 "progress should clear when the command ends"
             );
         });
+
+        // A failed /quit leaves the window open so the user sees the error; a successful exit
+        // command (`Ok(false)`) closes it instead of stranding an ended session.
+        cx.update(|window, cx| {
+            window.input("/quit", cx);
+            window.press("enter", cx);
+        });
+        cx.run_until_parked();
+        assert!(matches!(
+            harness.commands.try_recv(),
+            Ok(EngineCommand::Dispatch(command)) if command == "/quit"
+        ));
+        harness
+            .events
+            .unbounded_send(UiEvent::Done(Err("Save failed".into())))
+            .unwrap();
+        cx.run_until_parked();
+        assert!(!cx.windows().is_empty());
+
+        cx.update(|window, cx| {
+            window.input("/exit", cx);
+            window.press("enter", cx);
+        });
+        cx.run_until_parked();
+        assert!(matches!(
+            harness.commands.try_recv(),
+            Ok(EngineCommand::Dispatch(command)) if command == "/exit"
+        ));
+        harness
+            .events
+            .unbounded_send(UiEvent::Done(Ok(false)))
+            .unwrap();
+        drop(harness.events);
+        cx.run_until_parked();
+        assert!(cx.windows().is_empty());
     }
 
     #[gpui_kit::test]
@@ -2888,13 +2935,17 @@ mod tests {
     fn gui_exit_confirms_busy_work_and_waits_for_save(cx: &mut TestAppContext) {
         let (mut harness, cx) = GuiHarness::new(cx);
 
+        let (close_key, quit_key) = if cfg!(target_os = "macos") {
+            ("cmd-w", "cmd-q")
+        } else {
+            ("ctrl-w", "ctrl-q")
+        };
+
         for phase in [Phase::Running, Phase::Resuming, Phase::Stopping] {
             harness.app.update(cx, |app, _| app.phase = phase);
             cx.update(|window, cx| {
-                harness.app.update(cx, |app, cx| {
-                    app.request_exit(window, cx);
-                    app.request_exit(window, cx);
-                });
+                window.press(close_key, cx);
+                window.press(quit_key, cx);
             });
             assert!(cx.has_pending_prompt());
             cx.simulate_prompt_answer("Keep working");
@@ -2908,11 +2959,7 @@ mod tests {
         }
 
         harness.app.update(cx, |app, _| app.phase = Phase::Running);
-        cx.update(|window, cx| {
-            harness
-                .app
-                .update(cx, |app, cx| app.request_exit(window, cx));
-        });
+        cx.update(|window, cx| window.press(quit_key, cx));
         cx.simulate_prompt_answer("Quit");
         cx.run_until_parked();
         assert!(matches!(
@@ -2925,11 +2972,7 @@ mod tests {
         harness.app.read_with(cx, |app, _| {
             test_eq!(app.phase, Phase::ShuttingDown);
         });
-        cx.update(|window, cx| {
-            harness
-                .app
-                .update(cx, |app, cx| app.request_exit(window, cx));
-        });
+        cx.update(|window, cx| window.press(close_key, cx));
         assert!(!cx.has_pending_prompt());
         assert!(harness.commands.try_recv().is_err());
 
@@ -2942,16 +2985,19 @@ mod tests {
             test_eq!(app.phase, Phase::Ready);
             assert!(matches!(app.rows.last(), Some(ChatRow::Failed(message)) if message.as_ref() == "Save failed"));
         });
-        cx.update(|window, cx| {
-            harness
-                .app
-                .update(cx, |app, cx| app.request_exit(window, cx));
-        });
+        cx.update(|window, cx| window.press(quit_key, cx));
         assert!(!cx.has_pending_prompt());
         assert!(matches!(
             harness.commands.try_recv(),
             Ok(EngineCommand::Shutdown)
         ));
+
+        harness
+            .events
+            .unbounded_send(UiEvent::ShutdownComplete(Ok(())))
+            .unwrap();
+        cx.run_until_parked();
+        assert!(cx.windows().is_empty());
     }
 
     #[gpui_kit::test]

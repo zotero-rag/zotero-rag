@@ -1635,9 +1635,12 @@ fn item_is_resettable(item: &SettingItem, cx: &App) -> bool {
     }
 }
 
-/// Reset `item` to its default. Fields without a default, such as API keys, are left alone.
+/// Reset `item` to its default. Fields that already match their default or have none (such as
+/// API keys) are left alone.
 fn reset_item(item: &SettingItem, window: &mut Window, cx: &mut App) {
-    if let SettingItem::Item { field, .. } = item {
+    if let SettingItem::Item { field, .. } = item
+        && field.is_resettable(cx)
+    {
         field.reset(window, cx);
     }
 }
@@ -2500,7 +2503,8 @@ fn optional_uint_field(
     .on_reset(
         move |cx| {
             let pane = entity_dirty.read(cx);
-            pane.invalid_numeric_inputs.contains_key(id) || get(&pane.draft) != default_value
+            pane.invalid_numeric_inputs.contains_key(id)
+                || get(&pane.draft).is_some_and(|value| Some(value) != default_value)
         },
         move |_, cx| {
             entity_reset.update(cx, |pane, cx| {
@@ -2743,13 +2747,20 @@ fn read_disk_snapshot(path: &Path) -> Result<DiskSnapshot, SharedString> {
 
 #[cfg(test)]
 mod tests {
+    use gpui_kit::component::Root;
+    use gpui_kit::prelude::*;
+    use gpui_kit::test::TestWindowExt;
+    use gpui_kit::{Context, Entity, IntoElement, Render, TestAppContext, Window, px, size};
+    use tokio::sync::mpsc;
+    use zqa::config::VoyageAIConfig;
     use zqa_macros::test_eq;
     use zqa_rag::capabilities::{EmbeddingProvider, ModelProvider, RerankerProvider};
+    use zqa_rag::constants::DEFAULT_VOYAGE_EMBEDDING_DIM;
     use zqa_rag::llm::base::ReasoningEffort;
 
     use super::{
-        REASONING_EFFORT_OPTIONS, is_valid_currency, parse_embedding_provider,
-        parse_model_provider, parse_reasoning_effort, parse_reranker_provider,
+        REASONING_EFFORT_OPTIONS, SettingsPane, is_valid_currency, parse_embedding_provider,
+        parse_model_provider, parse_reasoning_effort, parse_reranker_provider, v_flex,
     };
 
     #[test]
@@ -2813,5 +2824,171 @@ mod tests {
         assert!(!is_valid_currency("US"));
         assert!(!is_valid_currency("USDD"));
         assert!(!is_valid_currency("U$D"));
+    }
+
+    #[gpui_kit::test]
+    fn provider_reset_treats_unset_optional_fields_as_default(cx: &mut TestAppContext) {
+        struct SettingsHost(Entity<SettingsPane>);
+
+        impl Render for SettingsHost {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                v_flex().size_full().child(self.0.clone())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+        std::fs::write(&config_path, "[anthropic]\napi_key = \"sk-test\"\n").unwrap();
+
+        cx.update(gpui_kit::init);
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let mut pane = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| SettingsPane::new(Some(config_path.clone()), cmd_tx, cx));
+            pane = Some(view.clone());
+            let host = cx.new(|_| SettingsHost(view));
+            Root::new(host, window, cx)
+        });
+        let pane = pane.unwrap();
+        cx.simulate_resize(size(px(1080.), px(760.)));
+        cx.run_until_parked();
+
+        // Untouched provider pages (missing sections and unset optional fields) must not show
+        // "Reset to defaults".
+        for page_id in ["0-1", "0-2", "0-3", "0-4", "0-5", "0-6", "0-7"] {
+            cx.update(|window, cx| {
+                window.click(page_id, cx);
+                window.render_frame(cx);
+                assert!(
+                    window.try_find("settings-reset-page").is_none(),
+                    "untouched provider page {page_id} should not be resettable"
+                );
+            });
+        }
+
+        // A present provider section whose optional numeric field is None or equals the default
+        // is still not resettable.
+        pane.update(cx, |pane, cx| {
+            pane.set_draft_for_test(
+                |cfg| {
+                    cfg.voyageai = Some(VoyageAIConfig {
+                        api_key: None,
+                        embedding_model: None,
+                        embedding_dims: None,
+                        reranker: None,
+                    });
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.click("0-6", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("settings-reset-page").is_none());
+        });
+
+        pane.update(cx, |pane, cx| {
+            pane.set_draft_for_test(
+                |cfg| {
+                    cfg.voyageai.as_mut().unwrap().embedding_dims =
+                        Some(DEFAULT_VOYAGE_EMBEDDING_DIM as usize);
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("settings-reset-page").is_none());
+        });
+
+        // A non-default optional numeric value is resettable, and resetting leaves untouched None
+        // sibling fields alone.
+        pane.update(cx, |pane, cx| {
+            pane.set_draft_for_test(
+                |cfg| cfg.voyageai.as_mut().unwrap().embedding_dims = Some(512),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("settings-reset-page").is_some());
+            window.click("settings-reset-page", cx);
+        });
+        cx.run_until_parked();
+        pane.read_with(cx, |pane, _| {
+            let voyage = pane.draft().voyageai.as_ref().unwrap();
+            test_eq!(
+                voyage.embedding_dims,
+                Some(DEFAULT_VOYAGE_EMBEDDING_DIM as usize)
+            );
+            test_eq!(voyage.embedding_model, None);
+            test_eq!(voyage.reranker, None);
+        });
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("settings-reset-page").is_none());
+        });
+
+        // An optional numeric field whose default is None (reasoning_budget) is resettable when
+        // set, and resets back to None.
+        pane.update(cx, |pane, cx| {
+            pane.set_draft_for_test(
+                |cfg| cfg.anthropic.as_mut().unwrap().reasoning_budget = Some(1024),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.click("0-1", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("settings-reset-page").is_some());
+            window.click("settings-reset-page", cx);
+        });
+        cx.run_until_parked();
+        pane.read_with(cx, |pane, _| {
+            test_eq!(
+                pane.draft().anthropic.as_ref().unwrap().reasoning_budget,
+                None
+            );
+        });
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("settings-reset-page").is_none());
+        });
+
+        // Invalid numeric text in an unset field is still resettable.
+        cx.update(|window, cx| {
+            window
+                .within("settings-anthropic-reasoning-budget")
+                .click("input-state", cx);
+            window
+                .within("settings-anthropic-reasoning-budget")
+                .input("abc", cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("settings-reset-page").is_some());
+            window.click("settings-reset-page", cx);
+        });
+        cx.run_until_parked();
+        pane.read_with(cx, |pane, _| {
+            test_eq!(
+                pane.draft().anthropic.as_ref().unwrap().reasoning_budget,
+                None
+            );
+            assert!(pane.invalid_numeric_inputs.is_empty());
+        });
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("settings-reset-page").is_none());
+        });
     }
 }
