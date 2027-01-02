@@ -11,16 +11,14 @@ on:
     branches: [ "master" ]
     paths-ignore:
       - '**/*.md'
-      - 'zqa/**'
-      - 'zqa-gui/**'
-      - 'wiki/**'
+      - 'crates/zqa/**'
+      - 'crates/zqa-gui/**'
   pull_request:
     branches: [ "master" ]
     paths-ignore:
       - '**/*.md'
-      - 'zqa/**'
-      - 'zqa-gui/**'
-      - 'wiki/**'
+      - 'crates/zqa/**'
+      - 'crates/zqa-gui/**'
 
 env:
   CARGO_TERM_COLOR: always

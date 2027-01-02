@@ -6,7 +6,8 @@ on:
   pull_request:
     paths:
       - '**/*.md'
-      - 'zqa/**'
+      - 'crates/zqa/**'
+      - 'crates/zqa-gui/**'
 
 jobs:
  build:

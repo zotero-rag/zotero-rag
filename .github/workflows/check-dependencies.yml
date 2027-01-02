@@ -28,7 +28,9 @@ jobs:
           override: true
       - name: Check invalid inter-crate deps
         run: |
-          if cargo tree -p zqa-pdftools --invert | grep -qE "^zqa-rag"; then
+          set -euo pipefail
+          deps="$(cargo tree -p zqa-pdftools --prefix none)"
+          if grep -qE '^zqa-rag ' <<< "$deps"; then
             echo "Error: 'zqa-pdftools' crate has a dependency on 'zqa-rag'"
             exit 1
           fi
