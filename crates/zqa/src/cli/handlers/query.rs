@@ -463,8 +463,6 @@ mod tests {
     use std::time::Duration;
 
     use serial_test::serial;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
     use tokio::sync::{Mutex, mpsc, oneshot};
     use zqa_macros::{test_eq, test_ok};
     use zqa_macros_proc::retry;
@@ -474,7 +472,9 @@ mod tests {
 
     use super::{handle_query_cmd, handle_search_cmd, record_usage};
     use crate::cli::errors::CLIError;
-    use crate::common::test_support::{TestPaths, capture_events, create_test_context};
+    use crate::common::test_support::{
+        TestPaths, capture_events, create_test_context, spawn_mock_http_server,
+    };
     use crate::config::OllamaConfig;
     use crate::io::EngineEvent;
     use crate::state::UsageMetadata;
@@ -639,37 +639,6 @@ mod tests {
         assert!(matches!(result, Err(CLIError::LockPoisoningError(_))));
     }
 
-    async fn read_http_request_body(stream: &mut tokio::net::TcpStream) -> String {
-        let mut buf = Vec::new();
-        let mut tmp = [0_u8; 1024];
-        let header_end = loop {
-            let n = stream.read(&mut tmp).await.unwrap();
-            assert!(n > 0, "unexpected EOF before HTTP headers");
-            buf.extend_from_slice(&tmp[..n]);
-            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                break pos + 4;
-            }
-        };
-
-        let headers = std::str::from_utf8(&buf[..header_end]).unwrap();
-        let content_length: usize = headers
-            .lines()
-            .find_map(|line| {
-                let (name, value) = line.split_once(':')?;
-                name.eq_ignore_ascii_case("content-length")
-                    .then(|| value.trim().parse().unwrap())
-            })
-            .unwrap_or(0);
-
-        while buf.len() - header_end < content_length {
-            let n = stream.read(&mut tmp).await.unwrap();
-            assert!(n > 0, "unexpected EOF before HTTP body");
-            buf.extend_from_slice(&tmp[..n]);
-        }
-
-        String::from_utf8(buf[header_end..header_end + content_length].to_vec()).unwrap()
-    }
-
     fn ollama_test_context(base_url: String) -> crate::common::Context {
         let mut ctx = create_test_context(vec![]);
         ctx.config.model_provider = ModelProvider::Ollama;
@@ -689,45 +658,35 @@ mod tests {
     async fn spawn_mock_ollama_server(
         fail_main: bool,
     ) -> (String, oneshot::Sender<()>, tokio::task::JoinHandle<()>) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base_url = format!("http://{}", listener.local_addr().unwrap());
         let (release_tx, release_rx) = oneshot::channel::<()>();
         let release_rx = Arc::new(Mutex::new(Some(release_rx)));
 
-        let server = tokio::spawn(async move {
-            while let Ok((mut stream, _)) = listener.accept().await {
-                let release_rx = Arc::clone(&release_rx);
-                tokio::spawn(async move {
-                    let body = read_http_request_body(&mut stream).await;
-                    let (status, response_body) = if body.contains("\"title-model\"") {
-                        let rx = release_rx.lock().await.take();
-                        if let Some(rx) = rx {
-                            let _ = rx.await;
-                        }
-                        (
-                            "200 OK",
-                            r#"{"id":"t1","type":"message","role":"assistant","model":"title-model","stop_reason":"end_turn","stop_sequence":null,"content":[{"type":"text","text":"Short Title"}],"usage":{"input_tokens":5,"output_tokens":2}}"#,
-                        )
-                    } else if fail_main {
-                        (
-                            "500 Internal Server Error",
-                            r#"{"error":{"type":"api_error","message":"boom"}}"#,
-                        )
-                    } else {
-                        (
-                            "200 OK",
-                            r#"{"id":"m1","type":"message","role":"assistant","model":"main-model","stop_reason":"end_turn","stop_sequence":null,"content":[{"type":"text","text":"The answer."}],"usage":{"input_tokens":10,"output_tokens":4}}"#,
-                        )
-                    };
-
-                    let response = format!(
-                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response_body}",
-                        response_body.len()
-                    );
-                    let _ = stream.write_all(response.as_bytes()).await;
-                });
+        let (base_url, server) = spawn_mock_http_server(move |_path, body| {
+            let release_rx = Arc::clone(&release_rx);
+            async move {
+                if body.contains("\"title-model\"") {
+                    let rx = release_rx.lock().await.take();
+                    if let Some(rx) = rx {
+                        let _ = rx.await;
+                    }
+                    (
+                        "200 OK",
+                        r#"{"id":"t1","type":"message","role":"assistant","model":"title-model","stop_reason":"end_turn","stop_sequence":null,"content":[{"type":"text","text":"Short Title"}],"usage":{"input_tokens":5,"output_tokens":2}}"#.into(),
+                    )
+                } else if fail_main {
+                    (
+                        "500 Internal Server Error",
+                        r#"{"error":{"type":"api_error","message":"boom"}}"#.into(),
+                    )
+                } else {
+                    (
+                        "200 OK",
+                        r#"{"id":"m1","type":"message","role":"assistant","model":"main-model","stop_reason":"end_turn","stop_sequence":null,"content":[{"type":"text","text":"The answer."}],"usage":{"input_tokens":10,"output_tokens":4}}"#.into(),
+                    )
+                }
             }
-        });
+        })
+        .await;
 
         (base_url, release_tx, server)
     }

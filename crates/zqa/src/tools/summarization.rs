@@ -114,13 +114,12 @@ where
 
             let mut errors = Vec::new();
             {
-                let found_keys: HashSet<&str> = results
+                let mut seen: HashSet<&str> = results
                     .iter()
                     .map(|item| item.metadata.library_key.as_str())
                     .collect();
-                let mut reported_missing: HashSet<&str> = HashSet::new();
                 for id in &input.ids {
-                    if !found_keys.contains(id.as_str()) && reported_missing.insert(id.as_str()) {
+                    if seen.insert(id.as_str()) {
                         errors.push(format!(
                             "No paper with item ID {id} was found in the library"
                         ));
@@ -217,8 +216,6 @@ mod tests {
     use async_trait::async_trait;
     use serde_json::json;
     use serial_test::serial;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
     use tokio::sync::{Mutex, oneshot};
     use zqa_macros::{test_contains, test_eq, test_ok};
     use zqa_rag::config::{LLMClientConfig, OllamaConfig};
@@ -227,7 +224,9 @@ mod tests {
 
     use super::*;
     use crate::cli::errors::CLIError;
-    use crate::common::test_support::{TestPaths, get_config, make_zotero_item};
+    use crate::common::test_support::{
+        TestPaths, get_config, make_zotero_item, spawn_mock_http_server,
+    };
     use crate::config::MockConfig;
     use crate::store::common::{PaperMatch, VectorSearchStats};
     use crate::store::lance::LanceZoteroStore;
@@ -517,80 +516,38 @@ mod tests {
         }
     }
 
-    async fn read_http_request_body(stream: &mut tokio::net::TcpStream) -> String {
-        let mut buf = Vec::new();
-        let mut tmp = [0_u8; 1024];
-        let header_end = loop {
-            let n = stream.read(&mut tmp).await.unwrap();
-            assert!(n > 0, "unexpected EOF before HTTP headers");
-            buf.extend_from_slice(&tmp[..n]);
-            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                break pos + 4;
-            }
-        };
-
-        let headers = std::str::from_utf8(&buf[..header_end]).unwrap();
-        let content_length: usize = headers
-            .lines()
-            .find_map(|line| {
-                let (name, value) = line.split_once(':')?;
-                name.eq_ignore_ascii_case("content-length")
-                    .then(|| value.trim().parse().unwrap())
-            })
-            .unwrap_or(0);
-
-        while buf.len() - header_end < content_length {
-            let n = stream.read(&mut tmp).await.unwrap();
-            assert!(n > 0, "unexpected EOF before HTTP body");
-            buf.extend_from_slice(&tmp[..n]);
-        }
-
-        String::from_utf8(buf[header_end..header_end + content_length].to_vec()).unwrap()
-    }
-
     #[serial]
     #[tokio::test(flavor = "multi_thread")]
     async fn test_call_reports_missing_ids_failed_key_and_streams_costs() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base_url = format!("http://{}", listener.local_addr().unwrap());
         let (release_slow_tx, release_slow_rx) = oneshot::channel::<()>();
         let release_slow_rx = Arc::new(Mutex::new(Some(release_slow_rx)));
 
-        let server_rx = Arc::clone(&release_slow_rx);
-        let server = tokio::spawn(async move {
-            while let Ok((mut stream, _)) = listener.accept().await {
-                let slow_rx = Arc::clone(&server_rx);
-                tokio::spawn(async move {
-                    let body = read_http_request_body(&mut stream).await;
-                    let (status, response_body) = if body.contains("Paper FAIL") {
-                        (
-                            "500 Internal Server Error",
-                            r#"{"error":{"type":"api_error","message":"provider failure"}}"#,
-                        )
-                    } else if body.contains("Paper SLOW") {
-                        let rx = slow_rx.lock().await.take();
-                        if let Some(rx) = rx {
-                            let _ = rx.await;
-                        }
-                        (
-                            "200 OK",
-                            r#"{"id":"s1","type":"message","role":"assistant","model":"test-model","stop_reason":"end_turn","stop_sequence":null,"content":[{"type":"text","text":"Slow summary"}],"usage":{"input_tokens":30,"output_tokens":10}}"#,
-                        )
-                    } else {
-                        (
-                            "200 OK",
-                            r#"{"id":"g1","type":"message","role":"assistant","model":"test-model","stop_reason":"end_turn","stop_sequence":null,"content":[{"type":"text","text":"Good summary"}],"usage":{"input_tokens":15,"output_tokens":7}}"#,
-                        )
-                    };
-
-                    let response = format!(
-                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response_body}",
-                        response_body.len()
-                    );
-                    let _ = stream.write_all(response.as_bytes()).await;
-                });
+        let (base_url, server) = spawn_mock_http_server(move |_path, body| {
+            let slow_rx = Arc::clone(&release_slow_rx);
+            async move {
+                if body.contains("Paper FAIL") {
+                    (
+                        "500 Internal Server Error",
+                        r#"{"error":{"type":"api_error","message":"provider failure"}}"#.into(),
+                    )
+                } else if body.contains("Paper SLOW") {
+                    let rx = slow_rx.lock().await.take();
+                    if let Some(rx) = rx {
+                        let _ = rx.await;
+                    }
+                    (
+                        "200 OK",
+                        r#"{"id":"s1","type":"message","role":"assistant","model":"test-model","stop_reason":"end_turn","stop_sequence":null,"content":[{"type":"text","text":"Slow summary"}],"usage":{"input_tokens":30,"output_tokens":10}}"#.into(),
+                    )
+                } else {
+                    (
+                        "200 OK",
+                        r#"{"id":"g1","type":"message","role":"assistant","model":"test-model","stop_reason":"end_turn","stop_sequence":null,"content":[{"type":"text","text":"Good summary"}],"usage":{"input_tokens":15,"output_tokens":7}}"#.into(),
+                    )
+                }
             }
-        });
+        })
+        .await;
 
         let state_dir = tempfile::tempdir().unwrap();
         std::fs::write(state_dir.path().join("pricing_cache.json"), "{}").unwrap();

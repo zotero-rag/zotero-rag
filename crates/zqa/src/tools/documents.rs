@@ -66,6 +66,8 @@ pub enum DocumentError {
     DocumentProcessingFailed(String),
     #[error("Error computing embeddings: {0}")]
     LanceError(#[from] lancedb::Error),
+    #[error("No extractable text in document: {0}")]
+    NoExtractableText(String),
     #[error("Path conversion failed: {0}")]
     PathConversionFailed(String),
     #[error("Text extraction failed: {0}")]
@@ -149,8 +151,8 @@ impl DocumentsToolFactory {
 /// # Errors
 ///
 /// * [`DocumentError::PathConversionFailed`] if `path` could not be converted to an `&str`.
-/// * [`DocumentError::TextExtractionFailed`] if `extract_text` returned an error or extracted no
-///   text.
+/// * [`DocumentError::TextExtractionFailed`] if `extract_text` returned an error.
+/// * [`DocumentError::NoExtractableText`] if the extracted text is blank.
 pub(crate) fn parse_user_document(path: &Path) -> Result<UserDocument, DocumentError> {
     let filename = path.to_str().ok_or(DocumentError::PathConversionFailed(
         path.to_string_lossy().to_string(),
@@ -159,9 +161,7 @@ pub(crate) fn parse_user_document(path: &Path) -> Result<UserDocument, DocumentE
         DocumentError::TextExtractionFailed(TextExtractionError(format!("{filename}: {e}")))
     })?;
     if contents.text_content.trim().is_empty() {
-        return Err(DocumentError::TextExtractionFailed(TextExtractionError(
-            format!("{filename}: PDF contains no extractable text"),
-        )));
+        return Err(DocumentError::NoExtractableText(filename.to_string()));
     }
     let summary_end_index = get_summary_end_index(&contents, SummaryIndexConfig::default());
 
@@ -434,6 +434,25 @@ fn select_reranked_chunks(
         .collect()
 }
 
+/// Compute the input token count to bill for an `embed_documents` response, preferring the
+/// provider-reported count and falling back to an estimate over only the non-null embeddings.
+fn billed_chunk_tokens(
+    chunk_texts: &[&str],
+    chunk_embeddings: &arrow_array::FixedSizeListArray,
+    reported_tokens: Option<u32>,
+) -> u32 {
+    reported_tokens.unwrap_or_else(|| {
+        estimate_tokens(
+            chunk_texts
+                .iter()
+                .zip(0..chunk_embeddings.len())
+                .filter(|&(_, i)| chunk_embeddings.is_valid(i))
+                .map(|(t, _)| t.len())
+                .sum::<usize>(),
+        )
+    })
+}
+
 /// Perform embedding-only retrieval from unchunked `contents`, based on `query`.
 ///
 /// # Arguments
@@ -487,16 +506,7 @@ async fn embedding_retrieval(
         .await?;
 
     let chunk_embeddings = embedded.embeddings.as_fixed_size_list();
-    let billed_tokens = embedded.input_tokens.unwrap_or_else(|| {
-        estimate_tokens(
-            chunk_texts
-                .iter()
-                .zip(0..chunk_embeddings.len())
-                .filter(|&(_, i)| chunk_embeddings.is_valid(i))
-                .map(|(t, _)| t.len())
-                .sum::<usize>(),
-        )
-    });
+    let billed_tokens = billed_chunk_tokens(&chunk_texts, chunk_embeddings, embedded.input_tokens);
     let usage = get_model_usage(
         embedding_config.provider_name(),
         embedding_config.model_name(),
@@ -936,7 +946,7 @@ impl Tool for QueryDocumentsTool {
         args: serde_json::Value,
     ) -> Pin<Box<dyn Future<Output = Result<serde_json::Value, String>> + Send + 'a>> {
         type FileFuture<'a> =
-            Pin<Box<dyn Future<Output = Result<QueryDocumentsResult, DocumentError>> + Send + 'a>>;
+            Pin<Box<dyn Future<Output = Result<QueryDocumentsResult, String>> + Send + 'a>>;
 
         log::debug!("QueryDocumentsTool called with args: {}", preview(&args));
 
@@ -1023,7 +1033,7 @@ impl Tool for QueryDocumentsTool {
                     .await
                     .map_err(|e| {
                         log::debug!("Document retrieval failed for {filename}: {}", preview(&e));
-                        DocumentError::DocumentProcessingFailed(format!("{filename}: {e}"))
+                        format!("{filename}: {e}")
                     })?;
 
                     Ok(QueryDocumentsResult { filename, chunks })
@@ -1036,7 +1046,7 @@ impl Tool for QueryDocumentsTool {
             while let Some(res) = futures.next().await {
                 match res {
                     Ok(result) => all_results.push(result),
-                    Err(e) => errors.push(e.to_string()),
+                    Err(e) => errors.push(e),
                 }
             }
 
@@ -1057,14 +1067,11 @@ impl Tool for QueryDocumentsTool {
 
 #[cfg(test)]
 mod tests {
-    use std::fmt::Write as _;
     use std::path::PathBuf;
 
     use dotenv::dotenv;
     use serde_json::json;
     use serial_test::serial;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
     use tokio::sync::{Mutex, mpsc, oneshot};
     use zqa_macros::{test_contains, test_eq, test_ok};
     use zqa_pdftools::parse::{ExtractedContent, SectionBoundary};
@@ -1081,6 +1088,7 @@ mod tests {
     use zqa_rag::llm::factory::get_client_with_config;
 
     use super::*;
+    use crate::common::test_support::{minimal_blank_pdf, spawn_mock_http_server};
 
     fn test_pdf() -> UserDocument {
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -1630,32 +1638,6 @@ mod tests {
         test_eq!(idx, 1000);
     }
 
-    fn minimal_blank_pdf() -> Vec<u8> {
-        let objects = [
-            "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
-            "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
-            "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>\nendobj\n",
-        ];
-        let mut out = String::from("%PDF-1.4\n");
-        let mut offsets = Vec::with_capacity(objects.len());
-        for obj in objects {
-            offsets.push(out.len());
-            out.push_str(obj);
-        }
-        let xref_offset = out.len();
-        write!(out, "xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).unwrap();
-        for offset in offsets {
-            writeln!(out, "{offset:010} 00000 n ").unwrap();
-        }
-        write!(
-            out,
-            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n",
-            objects.len() + 1
-        )
-        .unwrap();
-        out.into_bytes()
-    }
-
     #[test]
     fn test_parse_user_document_rejects_blank_pdf() {
         let dir = tempfile::tempdir().unwrap();
@@ -1670,8 +1652,8 @@ mod tests {
         let Err(err) = parse_user_document(&path) else {
             panic!("expected blank PDF to return an error");
         };
-        assert!(matches!(err, DocumentError::TextExtractionFailed(_)));
-        test_contains!(err.to_string(), "no extractable text");
+        assert!(matches!(err, DocumentError::NoExtractableText(_)));
+        test_contains!(err.to_string(), "No extractable text");
     }
 
     #[tokio::test]
@@ -1699,119 +1681,65 @@ mod tests {
         }
     }
 
-    async fn read_http_request(stream: &mut tokio::net::TcpStream) -> (String, String) {
-        let mut buf = Vec::new();
-        let mut tmp = [0_u8; 4096];
-        let header_end = loop {
-            let n = stream.read(&mut tmp).await.unwrap();
-            assert!(n > 0, "unexpected EOF before HTTP headers");
-            buf.extend_from_slice(&tmp[..n]);
-            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                break pos + 4;
-            }
-        };
-
-        let headers = std::str::from_utf8(&buf[..header_end]).unwrap();
-        let path = headers
-            .lines()
-            .next()
-            .and_then(|line| line.split_whitespace().nth(1))
-            .unwrap_or("")
-            .to_string();
-        let content_length: usize = headers
-            .lines()
-            .find_map(|line| {
-                let (name, value) = line.split_once(':')?;
-                name.eq_ignore_ascii_case("content-length")
-                    .then(|| value.trim().parse().unwrap())
-            })
-            .unwrap_or(0);
-
-        while buf.len() - header_end < content_length {
-            let n = stream.read(&mut tmp).await.unwrap();
-            assert!(n > 0, "unexpected EOF before HTTP body");
-            buf.extend_from_slice(&tmp[..n]);
-        }
-
-        let body =
-            String::from_utf8(buf[header_end..header_end + content_length].to_vec()).unwrap();
-        (path, body)
-    }
-
     #[serial]
     #[tokio::test(flavor = "multi_thread")]
     async fn test_query_documents_tool_offline_ordering_errors_and_partial_usage() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base_url = format!("http://{}", listener.local_addr().unwrap());
-
-        // Make `a.pdf` wait until `b.pdf` has already responded so `FuturesOrdered` is tested
-        // against out-of-order completion.
+        // Make `a.pdf` wait until `b.pdf` reaches `embed_query("relevant")` (after receiving its
+        // `embed_documents` response) so `FuturesOrdered` is tested against out-of-order
+        // completion.
         let (b_done_tx, b_done_rx) = oneshot::channel::<()>();
         let b_done_tx = Arc::new(Mutex::new(Some(b_done_tx)));
         let b_done_rx = Arc::new(Mutex::new(Some(b_done_rx)));
 
-        let server_tx = Arc::clone(&b_done_tx);
-        let server_rx = Arc::clone(&b_done_rx);
-        let server = tokio::spawn(async move {
-            while let Ok((mut stream, _)) = listener.accept().await {
-                let tx = Arc::clone(&server_tx);
-                let rx = Arc::clone(&server_rx);
-                tokio::spawn(async move {
-                    let (path, body) = read_http_request(&mut stream).await;
-                    let (status, response_body, notify_b_done) = if path == "/v1/messages" {
-                        (
-                            "500 Internal Server Error",
-                            r#"{"error":{"type":"api_error","message":"subagent down"}}"#.into(),
-                            false,
-                        )
-                    } else {
-                        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
-                        let inputs = parsed["input"].as_array().unwrap();
-
-                        // Trigger a partial batch failure on the 1-item tail batch for the
-                        // 33-chunk document (the 32-item first batch succeeds with tokens).
-                        if inputs.len() == 1 && inputs[0].as_str().unwrap().starts_with("PARTIAL_")
-                        {
-                            (
-                                "500 Internal Server Error",
-                                r#"{"error":"second batch failed"}"#.into(),
-                                false,
-                            )
-                        } else {
-                            if inputs
-                                .iter()
-                                .any(|v| v.as_str().is_some_and(|s| s.contains("DOC_A")))
-                                && let Some(rx) = rx.lock().await.take()
-                            {
-                                let _ = rx.await;
-                            }
-
-                            let embeddings: Vec<[f32; 2]> = vec![[1.0, 0.0]; inputs.len()];
-                            let resp = json!({
-                                "embeddings": embeddings,
-                                "prompt_eval_count": 120,
-                            })
-                            .to_string();
-
-                            let is_doc_b = inputs
-                                .iter()
-                                .any(|v| v.as_str().is_some_and(|s| s.contains("DOC_B")));
-
-                            ("200 OK", resp, is_doc_b)
-                        }
-                    };
-
-                    let response = format!(
-                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response_body}",
-                        response_body.len()
+        let (base_url, server) = spawn_mock_http_server(move |path, body| {
+            let tx = Arc::clone(&b_done_tx);
+            let rx = Arc::clone(&b_done_rx);
+            async move {
+                if path == "/v1/messages" {
+                    return (
+                        "500 Internal Server Error",
+                        r#"{"error":{"type":"api_error","message":"subagent down"}}"#.into(),
                     );
-                    let _ = stream.write_all(response.as_bytes()).await;
-                    if notify_b_done && let Some(tx) = tx.lock().await.take() {
-                        let _ = tx.send(());
-                    }
-                });
+                }
+
+                let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+                let inputs = parsed["input"].as_array().unwrap();
+
+                // Trigger a partial batch failure on the 1-item tail batch for the 33-chunk
+                // document (the 32-item first batch succeeds with 120 tokens).
+                if inputs.len() == 1 && inputs[0].as_str().unwrap().starts_with("PARTIAL_") {
+                    return (
+                        "500 Internal Server Error",
+                        r#"{"error":"second batch failed"}"#.into(),
+                    );
+                }
+
+                if inputs
+                    .iter()
+                    .any(|v| v.as_str().is_some_and(|s| s.contains("DOC_A")))
+                    && let Some(rx) = rx.lock().await.take()
+                {
+                    let _ = rx.await;
+                }
+
+                if inputs.len() == 1
+                    && inputs[0].as_str() == Some("relevant")
+                    && let Some(tx) = tx.lock().await.take()
+                {
+                    let _ = tx.send(());
+                }
+
+                let embeddings: Vec<[f32; 2]> = vec![[1.0, 0.0]; inputs.len()];
+                let resp = json!({
+                    "embeddings": embeddings,
+                    "prompt_eval_count": 120,
+                })
+                .to_string();
+
+                ("200 OK", resp)
             }
-        });
+        })
+        .await;
 
         let state_dir = tempfile::tempdir().unwrap();
         std::fs::write(state_dir.path().join("pricing_cache.json"), "{}").unwrap();
@@ -1906,26 +1834,69 @@ mod tests {
             assert!(!err_msg.contains("Embedding-based retrieval failed"));
             assert!(!err_msg.contains("Error getting embedding provider"));
 
-            // Case C: partial batch embedding failure sends billed usage before returning Err.
+            // Case C: partial batch embedding failure sends billed usage before returning Err,
+            // formats without duplicating "Failed to process document:", and bills the exact
+            // tokens from the batch that succeeded.
             let (cost_tx, mut cost_rx) = mpsc::unbounded_channel();
             let mut partial_text = "x".repeat(2048 * 32);
             partial_text.push_str("PARTIAL_TAIL");
             let partial_doc = make_doc(&partial_text, vec![]);
 
-            let err = embedding_retrieval(
-                "query",
-                &partial_doc.contents,
-                &embedding_config,
-                None,
-                &cost_tx,
-            )
-            .await
-            .unwrap_err();
-            assert!(matches!(err, DocumentError::DocumentProcessingFailed(_)));
-            test_contains!(err.to_string(), "1 of 33 texts could not be embedded");
+            let ctx = Arc::new(DocumentsToolContext {
+                documents: Arc::new(RwLock::new(HashMap::from([(
+                    "partial.pdf".into(),
+                    Arc::new(partial_doc.clone()),
+                )]))),
+                embedding_config: embedding_config.clone(),
+                reranker_config: None,
+                client: None,
+                cost_tx,
+            });
+            let tool = QueryDocumentsTool::new(ctx);
+
+            let res = tool
+                .call(json!({
+                    "filenames": ["partial.pdf"],
+                    "query": "query",
+                    "query_method": "embedding",
+                }))
+                .await
+                .unwrap();
+            let errors = res["errors"].as_array().unwrap();
+            test_eq!(errors.len(), 1);
+            test_eq!(
+                errors[0].as_str().unwrap(),
+                "partial.pdf: Failed to process document: 1 of 33 texts could not be embedded"
+            );
+            // `get_model_usage` records only `estimated_cost` (not `input_tokens`), and Ollama is
+            // priced at zero, so verify the single usage event was sent before returning Err and
+            // check the exact token counts directly via `embed_documents` and `billed_chunk_tokens`.
             assert!(
                 cost_rx.try_recv().is_ok(),
                 "billed embedding usage should be sent before returning null-row error"
+            );
+            assert!(cost_rx.try_recv().is_err());
+
+            let chunks = Chunker::new(
+                partial_doc.contents.clone(),
+                ChunkingStrategy::SectionBased(2048),
+            )
+            .chunk();
+            let chunk_texts: Vec<&str> = chunks.iter().map(|c| c.content.as_str()).collect();
+            let provider = get_embedding_provider_with_config(&embedding_config).unwrap();
+            let embedded = provider
+                .embed_documents(Arc::new(StringArray::from_iter_values(&chunk_texts)))
+                .await
+                .unwrap();
+            let chunk_embeddings = embedded.embeddings.as_fixed_size_list();
+            test_eq!(embedded.input_tokens, Some(120));
+            test_eq!(
+                billed_chunk_tokens(&chunk_texts, chunk_embeddings, embedded.input_tokens),
+                120
+            );
+            test_eq!(
+                billed_chunk_tokens(&chunk_texts, chunk_embeddings, None),
+                estimate_tokens(2048 * 32)
             );
         })
         .await;

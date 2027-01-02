@@ -341,10 +341,15 @@ mod tests {
 
 #[cfg(test)]
 pub(crate) mod test_support {
+    use std::fmt::Write as _;
+    use std::future::Future;
     use std::num::NonZeroUsize;
     use std::path::PathBuf;
+    use std::sync::Arc;
 
     use tempfile::TempDir;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
     use tokio::sync::mpsc;
     use zqa_rag::constants::{
         DEFAULT_VOYAGE_EMBEDDING_DIM, DEFAULT_VOYAGE_EMBEDDING_MODEL, DEFAULT_VOYAGE_RERANK_MODEL,
@@ -557,5 +562,114 @@ pub(crate) mod test_support {
                 path_options: self.path_options.clone(),
             }
         }
+    }
+
+    /// Read one HTTP/1.1 request from `stream`, returning its request path and UTF-8 body.
+    async fn read_http_request(stream: &mut tokio::net::TcpStream) -> (String, String) {
+        let mut buf = Vec::new();
+        let mut tmp = [0_u8; 4096];
+        let header_end = loop {
+            let n = stream.read(&mut tmp).await.unwrap();
+            assert!(n > 0, "unexpected EOF before HTTP headers");
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+
+        let headers = std::str::from_utf8(&buf[..header_end]).unwrap();
+        let path = headers
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .unwrap_or("")
+            .to_string();
+        let content_length: usize = headers
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse().unwrap())
+            })
+            .unwrap_or(0);
+
+        while buf.len() - header_end < content_length {
+            let n = stream.read(&mut tmp).await.unwrap();
+            assert!(n > 0, "unexpected EOF before HTTP body");
+            buf.extend_from_slice(&tmp[..n]);
+        }
+
+        let body =
+            String::from_utf8(buf[header_end..header_end + content_length].to_vec()).unwrap();
+        (path, body)
+    }
+
+    /// Spawn a local HTTP/1.1 mock server on an ephemeral loopback port.
+    ///
+    /// Each accepted connection reads one request, passes `(path, body)` to `handler`, and writes
+    /// the returned `(status, json_body)` back with `Connection: close`.
+    ///
+    /// # Arguments
+    ///
+    /// * `handler` - Async handler receiving `(path, body)` and returning `(http_status, body)`.
+    ///
+    /// # Returns
+    ///
+    /// * The server's base URL (e.g., `http://127.0.0.1:12345`).
+    /// * A [`tokio::task::JoinHandle`] for the accept loop task; abort it when the test finishes.
+    pub(crate) async fn spawn_mock_http_server<F, Fut>(
+        handler: F,
+    ) -> (String, tokio::task::JoinHandle<()>)
+    where
+        F: Fn(String, String) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = (&'static str, String)> + Send + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let handler = Arc::new(handler);
+
+        let handle = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let handler = Arc::clone(&handler);
+                tokio::spawn(async move {
+                    let (path, body) = read_http_request(&mut stream).await;
+                    let (status, response_body) = handler(path, body).await;
+                    let response = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response_body}",
+                        response_body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+
+        (base_url, handle)
+    }
+
+    /// Build a minimal valid single-page PDF with no text content.
+    pub(crate) fn minimal_blank_pdf() -> Vec<u8> {
+        let objects = [
+            "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+            "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
+            "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>\nendobj\n",
+        ];
+        let mut out = String::from("%PDF-1.4\n");
+        let mut offsets = Vec::with_capacity(objects.len());
+        for obj in objects {
+            offsets.push(out.len());
+            out.push_str(obj);
+        }
+        let xref_offset = out.len();
+        write!(out, "xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).unwrap();
+        for offset in offsets {
+            writeln!(out, "{offset:010} 00000 n ").unwrap();
+        }
+        write!(
+            out,
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n",
+            objects.len() + 1
+        )
+        .unwrap();
+        out.into_bytes()
     }
 }
