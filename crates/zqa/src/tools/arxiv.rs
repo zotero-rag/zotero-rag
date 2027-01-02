@@ -863,17 +863,26 @@ mod tests {
         fs::copy(pdf, cache_dir.path().join("hep-th_9901001.pdf")).unwrap();
         let damaged_pdf = cache_dir.path().join("2401.01234.pdf");
         fs::write(&damaged_pdf, "%PDF-1.5 damaged").unwrap();
+        let blank_pdf = cache_dir.path().join("2401.00001.pdf");
+        fs::write(&blank_pdf, crate::common::test_support::minimal_blank_pdf()).unwrap();
 
         let documents = Arc::default();
         let tool = ArxivFetchTool::new(Arc::clone(&documents), cache_dir.path().into());
         let result = tool
-            .call(json!({ "ids": ["../secret", "2401.01234", "hep-th/9901001"] }))
+            .call(json!({ "ids": ["../secret", "2401.01234", "2401.00001", "hep-th/9901001"] }))
             .await
             .unwrap();
 
         assert_eq!(result["documents"], json!(["arxiv:hep-th/9901001"]));
-        assert_eq!(result["errors"].as_array().unwrap().len(), 2);
+        let errors = result["errors"].as_array().unwrap();
+        assert_eq!(errors.len(), 3);
+        assert!(errors.iter().any(|e| {
+            e.as_str()
+                .is_some_and(|s| s.contains("No extractable text"))
+        }));
         assert!(!damaged_pdf.exists());
+        assert!(blank_pdf.exists());
+        assert!(!documents.read().unwrap().contains_key("arxiv:2401.00001"));
         assert_ne!(
             documents.read().unwrap()["arxiv:hep-th/9901001"]
                 .contents

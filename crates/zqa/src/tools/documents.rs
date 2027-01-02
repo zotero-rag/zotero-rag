@@ -9,7 +9,7 @@ use arrow_array::cast::AsArray;
 use arrow_array::types::Float32Type;
 use arrow_array::{Array, StringArray};
 use futures::StreamExt;
-use futures::stream::FuturesUnordered;
+use futures::stream::FuturesOrdered;
 use schemars::{JsonSchema, schema_for};
 use serde::Deserialize;
 use serde_json::json;
@@ -58,7 +58,7 @@ impl std::fmt::Display for TextExtractionError {
 /// Errors arising from working with user-imported documents.
 #[derive(Debug, Error)]
 pub enum DocumentError {
-    #[error("Error getting embedding provider: {0}")]
+    #[error("Provider error: {0}")]
     ApiError(#[from] LLMError),
     #[error("Configuration issue: {0}")]
     BadConfig(String),
@@ -66,6 +66,8 @@ pub enum DocumentError {
     DocumentProcessingFailed(String),
     #[error("Error computing embeddings: {0}")]
     LanceError(#[from] lancedb::Error),
+    #[error("No extractable text in document: {0}")]
+    NoExtractableText(String),
     #[error("Path conversion failed: {0}")]
     PathConversionFailed(String),
     #[error("Text extraction failed: {0}")]
@@ -150,6 +152,7 @@ impl DocumentsToolFactory {
 ///
 /// * [`DocumentError::PathConversionFailed`] if `path` could not be converted to an `&str`.
 /// * [`DocumentError::TextExtractionFailed`] if `extract_text` returned an error.
+/// * [`DocumentError::NoExtractableText`] if the extracted text is blank.
 pub(crate) fn parse_user_document(path: &Path) -> Result<UserDocument, DocumentError> {
     let filename = path.to_str().ok_or(DocumentError::PathConversionFailed(
         path.to_string_lossy().to_string(),
@@ -157,6 +160,9 @@ pub(crate) fn parse_user_document(path: &Path) -> Result<UserDocument, DocumentE
     let contents = extract_text(filename).map_err(|e| {
         DocumentError::TextExtractionFailed(TextExtractionError(format!("{filename}: {e}")))
     })?;
+    if contents.text_content.trim().is_empty() {
+        return Err(DocumentError::NoExtractableText(filename.to_string()));
+    }
     let summary_end_index = get_summary_end_index(&contents, SummaryIndexConfig::default());
 
     Ok(UserDocument {
@@ -428,6 +434,25 @@ fn select_reranked_chunks(
         .collect()
 }
 
+/// Compute the input token count to bill for an `embed_documents` response, preferring the
+/// provider-reported count and falling back to an estimate over only the non-null embeddings.
+fn billed_chunk_tokens(
+    chunk_texts: &[&str],
+    chunk_embeddings: &arrow_array::FixedSizeListArray,
+    reported_tokens: Option<u32>,
+) -> u32 {
+    reported_tokens.unwrap_or_else(|| {
+        estimate_tokens(
+            chunk_texts
+                .iter()
+                .zip(0..chunk_embeddings.len())
+                .filter(|&(_, i)| chunk_embeddings.is_valid(i))
+                .map(|(t, _)| t.len())
+                .sum::<usize>(),
+        )
+    })
+}
+
 /// Perform embedding-only retrieval from unchunked `contents`, based on `query`.
 ///
 /// # Arguments
@@ -481,6 +506,15 @@ async fn embedding_retrieval(
         .await?;
 
     let chunk_embeddings = embedded.embeddings.as_fixed_size_list();
+    let billed_tokens = billed_chunk_tokens(&chunk_texts, chunk_embeddings, embedded.input_tokens);
+    let usage = get_model_usage(
+        embedding_config.provider_name(),
+        embedding_config.model_name(),
+        BilledUsage::InputTokens(billed_tokens),
+    )
+    .await;
+    let _ = cost_tx.send(usage);
+
     if chunk_embeddings.null_count() > 0 {
         return Err(DocumentError::DocumentProcessingFailed(format!(
             "{} of {} texts could not be embedded",
@@ -492,16 +526,6 @@ async fn embedding_retrieval(
         .values()
         .as_primitive::<Float32Type>()
         .values();
-
-    let usage = get_model_usage(
-        embedding_config.provider_name(),
-        embedding_config.model_name(),
-        BilledUsage::InputTokens(embedded.input_tokens.unwrap_or_else(|| {
-            estimate_tokens(chunk_texts.iter().map(|t| t.len()).sum::<usize>())
-        })),
-    )
-    .await;
-    let _ = cost_tx.send(usage);
 
     let query_embedding = provider.embed_query(query).await?;
     let query_embeddings = query_embedding.embedding;
@@ -830,7 +854,7 @@ struct QueryDocumentsResult {
 #[derive(Deserialize, JsonSchema)]
 struct QueryDocumentsToolInput {
     /// The names of the documents to use, e.g., `paper.pdf` or `arxiv:2401.01234v2`. Optional; if
-    /// `None`, will use every document in the session.
+    /// omitted or empty, uses every document in the session.
     filenames: Option<Vec<String>>,
     /// A query to obtain relevant passages
     query: String,
@@ -841,7 +865,7 @@ struct QueryDocumentsToolInput {
 
 /// The [`ListDocumentsTool`] takes no input, but we need an empty struct as opposed to a unit type
 /// to pass to `schema_for`.
-#[derive(Deserialize, JsonSchema)]
+#[derive(JsonSchema)]
 struct ListDocumentsToolInput {}
 
 /// A tool to list available user-imported documents.
@@ -872,18 +896,16 @@ impl Tool for ListDocumentsTool {
 
     fn call<'a>(
         &'a self,
-        args: serde_json::Value,
+        _args: serde_json::Value,
     ) -> Pin<Box<dyn Future<Output = Result<serde_json::Value, String>> + Send + 'a>> {
         Box::pin(async move {
-            let args = if args.is_null() { json!({}) } else { args };
-            let _: ListDocumentsToolInput =
-                serde_json::from_value(args).map_err(|e| format!("Invalid arguments: {e}"))?;
-
-            let docs = Arc::clone(&self.ctx.documents);
-            let map = docs
+            let map = self
+                .ctx
+                .documents
                 .read()
                 .map_err(|e| format!("Failed to obtain RwLock in ListDocumentsTool: {e}"))?;
-            let files: Vec<&str> = map.keys().map(String::as_str).collect();
+            let mut files: Vec<&str> = map.keys().map(String::as_str).collect();
+            files.sort_unstable();
 
             Ok(json!({ "documents": files }))
         })
@@ -924,7 +946,7 @@ impl Tool for QueryDocumentsTool {
         args: serde_json::Value,
     ) -> Pin<Box<dyn Future<Output = Result<serde_json::Value, String>> + Send + 'a>> {
         type FileFuture<'a> =
-            Pin<Box<dyn Future<Output = Result<QueryDocumentsResult, DocumentError>> + Send + 'a>>;
+            Pin<Box<dyn Future<Output = Result<QueryDocumentsResult, String>> + Send + 'a>>;
 
         log::debug!("QueryDocumentsTool called with args: {}", preview(&args));
 
@@ -960,7 +982,7 @@ impl Tool for QueryDocumentsTool {
                     ));
                 }
 
-                if let Some(filenames) = &input.filenames {
+                if let Some(filenames) = input.filenames.as_deref().filter(|f| !f.is_empty()) {
                     filenames
                         .iter()
                         .map(|filename| {
@@ -990,7 +1012,7 @@ impl Tool for QueryDocumentsTool {
                 selected_documents.len()
             );
 
-            let mut futures: FuturesUnordered<FileFuture> = FuturesUnordered::new();
+            let mut futures: FuturesOrdered<FileFuture> = FuturesOrdered::new();
             for (filename, doc) in selected_documents {
                 let query = query.clone();
                 let embedding_config = embedding_config.clone();
@@ -998,7 +1020,7 @@ impl Tool for QueryDocumentsTool {
                 let client = client.clone();
                 let cost_tx = &self.ctx.cost_tx;
 
-                futures.push(Box::pin(async move {
+                futures.push_back(Box::pin(async move {
                     let chunks = process_document(
                         doc.as_ref(),
                         &query,
@@ -1011,9 +1033,7 @@ impl Tool for QueryDocumentsTool {
                     .await
                     .map_err(|e| {
                         log::debug!("Document retrieval failed for {filename}: {}", preview(&e));
-                        DocumentError::DocumentProcessingFailed(format!(
-                            "Embedding-based retrieval failed: {e}"
-                        ))
+                        format!("{filename}: {e}")
                     })?;
 
                     Ok(QueryDocumentsResult { filename, chunks })
@@ -1026,7 +1046,7 @@ impl Tool for QueryDocumentsTool {
             while let Some(res) = futures.next().await {
                 match res {
                     Ok(result) => all_results.push(result),
-                    Err(e) => errors.push(e.to_string()),
+                    Err(e) => errors.push(e),
                 }
             }
 
@@ -1051,11 +1071,12 @@ mod tests {
 
     use dotenv::dotenv;
     use serde_json::json;
-    use tokio::sync::mpsc;
-    use zqa_macros::{test_eq, test_ok};
+    use serial_test::serial;
+    use tokio::sync::{Mutex, mpsc, oneshot};
+    use zqa_macros::{test_contains, test_eq, test_ok};
     use zqa_pdftools::parse::{ExtractedContent, SectionBoundary};
     use zqa_rag::config::{
-        CohereConfig, GeminiConfig, LLMClientConfig, OpenAIConfig, VoyageAIConfig,
+        CohereConfig, GeminiConfig, LLMClientConfig, OllamaConfig, OpenAIConfig, VoyageAIConfig,
     };
     use zqa_rag::constants::{
         DEFAULT_COHERE_EMBEDDING_DIM, DEFAULT_COHERE_EMBEDDING_MODEL, DEFAULT_COHERE_RERANK_MODEL,
@@ -1067,6 +1088,7 @@ mod tests {
     use zqa_rag::llm::factory::get_client_with_config;
 
     use super::*;
+    use crate::common::test_support::{minimal_blank_pdf, spawn_mock_http_server};
 
     fn test_pdf() -> UserDocument {
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -1614,5 +1636,264 @@ mod tests {
         let idx = get_summary_end_index(&doc.contents, config);
 
         test_eq!(idx, 1000);
+    }
+
+    #[test]
+    fn test_parse_user_document_rejects_blank_pdf() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("blank.pdf");
+        std::fs::write(&path, minimal_blank_pdf()).unwrap();
+
+        // Confirm the PDF itself parses cleanly with empty text, so the error comes from the
+        // blank-text guard rather than a malformed PDF.
+        let extracted = extract_text(path.to_str().unwrap()).unwrap();
+        test_eq!(extracted.text_content.trim(), "");
+
+        let Err(err) = parse_user_document(&path) else {
+            panic!("expected blank PDF to return an error");
+        };
+        assert!(matches!(err, DocumentError::NoExtractableText(_)));
+        test_contains!(err.to_string(), "No extractable text");
+    }
+
+    #[tokio::test]
+    async fn test_list_documents_tool_sorts_keys_and_ignores_args() {
+        let ctx = Arc::new(DocumentsToolContext {
+            documents: Arc::new(RwLock::new(HashMap::from([
+                ("zeta.pdf".into(), Arc::new(make_doc("z", vec![]))),
+                ("alpha.pdf".into(), Arc::new(make_doc("a", vec![]))),
+                ("mid.pdf".into(), Arc::new(make_doc("m", vec![]))),
+            ]))),
+            embedding_config: EmbeddingProviderConfig::Ollama(OllamaConfig::default()),
+            reranker_config: None,
+            client: None,
+            cost_tx: mpsc::unbounded_channel().0,
+        });
+        let tool = ListDocumentsTool::new(ctx);
+
+        for args in [json!({}), json!(null), json!("")] {
+            let result = tool.call(args).await;
+            test_ok!(result);
+            test_eq!(
+                result.unwrap(),
+                json!({ "documents": ["alpha.pdf", "mid.pdf", "zeta.pdf"] })
+            );
+        }
+    }
+
+    #[serial]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_query_documents_tool_offline_ordering_errors_and_partial_usage() {
+        // Make `a.pdf` wait until `b.pdf` reaches `embed_query("relevant")` (after receiving its
+        // `embed_documents` response) so `FuturesOrdered` is tested against out-of-order
+        // completion.
+        let (b_done_tx, b_done_rx) = oneshot::channel::<()>();
+        let b_done_tx = Arc::new(Mutex::new(Some(b_done_tx)));
+        let b_done_rx = Arc::new(Mutex::new(Some(b_done_rx)));
+
+        let (base_url, server) = spawn_mock_http_server(move |path, body| {
+            let tx = Arc::clone(&b_done_tx);
+            let rx = Arc::clone(&b_done_rx);
+            async move {
+                if path == "/v1/messages" {
+                    return (
+                        "500 Internal Server Error",
+                        r#"{"error":{"type":"api_error","message":"subagent down"}}"#.into(),
+                    );
+                }
+
+                let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+                let inputs = parsed["input"].as_array().unwrap();
+
+                // Trigger a partial batch failure on the 1-item tail batch for the 33-chunk
+                // document (the 32-item first batch succeeds with 120 tokens).
+                if inputs.len() == 1 && inputs[0].as_str().unwrap().starts_with("PARTIAL_") {
+                    return (
+                        "500 Internal Server Error",
+                        r#"{"error":"second batch failed"}"#.into(),
+                    );
+                }
+
+                if inputs
+                    .iter()
+                    .any(|v| v.as_str().is_some_and(|s| s.contains("DOC_A")))
+                    && let Some(rx) = rx.lock().await.take()
+                {
+                    let _ = rx.await;
+                }
+
+                if inputs.len() == 1
+                    && inputs[0].as_str() == Some("relevant")
+                    && let Some(tx) = tx.lock().await.take()
+                {
+                    let _ = tx.send(());
+                }
+
+                let embeddings: Vec<[f32; 2]> = vec![[1.0, 0.0]; inputs.len()];
+                let resp = json!({
+                    "embeddings": embeddings,
+                    "prompt_eval_count": 120,
+                })
+                .to_string();
+
+                ("200 OK", resp)
+            }
+        })
+        .await;
+
+        let state_dir = tempfile::tempdir().unwrap();
+        std::fs::write(state_dir.path().join("pricing_cache.json"), "{}").unwrap();
+
+        temp_env::async_with_vars([("ZQA_STATE_DIR", Some(state_dir.path()))], async {
+            let ollama_cfg = OllamaConfig {
+                model: "test-model".into(),
+                embedding_model: "test-embed".into(),
+                embedding_dims: 2,
+                base_url,
+                max_tokens: 128,
+                max_retries: 0,
+                ..OllamaConfig::default()
+            };
+            let embedding_config = EmbeddingProviderConfig::Ollama(ollama_cfg.clone());
+            let client = get_client_with_config(&LLMClientConfig::Ollama(ollama_cfg)).unwrap();
+
+            // Case A: empty `filenames: []` searches all session documents and preserves sorted
+            // filename order even when `b.pdf` finishes before `a.pdf`.
+            let (cost_tx, _cost_rx) = mpsc::unbounded_channel();
+            let ctx = Arc::new(DocumentsToolContext {
+                documents: Arc::new(RwLock::new(HashMap::from([
+                    (
+                        "b.pdf".into(),
+                        Arc::new(make_doc("DOC_B relevant text", vec![])),
+                    ),
+                    (
+                        "a.pdf".into(),
+                        Arc::new(make_doc("DOC_A relevant text", vec![])),
+                    ),
+                ]))),
+                embedding_config: embedding_config.clone(),
+                reranker_config: None,
+                client: Some(client.clone()),
+                cost_tx,
+            });
+            let tool = QueryDocumentsTool::new(ctx);
+
+            let res = tool
+                .call(json!({
+                    "filenames": [],
+                    "query": "relevant",
+                    "query_method": "embedding",
+                }))
+                .await
+                .unwrap();
+            let filenames: Vec<&str> = res["results"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| r["filename"].as_str().unwrap())
+                .collect();
+            test_eq!(filenames, vec!["a.pdf", "b.pdf"]);
+            test_eq!(res["errors"].as_array().unwrap().len(), 0);
+
+            // Case B: hybrid sub-agent failure names the file and uses neutral provider error text.
+            let (cost_tx, _cost_rx) = mpsc::unbounded_channel();
+            let hybrid_doc = UserDocument {
+                filename: "hybrid_fail.pdf".into(),
+                contents: ExtractedContent {
+                    text_content: "Intro text\nMethod details".into(),
+                    sections: vec![make_section(0, 1, None), make_section(11, 1, None)],
+                    page_count: 1,
+                },
+                summary: "Intro text".into(),
+            };
+            let ctx = Arc::new(DocumentsToolContext {
+                documents: Arc::new(RwLock::new(HashMap::from([(
+                    "hybrid_fail.pdf".into(),
+                    Arc::new(hybrid_doc),
+                )]))),
+                embedding_config: embedding_config.clone(),
+                reranker_config: None,
+                client: Some(client),
+                cost_tx,
+            });
+            let tool = QueryDocumentsTool::new(ctx);
+
+            let res = tool
+                .call(json!({
+                    "filenames": ["hybrid_fail.pdf"],
+                    "query": "method",
+                    "query_method": "hybrid",
+                }))
+                .await
+                .unwrap();
+            let errors = res["errors"].as_array().unwrap();
+            test_eq!(errors.len(), 1);
+            let err_msg = errors[0].as_str().unwrap();
+            test_contains!(err_msg, "hybrid_fail.pdf");
+            test_contains!(err_msg, "Provider error");
+            assert!(!err_msg.contains("Embedding-based retrieval failed"));
+            assert!(!err_msg.contains("Error getting embedding provider"));
+
+            // Case C: partial batch embedding failure sends billed usage before returning Err,
+            // formats without duplicating "Failed to process document:", and bills the exact
+            // tokens from the batch that succeeded.
+            let (cost_tx, mut cost_rx) = mpsc::unbounded_channel();
+            let mut partial_text = "x".repeat(2048 * 32);
+            partial_text.push_str("PARTIAL_TAIL");
+            let partial_doc = make_doc(&partial_text, vec![]);
+
+            let ctx = Arc::new(DocumentsToolContext {
+                documents: Arc::new(RwLock::new(HashMap::from([(
+                    "partial.pdf".into(),
+                    Arc::new(partial_doc),
+                )]))),
+                embedding_config: embedding_config.clone(),
+                reranker_config: None,
+                client: None,
+                cost_tx,
+            });
+            let tool = QueryDocumentsTool::new(ctx);
+
+            let res = tool
+                .call(json!({
+                    "filenames": ["partial.pdf"],
+                    "query": "query",
+                    "query_method": "embedding",
+                }))
+                .await
+                .unwrap();
+            let errors = res["errors"].as_array().unwrap();
+            test_eq!(errors.len(), 1);
+            test_eq!(
+                errors[0].as_str().unwrap(),
+                "partial.pdf: Failed to process document: 1 of 33 texts could not be embedded"
+            );
+            // `get_model_usage` records only `estimated_cost` (not `input_tokens`), and Ollama is
+            // priced at zero, so verify the single usage event was sent before returning Err and
+            // cover both branches of `billed_chunk_tokens` directly on a mixed valid/null array.
+            assert!(
+                cost_rx.try_recv().is_ok(),
+                "billed embedding usage should be sent before returning null-row error"
+            );
+            assert!(cost_rx.try_recv().is_err());
+
+            let chunk_embeddings = arrow_array::FixedSizeListArray::from_iter_primitive::<
+                Float32Type,
+                _,
+                _,
+            >([Some([Some(1.0), Some(0.0)]), None], 2);
+            let chunk_texts = ["embedded chunk text", "failed"];
+            test_eq!(
+                billed_chunk_tokens(&chunk_texts, &chunk_embeddings, Some(120)),
+                120
+            );
+            test_eq!(
+                billed_chunk_tokens(&chunk_texts, &chunk_embeddings, None),
+                estimate_tokens(chunk_texts[0].len())
+            );
+        })
+        .await;
+
+        server.abort();
     }
 }

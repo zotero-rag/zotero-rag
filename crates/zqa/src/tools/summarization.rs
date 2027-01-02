@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -7,8 +8,7 @@ use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::task::JoinSet;
-use zqa_rag::llm::base::{ChatRequest, CompletionApiResponse};
-use zqa_rag::llm::errors::LLMError;
+use zqa_rag::llm::base::ChatRequest;
 use zqa_rag::llm::factory::LLMClient;
 use zqa_rag::llm::tools::Tool;
 
@@ -89,8 +89,9 @@ where
     ///
     /// A JSON object with a `"summaries"` key mapping to a list of summary strings,
     /// one per successfully processed paper, and an `"errors"` key mapping to a list
-    /// of error messages for papers that failed to summarize. PDFs with no text, such as
-    /// scans, are reported in `"errors"` without calling the LLM.
+    /// of error messages for papers that were not found, had no extractable text, or
+    /// failed to summarize. PDFs with no text, such as scans, are reported in `"errors"`
+    /// without calling the LLM.
     fn call(
         &self,
         args: serde_json::Value,
@@ -112,6 +113,20 @@ where
             );
 
             let mut errors = Vec::new();
+            {
+                let mut seen: HashSet<&str> = results
+                    .iter()
+                    .map(|item| item.metadata.library_key.as_str())
+                    .collect();
+                for id in &input.ids {
+                    if seen.insert(id.as_str()) {
+                        errors.push(format!(
+                            "No paper with item ID {id} was found in the library"
+                        ));
+                    }
+                }
+            }
+
             let mut set = JoinSet::new();
 
             for item in results {
@@ -141,18 +156,16 @@ where
                         tool_iteration_limit: None,
                     };
 
-                    client.send_message(&request).await
+                    let result = client.send_message(&request).await;
+                    (metadata.library_key, result)
                 });
             }
 
-            let summarization_results: Vec<Result<CompletionApiResponse, LLMError>> =
-                set.join_all().await;
-
             let mut summaries = Vec::new();
 
-            for result in summarization_results {
-                match result {
-                    Ok(response) => {
+            while let Some(task_result) = set.join_next().await {
+                match task_result {
+                    Ok((_, Ok(response))) => {
                         summaries.push(response.text());
 
                         let _ = self.cost_tx.send(
@@ -164,9 +177,19 @@ where
                             .await,
                         );
                     }
+                    Ok((library_key, Err(e))) => {
+                        log::warn!(
+                            "Summarization failed for {library_key}: {}",
+                            zqa_rag::logging::preview(&e)
+                        );
+                        errors.push(format!("Failed to summarize item ID {library_key}: {e}"));
+                    }
                     Err(e) => {
-                        log::warn!("Summarization failed: {}", zqa_rag::logging::preview(&e));
-                        errors.push(e.to_string());
+                        log::warn!(
+                            "Summarization task failed: {}",
+                            zqa_rag::logging::preview(&e)
+                        );
+                        errors.push(format!("Summarization task failed: {e}"));
                     }
                 }
             }
@@ -186,16 +209,28 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::pin::pin;
     use std::sync::Arc;
+    use std::time::Duration;
 
+    use async_trait::async_trait;
     use serde_json::json;
+    use serial_test::serial;
+    use tokio::sync::{Mutex, oneshot};
     use zqa_macros::{test_contains, test_eq, test_ok};
+    use zqa_rag::config::{LLMClientConfig, OllamaConfig};
     use zqa_rag::providers::registry::provider_registry;
+    use zqa_rag::reranking::common::RerankProviderConfig;
 
     use super::*;
-    use crate::common::test_support::{TestPaths, get_config, make_zotero_item};
+    use crate::cli::errors::CLIError;
+    use crate::common::test_support::{
+        TestPaths, get_config, make_zotero_item, spawn_mock_http_server,
+    };
     use crate::config::MockConfig;
+    use crate::store::common::{PaperMatch, VectorSearchStats};
     use crate::store::lance::LanceZoteroStore;
+    use crate::utils::library::ZoteroItemMetadata;
 
     fn make_tool(llm_responses: Vec<String>) -> SummarizationTool<LanceZoteroStore> {
         // These tests don't check usage, so the receiver is dropped and sends are discarded.
@@ -411,5 +446,190 @@ mod tests {
         );
         assert!(summary.len() > 50, "Summary should be substantial");
         dbg!(&summary[..100.min(summary.len())]);
+    }
+
+    struct InMemoryStore {
+        items: Vec<ZoteroItem>,
+    }
+
+    #[async_trait]
+    impl ZoteroStore for InMemoryStore {
+        type StoreError = CLIError;
+        type Metadata = ();
+
+        async fn exists(&self) -> bool {
+            true
+        }
+
+        async fn get_metadata(&self) -> Result<(), CLIError> {
+            Ok(())
+        }
+
+        async fn update_item_metadata(&self, _: &[ZoteroItemMetadata]) -> Result<(), CLIError> {
+            unreachable!()
+        }
+
+        async fn existing_item_metadata(&self) -> Result<Vec<ZoteroItemMetadata>, CLIError> {
+            unreachable!()
+        }
+
+        async fn library_keys(&self) -> Result<Vec<String>, CLIError> {
+            unreachable!()
+        }
+
+        async fn vector_search(
+            &self,
+            _: String,
+            _: usize,
+            _: Option<&RerankProviderConfig>,
+        ) -> Result<(Vec<PaperMatch>, VectorSearchStats), CLIError> {
+            unreachable!()
+        }
+
+        async fn upsert_items(&self, _: Vec<ZoteroItem>) -> Result<(), CLIError> {
+            unreachable!()
+        }
+
+        async fn vector_search_raw(
+            &self,
+            _: &str,
+            _: usize,
+        ) -> Result<(Vec<ZoteroItem>, Option<u32>), CLIError> {
+            unreachable!()
+        }
+
+        async fn get_items_by_keys(&self, keys: &[String]) -> Result<Vec<ZoteroItem>, CLIError> {
+            Ok(self
+                .items
+                .iter()
+                .filter(|item| keys.contains(&item.metadata.library_key))
+                .cloned()
+                .collect())
+        }
+
+        async fn delete_by_library_keys(&self, _: &[String]) -> Result<(), CLIError> {
+            unreachable!()
+        }
+
+        async fn dedup_by_title(&self) -> Result<usize, CLIError> {
+            unreachable!()
+        }
+    }
+
+    #[serial]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_call_reports_missing_ids_failed_key_and_streams_costs() {
+        let (release_slow_tx, release_slow_rx) = oneshot::channel::<()>();
+        let release_slow_rx = Arc::new(Mutex::new(Some(release_slow_rx)));
+
+        let (base_url, server) = spawn_mock_http_server(move |_path, body| {
+            let slow_rx = Arc::clone(&release_slow_rx);
+            async move {
+                if body.contains("Paper FAIL") {
+                    (
+                        "500 Internal Server Error",
+                        r#"{"error":{"type":"api_error","message":"provider failure"}}"#.into(),
+                    )
+                } else if body.contains("Paper SLOW") {
+                    let rx = slow_rx.lock().await.take();
+                    if let Some(rx) = rx {
+                        let _ = rx.await;
+                    }
+                    (
+                        "200 OK",
+                        r#"{"id":"s1","type":"message","role":"assistant","model":"test-model","stop_reason":"end_turn","stop_sequence":null,"content":[{"type":"text","text":"Slow summary"}],"usage":{"input_tokens":30,"output_tokens":10}}"#.into(),
+                    )
+                } else {
+                    (
+                        "200 OK",
+                        r#"{"id":"g1","type":"message","role":"assistant","model":"test-model","stop_reason":"end_turn","stop_sequence":null,"content":[{"type":"text","text":"Good summary"}],"usage":{"input_tokens":15,"output_tokens":7}}"#.into(),
+                    )
+                }
+            }
+        })
+        .await;
+
+        let state_dir = tempfile::tempdir().unwrap();
+        std::fs::write(state_dir.path().join("pricing_cache.json"), "{}").unwrap();
+
+        temp_env::async_with_vars([("ZQA_STATE_DIR", Some(state_dir.path()))], async {
+            let client = provider_registry()
+                .create_llm(&LLMClientConfig::Ollama(OllamaConfig {
+                    model: "test-model".into(),
+                    base_url,
+                    max_tokens: 128,
+                    max_retries: 0,
+                    ..OllamaConfig::default()
+                }))
+                .unwrap();
+
+            let store = Arc::new(InMemoryStore {
+                items: vec![
+                    make_zotero_item("GOOD", "GOOD", "Some useful paper content."),
+                    make_zotero_item("FAIL", "FAIL", "Paper that triggers an error."),
+                    make_zotero_item("BLANK", "BLANK", "  \n\t "),
+                    make_zotero_item("SLOW", "SLOW", "Paper that stays in flight."),
+                ],
+            });
+
+            // Phase 1: missing IDs are reported (deduplicated, in order), blank PDFs are
+            // reported, and failed LLM calls name the failing paper's library key.
+            let (cost_tx, mut cost_rx) = tokio::sync::mpsc::unbounded_channel();
+            let tool = SummarizationTool::new(client.clone(), Arc::clone(&store), cost_tx);
+
+            let response = tool
+                .call(json!({
+                    "query": "What is the main result?",
+                    "ids": ["GOOD", "MISSING_A", "BLANK", "MISSING_A", "FAIL", "MISSING_B"]
+                }))
+                .await
+                .unwrap();
+
+            let summaries = response["summaries"].as_array().unwrap();
+            let errors: Vec<&str> = response["errors"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap())
+                .collect();
+
+            test_eq!(summaries.len(), 1);
+            test_eq!(summaries[0].as_str().unwrap(), "Good summary");
+            test_eq!(errors.len(), 4);
+            test_contains!(errors[0], "MISSING_A");
+            test_contains!(errors[1], "MISSING_B");
+            test_contains!(errors[2], "BLANK");
+            test_contains!(errors[3], "FAIL");
+
+            let usage = cost_rx.try_recv().unwrap();
+            test_eq!(usage.input_tokens, 15);
+            test_eq!(usage.output_tokens, 7);
+            assert!(cost_rx.try_recv().is_err());
+
+            // Phase 2: completed summaries send their cost immediately via `join_next`, so
+            // cancelling while another summary is still running preserves completed costs.
+            let (cost_tx, mut cost_rx) = tokio::sync::mpsc::unbounded_channel();
+            let tool = SummarizationTool::new(client, store, cost_tx);
+
+            let received = tokio::time::timeout(Duration::from_secs(5), async {
+                let mut call = pin!(tool.call(json!({
+                    "query": "What is the main result?",
+                    "ids": ["GOOD", "SLOW"]
+                })));
+                tokio::select! {
+                    res = &mut call => panic!("call completed while SLOW was blocked: {res:?}"),
+                    usage = cost_rx.recv() => usage.expect("completed summary should emit usage"),
+                }
+            })
+            .await
+            .expect("finished summary cost should arrive before SLOW completes");
+
+            test_eq!(received.input_tokens, 15);
+            test_eq!(received.output_tokens, 7);
+            let _ = release_slow_tx.send(());
+        })
+        .await;
+
+        server.abort();
     }
 }

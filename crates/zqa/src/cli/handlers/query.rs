@@ -338,7 +338,7 @@ pub(crate) async fn handle_query_cmd(query: String, ctx: &mut Context) -> Result
 
     let final_draft_start = Instant::now();
     let chat_history = Arc::clone(&ctx.state.chat_history);
-    let result = {
+    let mut result = {
         let tools = build_query_tools(
             llm_client.clone(),
             embedding_config,
@@ -376,21 +376,35 @@ pub(crate) async fn handle_query_cmd(query: String, ctx: &mut Context) -> Result
             }
         }
     };
+    let final_draft_duration = final_draft_start.elapsed();
     // Once the above block ends, the remaining sender left is the title generation task's.
     drop(cost_tx);
 
-    // Producers can race the response's completion; drain the leftovers.
+    // Persist a completed turn before any further awaits (event draining, pricing lookup, or
+    // waiting on background title generation) so cancellation cannot lose an answer shown on
+    // screen.
+    if let Ok(response) = &mut result {
+        let mut history = chat_history.lock()?;
+        history.push(ChatHistoryItem {
+            role: MessageRole::User,
+            content: vec![ChatHistoryContent::Text(query)],
+            native: None,
+        });
+        history.extend(std::mem::take(&mut response.history_additions));
+        ctx.state.dirty.store(true, atomic::Ordering::Relaxed);
+    }
+
+    // Producers can race the response's completion; drain the leftovers without waiting on the
+    // background title task.
     while let Ok(event) = response_rx.try_recv() {
         ctx.emit(event).await?;
     }
     while let Ok(event) = status_rx.try_recv() {
         ctx.emit(event).await?;
     }
-    while let Some(usage) = cost_rx.recv().await {
+    while let Ok(usage) = cost_rx.try_recv() {
         record_usage(ctx, usage).await?;
     }
-
-    let final_draft_duration = final_draft_start.elapsed();
 
     match result {
         Ok(response) => {
@@ -413,17 +427,6 @@ pub(crate) async fn handle_query_cmd(query: String, ctx: &mut Context) -> Result
             )
             .await;
             record_usage(ctx, response_usage).await?;
-
-            // Update state - re-acquire lock
-            let mut history = chat_history.lock()?;
-            history.push(ChatHistoryItem {
-                role: MessageRole::User,
-                content: vec![ChatHistoryContent::Text(query)],
-                native: None,
-            });
-
-            history.extend(response.history_additions);
-            ctx.state.dirty.store(true, atomic::Ordering::Relaxed);
         }
         Err(e) => {
             log::debug!(
@@ -447,20 +450,32 @@ pub(crate) async fn handle_query_cmd(query: String, ctx: &mut Context) -> Result
         }
     }
 
+    while let Some(usage) = cost_rx.recv().await {
+        record_usage(ctx, usage).await?;
+    }
+
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use std::sync::{Arc, atomic};
+    use std::time::Duration;
 
+    use serial_test::serial;
+    use tokio::sync::{Mutex, mpsc, oneshot};
     use zqa_macros::{test_eq, test_ok};
     use zqa_macros_proc::retry;
+    use zqa_rag::capabilities::ModelProvider;
     use zqa_rag::events::AgentEvent;
+    use zqa_rag::llm::base::{ChatHistoryContent, MessageRole};
 
     use super::{handle_query_cmd, handle_search_cmd, record_usage};
     use crate::cli::errors::CLIError;
-    use crate::common::test_support::{TestPaths, capture_events, create_test_context};
+    use crate::common::test_support::{
+        TestPaths, capture_events, create_test_context, spawn_mock_http_server,
+    };
+    use crate::config::OllamaConfig;
     use crate::io::EngineEvent;
     use crate::state::UsageMetadata;
 
@@ -622,5 +637,166 @@ mod tests {
 
         let result = handle_query_cmd("test query".into(), &mut ctx).await;
         assert!(matches!(result, Err(CLIError::LockPoisoningError(_))));
+    }
+
+    fn ollama_test_context(base_url: String) -> crate::common::Context {
+        let mut ctx = create_test_context(vec![]);
+        ctx.config.model_provider = ModelProvider::Ollama;
+        ctx.config.max_retries = 0;
+        ctx.config.ollama = Some(OllamaConfig {
+            model: Some("main-model".into()),
+            model_small: Some("title-model".into()),
+            base_url: Some(base_url),
+            max_tokens: Some(128),
+            embedding_model: None,
+            embedding_dims: None,
+            reasoning_budget: None,
+        });
+        ctx
+    }
+
+    async fn spawn_mock_ollama_server(
+        fail_main: bool,
+    ) -> (String, oneshot::Sender<()>, tokio::task::JoinHandle<()>) {
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(Some(release_rx)));
+
+        let (base_url, server) = spawn_mock_http_server(move |_path, body| {
+            let release_rx = Arc::clone(&release_rx);
+            async move {
+                if body.contains("\"title-model\"") {
+                    let rx = release_rx.lock().await.take();
+                    if let Some(rx) = rx {
+                        let _ = rx.await;
+                    }
+                    (
+                        "200 OK",
+                        r#"{"id":"t1","type":"message","role":"assistant","model":"title-model","stop_reason":"end_turn","stop_sequence":null,"content":[{"type":"text","text":"Short Title"}],"usage":{"input_tokens":5,"output_tokens":2}}"#.into(),
+                    )
+                } else if fail_main {
+                    (
+                        "500 Internal Server Error",
+                        r#"{"error":{"type":"api_error","message":"boom"}}"#.into(),
+                    )
+                } else {
+                    (
+                        "200 OK",
+                        r#"{"id":"m1","type":"message","role":"assistant","model":"main-model","stop_reason":"end_turn","stop_sequence":null,"content":[{"type":"text","text":"The answer."}],"usage":{"input_tokens":10,"output_tokens":4}}"#.into(),
+                    )
+                }
+            }
+        })
+        .await;
+
+        (base_url, release_tx, server)
+    }
+
+    #[serial]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn handle_query_cmd_persists_history_and_reports_before_title_finishes() {
+        let state_dir = tempfile::tempdir().unwrap();
+        std::fs::write(state_dir.path().join("pricing_cache.json"), "{}").unwrap();
+
+        Box::pin(temp_env::async_with_vars(
+            [("ZQA_STATE_DIR", Some(state_dir.path()))],
+            async {
+                // Case 1: dropping the query right when "Final draft completed" arrives (while the
+                // background title task is still blocked) keeps the turn in chat_history and marks
+                // the conversation dirty.
+                let (base_url, release_title, server) = spawn_mock_ollama_server(false).await;
+                let mut ctx = ollama_test_context(base_url);
+                let (tx, mut rx) = mpsc::channel(16);
+                ctx.event_tx = Some(tx);
+
+                let saw_completed = tokio::time::timeout(Duration::from_secs(5), async {
+                    let mut query_fut =
+                        Box::pin(handle_query_cmd("What is 2+2?".into(), &mut ctx));
+                    loop {
+                        tokio::select! {
+                            res = &mut query_fut => panic!("query finished while title was blocked: {res:?}"),
+                            Some(event) = rx.recv() => {
+                                if let EngineEvent::StyledText { spans } = event
+                                    && spans.iter().any(|s| s.text.contains("Final draft completed"))
+                                {
+                                    break true;
+                                }
+                            }
+                        }
+                    }
+                })
+                .await
+                .expect("Final draft completed should arrive without waiting for title");
+                assert!(saw_completed);
+
+                assert!(ctx.state.dirty.load(atomic::Ordering::Relaxed));
+                {
+                    let history = ctx.state.chat_history.lock().unwrap();
+                    test_eq!(history.len(), 2);
+                    test_eq!(history[0].role, MessageRole::User);
+                    test_eq!(
+                        history[0].content,
+                        vec![ChatHistoryContent::Text("What is 2+2?".into())]
+                    );
+                    test_eq!(history[1].role, MessageRole::Assistant);
+                    test_eq!(
+                        history[1].content,
+                        vec![ChatHistoryContent::Text("The answer.".into())]
+                    );
+                }
+                let _ = release_title.send(());
+                server.abort();
+
+                // Case 2: query errors are reported before the background title task completes.
+                let (base_url, release_title, server) = spawn_mock_ollama_server(true).await;
+                let mut err_ctx = ollama_test_context(base_url);
+                let (tx, mut rx) = mpsc::channel(16);
+                err_ctx.event_tx = Some(tx);
+
+                let result = {
+                    let mut query_fut =
+                        Box::pin(handle_query_cmd("failing query".into(), &mut err_ctx));
+                    let mut saw_failed_banner = false;
+                    let mut saw_error = false;
+                    tokio::time::timeout(Duration::from_secs(5), async {
+                        while !(saw_failed_banner && saw_error) {
+                            tokio::select! {
+                                res = &mut query_fut => panic!("error query finished while title was blocked: {res:?}"),
+                                Some(event) = rx.recv() => match event {
+                                    EngineEvent::StyledText { spans }
+                                        if spans.iter().any(|s| s.text.contains("Final draft failed")) =>
+                                    {
+                                        saw_failed_banner = true;
+                                    }
+                                    EngineEvent::Error { message }
+                                        if message.contains("Failed to call the LLM endpoint") =>
+                                    {
+                                        saw_error = true;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    })
+                    .await
+                    .expect("error events should arrive before title finishes");
+
+                    let _ = release_title.send(());
+                    tokio::time::timeout(Duration::from_secs(5), async {
+                        loop {
+                            tokio::select! {
+                                res = &mut query_fut => break res,
+                                _ = rx.recv() => {}
+                            }
+                        }
+                    })
+                    .await
+                    .expect("query should finish once title completes")
+                };
+                test_ok!(result);
+                assert!(err_ctx.state.chat_history.lock().unwrap().is_empty());
+                server.abort();
+            },
+        ))
+        .await;
     }
 }
