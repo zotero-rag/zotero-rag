@@ -383,12 +383,8 @@ impl ZqaApp {
                     match event {
                         UiEvent::Engine(event) => app.handle_engine_event(event, window, cx),
                         UiEvent::ShutdownComplete(Ok(())) | UiEvent::Done(Ok(false)) => {
-                            app.clear_prompts();
-                            app.progress.clear();
-                            app.phase = Phase::Ended;
                             window.remove_window();
                             cx.quit();
-                            return true;
                         }
                         UiEvent::ShutdownComplete(Err(message)) => {
                             app.phase = Phase::Ready;
@@ -471,12 +467,9 @@ impl ZqaApp {
                     }
                     app.transcript.scroll_to_end();
                     cx.notify();
-                    false
                 });
-                match update {
-                    Ok(true) => return,
-                    Ok(false) => {}
-                    Err(_) => break,
+                if update.is_err() {
+                    break;
                 }
             }
 
@@ -2952,7 +2945,7 @@ mod tests {
             test_eq!(app.phase, Phase::Ready);
             assert!(matches!(app.rows.last(), Some(ChatRow::Failed(message)) if message.as_ref() == "Save failed"));
         });
-        cx.update(|window, cx| window.press(quit_key, cx));
+        cx.update(|window, cx| window.press(close_key, cx));
         assert!(!cx.has_pending_prompt());
         assert!(matches!(
             harness.commands.try_recv(),
@@ -3472,10 +3465,97 @@ mod tests {
         cx.run_until_parked();
         harness.app.read_with(cx, |app, cx| {
             let draft = app.settings.read(cx).draft();
+            let voyage = draft.voyageai.as_ref().unwrap();
             test_eq!(
-                draft.voyageai.as_ref().unwrap().embedding_dims,
+                voyage.embedding_dims,
                 Some(zqa_rag::constants::DEFAULT_VOYAGE_EMBEDDING_DIM as usize)
             );
+            test_eq!(voyage.embedding_model, None);
+        });
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("settings-reset-page").is_none());
+        });
+
+        // Untouched provider pages (missing sections or unset optional fields) must not show
+        // "Reset to defaults".
+        harness.app.update(cx, |app, cx| {
+            app.settings.update(cx, |pane, cx| {
+                pane.set_draft_for_test(
+                    |cfg| {
+                        cfg.openai = None;
+                        cfg.gemini = None;
+                        cfg.ollama = None;
+                        cfg.openrouter = None;
+                        cfg.cohere = None;
+                        cfg.voyageai.as_mut().unwrap().embedding_dims = None;
+                    },
+                    cx,
+                );
+            });
+        });
+        cx.run_until_parked();
+        for page_id in ["0-1", "0-2", "0-3", "0-4", "0-5", "0-6", "0-7"] {
+            cx.update(|window, cx| {
+                window.click(page_id, cx);
+                window.render_frame(cx);
+                assert!(
+                    window.try_find("settings-reset-page").is_none(),
+                    "untouched provider page {page_id} should not be resettable"
+                );
+            });
+        }
+
+        // An optional numeric field with a None default (reasoning_budget) is resettable when set
+        // or invalid, and resets back to None.
+        harness.app.update(cx, |app, cx| {
+            app.settings.update(cx, |pane, cx| {
+                pane.set_draft_for_test(
+                    |cfg| cfg.anthropic.as_mut().unwrap().reasoning_budget = Some(1024),
+                    cx,
+                );
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.click("0-1", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("settings-reset-page").is_some());
+            window.click("settings-reset-page", cx);
+        });
+        cx.run_until_parked();
+        harness.app.read_with(cx, |app, cx| {
+            test_eq!(
+                app.settings
+                    .read(cx)
+                    .draft()
+                    .anthropic
+                    .as_ref()
+                    .unwrap()
+                    .reasoning_budget,
+                None
+            );
+        });
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("settings-reset-page").is_none());
+            window
+                .within("settings-anthropic-reasoning-budget")
+                .click("input-state", cx);
+            window
+                .within("settings-anthropic-reasoning-budget")
+                .input("abc", cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("settings-reset-page").is_some());
+            window.click("settings-reset-page", cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("settings-reset-page").is_none());
         });
     }
 
