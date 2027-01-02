@@ -36,6 +36,10 @@ const PRICING_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// catalog.
 const PRICING_READ_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// Overall wall-clock cap on downloading the LiteLLM pricing catalog so a trickling response
+/// cannot stall indefinitely.
+const PRICING_FETCH_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// How long [`get_usd_exchange_rate`] waits for the Frankfurter API before giving up.
 const EXCHANGE_RATE_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -345,6 +349,7 @@ async fn load_pricing_catalog(
             reqwest::Client::builder()
                 .connect_timeout(PRICING_CONNECT_TIMEOUT)
                 .read_timeout(PRICING_READ_TIMEOUT)
+                .timeout(PRICING_FETCH_TIMEOUT)
                 .build()?
                 .get(LITELLM_PRICING_URL)
                 .send()

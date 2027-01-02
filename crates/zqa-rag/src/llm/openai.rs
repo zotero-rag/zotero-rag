@@ -233,11 +233,16 @@ fn adapt_effort(model: &str, effort: ReasoningEffort) -> ReasoningEffort {
             ReasoningEffort::Medium
         }
 
-        // GPT-5 starts at `minimal`. GPT-5.1+, GPT-6 Sol, and GPT-6 Luna/Terra allow `none` but
-        // skip `minimal`, so the smallest positive budget gets `low`. Other GPT-6 (e.g. 6.1/6.2
-        // Sol and Astra) and o-series models reject `none` and start at `low`.
+        // GPT-5 starts at `minimal`. Non-Codex GPT-5.1+, GPT-6 Sol, and GPT-6 Luna/Terra allow
+        // `none` but skip `minimal`, so the smallest positive budget gets `low`. Codex, other
+        // GPT-6 (e.g. 6.1/6.2 Sol and Astra), and o-series models reject `none` and start at
+        // `low`.
         ReasoningEffort::None | ReasoningEffort::Minimal if gpt5 => ReasoningEffort::Minimal,
-        ReasoningEffort::None if minor.is_some() || gpt6_supports_none => ReasoningEffort::None,
+        ReasoningEffort::None
+            if (minor.is_some() && !model.contains("-codex")) || gpt6_supports_none =>
+        {
+            ReasoningEffort::None
+        }
         ReasoningEffort::None | ReasoningEffort::Minimal => ReasoningEffort::Low,
         effort => effort,
     }
@@ -708,6 +713,7 @@ mod tests {
             ("gpt-6.1-terra", Some("none"), None, "none"),
             ("gpt-5", Some("none"), None, "minimal"),
             ("gpt-5.2-pro", Some("none"), None, "medium"),
+            ("gpt-5.3-codex", Some("none"), None, "low"),
             ("o4-mini", Some("none"), None, "low"),
             ("gpt-6.2-sol", None, Some(32_000), "xhigh"),
             ("gpt-6.2-sol", None, Some(32_001), "max"),

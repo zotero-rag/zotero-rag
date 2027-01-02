@@ -240,10 +240,10 @@ pub(crate) fn make_thinking_config(
     match reasoning.effort.as_deref() {
         Some("minimal") => reasoning.effort = Some(ReasoningEffort::Low.to_string()),
         Some("none") => reasoning.effort = None,
-        // Claude 4.6 and Mythos models support `max` but not `xhigh`.
+        // Claude 4.6 and Mythos Preview models support `max` but not `xhigh`.
         Some("xhigh")
             if parse_model_name(model).is_some_and(|(_, v)| v == (4, 6))
-                || model.to_ascii_lowercase().contains("mythos") =>
+                || model.to_ascii_lowercase().contains("mythos-preview") =>
         {
             reasoning.effort = Some(ReasoningEffort::High.to_string());
         }
@@ -795,7 +795,7 @@ mod tests {
         let output_config = serde_json::to_value(output_config).unwrap();
         test_eq!(output_config["effort"].as_str(), Some("low"));
 
-        // Claude 4.6 and Mythos models do not support `xhigh`, so map it to `high` while
+        // Claude 4.6 and Mythos Preview models do not support `xhigh`, so map it to `high` while
         // preserving `max`.
         for (model, effort, max_tokens, expected) in [
             ("claude-opus-4-6", Some("xhigh"), None, "high"),
@@ -804,6 +804,7 @@ mod tests {
             ("claude-opus-4-6", Some("max"), None, "max"),
             ("claude-mythos-preview", Some("xhigh"), None, "high"),
             ("claude-mythos-preview", Some("max"), None, "max"),
+            ("claude-mythos-5-2", Some("xhigh"), None, "xhigh"),
             ("claude-opus-4-7", Some("xhigh"), None, "xhigh"),
         ] {
             let reasoning = ReasoningConfig {
